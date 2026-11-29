@@ -172,7 +172,11 @@ pub(super) async fn execution_machine(
 
 /// Origin-only callback context for a remote task, from the submitting shell
 ///
-/// A task without a thread wakes no session, so it needs no Codex executable
+/// Resolve the callback directory and optional Codex executable for a remote submission
+///
+/// Standalone Codex threads fail fast when the Codex executable is missing;
+/// Claude, Antigravity, and T3-owned threads proceed without it because their
+/// callbacks deliver through T3 or a session socket
 pub(super) fn callback_context(
     env: TaskEnv,
     callback_cwd: Option<std::path::PathBuf>,
@@ -196,7 +200,26 @@ pub(super) fn callback_context(
             reason: "the task was submitted without a thread".into(),
         }
     } else {
-        resolve_agent_binary(AgentKind::Codex, &env.path, &callback_cwd)?.into()
+        match resolve_agent_binary(AgentKind::Codex, &env.path, &callback_cwd) {
+            Ok(path) => CallbackExecutable::available(path),
+            Err(error) => {
+                let candidate = CallbackContext {
+                    env: env.clone(),
+                    cwd: callback_cwd.clone(),
+                    codex: CallbackExecutable::Unavailable {
+                        reason: format!("callback Codex executable is unavailable: {error}"),
+                    },
+                };
+                // fail fast only for a standalone Codex thread that needs `codex queue`
+                if matches!(
+                    crate::callback::find_saved_inbox_origin(&candidate, thread),
+                    Ok(crate::callback::OriginSession::Codex)
+                ) {
+                    return Err(error);
+                }
+                candidate.codex
+            }
+        }
     };
     Ok(CallbackContext {
         env,
@@ -863,5 +886,36 @@ mod tests {
             "error": { "code": "machine_identity_mismatch", "message": "wrong machine", "retryable": false, "input": {} }
         });
         assert!(readiness_answer(&response(StatusCode::CONFLICT, other_failure)).is_err());
+    }
+
+    #[test]
+    fn remote_submission_requires_codex_only_for_standalone_codex_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let userdata = home.join(".t3/userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        let antigravity_thread = crate::domain::ThreadId(uuid::Uuid::now_v7());
+        crate::t3::test_support::V2State::create(&userdata.join("statev2.sqlite"))
+            .thread("t3-ag-remote", "Antigravity thread", false)
+            .native(
+                "antigravity",
+                &antigravity_thread.to_string(),
+                "t3-ag-remote",
+            );
+        let env = TaskEnv {
+            path: home.to_string_lossy().into_owned(),
+            home: home.to_string_lossy().into_owned(),
+        };
+
+        // Antigravity threads deliver through T3 and do not need a Codex binary
+        let context =
+            super::callback_context(env.clone(), Some(home.to_path_buf()), antigravity_thread)
+                .unwrap();
+        assert_eq!(context.codex.path(), None);
+        assert!(context.codex.unavailable_reason().is_some());
+
+        // standalone Codex threads still fail fast when Codex cannot be resolved
+        let standalone_codex = crate::domain::ThreadId(uuid::Uuid::now_v7());
+        assert!(super::callback_context(env, Some(home.to_path_buf()), standalone_codex).is_err());
     }
 }

@@ -794,18 +794,18 @@ export type ThreadDetails = typeof ThreadDetailsSchema.Type;
 
 /** One open T3 thread and the size of its context. */
 const ContextThreadSchema = Schema.Struct({
-	provider: Schema.Literal('claude', 'codex'),
-	/** Claude Code session id or Codex thread id. */
+	provider: Schema.Literal('claude', 'codex', 'antigravity'),
+	/** Claude Code session id, Codex thread id, or Antigravity conversation id. */
 	session: Schema.String,
 	t3_thread: Schema.String,
 	title: Schema.String,
 	settled: Schema.Boolean,
 	tokens: Schema.Number,
 	tokens_estimated: Schema.Boolean,
-	/** Model context window, which only Codex records. */
+	/** Model context window, when the provider records one. */
 	context_window: Schema.NullOr(Schema.Number),
 	last_active: Schema.String,
-	cache_warm: Schema.Boolean,
+	cache_warm: Schema.NullOr(Schema.Boolean),
 	details: ThreadDetailsSchema
 });
 export type ContextThread = typeof ContextThreadSchema.Type;

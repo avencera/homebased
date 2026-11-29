@@ -45,6 +45,8 @@ pub enum ThreadDestination {
     ClaudeSession,
     /// A Codex thread with a session rollout file
     CodexThread,
+    /// An Antigravity conversation owned by a T3 Code thread
+    AntigravitySession,
     /// No thread: the task was submitted without one, so its events reach no session
     Detached,
 }
@@ -54,6 +56,7 @@ impl ThreadDestination {
         match self {
             Self::ClaudeSession => "Claude Code session",
             Self::CodexThread => "Codex thread",
+            Self::AntigravitySession => "Antigravity session",
             Self::Detached => "no thread",
         }
     }
@@ -86,6 +89,8 @@ pub(crate) struct SubmitOrigin {
     claude_dir: PathBuf,
     /// `$CODEX_HOME/sessions`, or `~/.codex/sessions`
     codex_sessions: PathBuf,
+    /// `~/.t3/userdata`, which holds T3's state for Antigravity sessions
+    t3_userdata: PathBuf,
     /// Homebased task directories, to explain a task id used as a thread
     tasks_dir: PathBuf,
     /// Parent task when the submitter is itself a Homebased worker
@@ -115,6 +120,7 @@ impl SubmitOrigin {
         Ok(Self {
             claude_dir: user_home.join(".claude"),
             codex_sessions: codex_home.join("sessions"),
+            t3_userdata: user_home.join(".t3/userdata"),
             tasks_dir: home.tasks_dir(),
             parent,
             worker,
@@ -178,7 +184,7 @@ impl SubmitOrigin {
     ) -> AppError {
         let suggestions = suggestions(thread, known);
         let mut message = format!(
-            "spec field thread {thread} names no Claude Code session or Codex thread on this machine, so its events could not be delivered"
+            "spec field thread {thread} names no Claude Code session, Codex thread, or Antigravity session on this machine, so its events could not be delivered"
         );
         if let Some(best) = suggestions.first() {
             message.push_str(&format!(
@@ -215,12 +221,15 @@ impl SubmitOrigin {
 
     /// Every thread id that a session store on this machine names
     ///
-    /// A Claude session wins over a Codex thread with the same id, matching
-    /// the order in which callback delivery looks them up
+    /// Claude wins over Antigravity, which wins over Codex, matching the order
+    /// in which callback delivery looks them up
     fn known_threads(&self) -> BTreeMap<Uuid, ThreadDestination> {
         let mut known = BTreeMap::new();
         for id in CodexRollouts::in_sessions(&self.codex_sessions).ids() {
             known.insert(id.0, ThreadDestination::CodexThread);
+        }
+        for id in crate::t3::antigravity_session_ids(&self.t3_userdata) {
+            known.insert(id.0, ThreadDestination::AntigravitySession);
         }
         for id in claude_session_ids(&self.claude_dir) {
             known.insert(id, ThreadDestination::ClaudeSession);
@@ -405,6 +414,7 @@ mod tests {
         let origin = SubmitOrigin {
             claude_dir: root.join(".claude"),
             codex_sessions: root.join(".codex/sessions"),
+            t3_userdata: root.join(".t3/userdata"),
             tasks_dir: root.join("state/tasks"),
             worker: parent.is_some(),
             parent,
@@ -589,6 +599,38 @@ mod tests {
         // a worker whose row is not in this state directory has no parent
         let missing = TaskId(Uuid::now_v7()).to_string();
         assert_eq!(parent_task(&home, Some(missing.into())).unwrap(), None);
+    }
+
+    #[test]
+    fn t3_owned_antigravity_session_is_accepted_unless_deleted() {
+        const ACTIVE: &str = "28b8c270-056c-470f-a343-dc1f12e453fe";
+        const DELETED: &str = "39c9d381-167d-4810-b454-ed2023f5640f";
+        let (dir, origin) = origin(None);
+        let userdata = dir.path().join(".t3/userdata");
+        fs::create_dir_all(&userdata).unwrap();
+        let state = crate::t3::test_support::V2State::create(&userdata.join("statev2.sqlite"))
+            .thread("t3-ag-active", "Active Antigravity", false)
+            .native("antigravity", ACTIVE, "t3-ag-active")
+            .thread("t3-ag-deleted", "Deleted Antigravity", false)
+            .native("antigravity", DELETED, "t3-ag-deleted");
+        drop(state);
+        let db = rusqlite::Connection::open(userdata.join("statev2.sqlite")).unwrap();
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-11-28T00:00:00Z'
+             WHERE thread_id = 't3-ag-deleted'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        assert_eq!(
+            origin.check(thread(ACTIVE), false).unwrap(),
+            ThreadDestination::AntigravitySession
+        );
+        assert_eq!(
+            origin.check(thread(DELETED), false).unwrap_err().code(),
+            "unknown_thread"
+        );
     }
 
     #[test]

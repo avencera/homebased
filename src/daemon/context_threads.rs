@@ -48,9 +48,9 @@ pub struct ContextThread {
     pub context_window: Option<u64>,
     /// Time of the last session activity
     pub last_active: DateTime<Utc>,
-    /// Whether the prompt cache, an hour for both providers, is still alive,
-    /// so compacting reads the context at the cached price
-    pub cache_warm: bool,
+    /// Whether the one-hour prompt cache is still alive (Claude and Codex),
+    /// or `None` for providers without a one-hour cache window (Antigravity)
+    pub cache_warm: Option<bool>,
     /// Project, branch, model, and other context T3 records for the thread
     pub details: ThreadDetails,
 }
@@ -198,6 +198,7 @@ fn context_threads(
             let usage = match thread.session {
                 ProviderThread::Claude(session) => ContextUse::read_claude(&env.home, session),
                 ProviderThread::Codex(id) => rollouts.context(id),
+                ProviderThread::Antigravity(id) => ContextUse::read_antigravity(&env.home, id),
             }?;
             let session = thread.session.id();
             listing
@@ -212,7 +213,10 @@ fn context_threads(
                     tokens_estimated: usage.tokens_estimated(),
                     context_window: usage.context_window(),
                     last_active: usage.last_active(),
-                    cache_warm: usage.cache_warm(now),
+                    cache_warm: thread
+                        .session
+                        .auto_compacts()
+                        .then(|| usage.cache_warm(now)),
                     details: thread.details,
                 })
         })
@@ -237,7 +241,10 @@ pub(super) fn compact_session(
     let Some((thread, usage)) = ContextUse::find_next(env, session) else {
         return (
             CompactOutcome::NotFound,
-            Some("no Claude transcript or Codex rollout for the session T3 runs next".into()),
+            Some(
+                "no Claude transcript, Codex rollout, or T3 context usage for the session T3 runs next"
+                    .into(),
+            ),
         );
     };
 
@@ -320,7 +327,7 @@ mod tests {
     }
 
     /// Listed threads as (title, provider, tokens, warm), in listing order
-    type Row = (String, Provider, u64, bool);
+    type Row = (String, Provider, u64, Option<bool>);
 
     #[test]
     fn lists_open_claude_and_codex_threads_with_a_large_context_largest_first() {
@@ -378,9 +385,9 @@ mod tests {
         };
         let row = |title: &str, provider, tokens, warm| (title.to_owned(), provider, tokens, warm);
         let large = [
-            row("cold", Provider::Claude, 500_002, false),
-            row("warm", Provider::Claude, 300_002, true),
-            row("codex", Provider::Codex, 240_000, true),
+            row("cold", Provider::Claude, 500_002, Some(false)),
+            row("warm", Provider::Claude, 300_002, Some(true)),
+            row("codex", Provider::Codex, 240_000, Some(true)),
         ];
 
         assert_eq!(listed(Listing::default()), large);
@@ -393,8 +400,8 @@ mod tests {
         };
         let mut with_small = large.to_vec();
         with_small.extend([
-            row("small", Provider::Claude, 50_002, true),
-            row("codex small", Provider::Codex, 20_000, true),
+            row("small", Provider::Claude, 50_002, Some(true)),
+            row("codex small", Provider::Codex, 20_000, Some(true)),
         ]);
         assert_eq!(listed(requested), with_small);
         let all = Listing {
@@ -522,5 +529,45 @@ mod tests {
         let run = format!("run-{T3_THREAD_ID}-1");
         assert_eq!(logged[0]["behind_run"], run.as_str());
         assert!(logged[3].get("behind_run").is_none());
+    }
+
+    #[test]
+    fn antigravity_thread_is_listed_and_can_be_compacted_manually() {
+        const AG_SESSION: &str = "28b8c270-056c-470f-a343-dc1f12e453fe";
+        let server = FakeT3Server::start(Some(2), vec![ticket(), dispatched()]);
+        let fixture = Fixture::empty(Some(&server), live_pid());
+        let now = Utc::now();
+        let active_at = (now - TimeDelta::minutes(10)).to_rfc3339();
+        fixture
+            .v2_state()
+            .thread(T3_THREAD_ID, "Antigravity thread", false)
+            .native("antigravity", AG_SESSION, T3_THREAD_ID)
+            .context_usage(AG_SESSION, 240_000, Some(1_048_576), &active_at);
+
+        let listed = context_threads(&fixture.env, now, &Listing::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].provider, Provider::Antigravity);
+        assert_eq!(listed[0].session, AG_SESSION.parse().unwrap());
+        assert_eq!(listed[0].tokens, 240_000);
+        assert_eq!(listed[0].context_window, Some(1_048_576));
+        assert_eq!(listed[0].cache_warm, None);
+
+        let log = fixture.dir.path().join("compactions.jsonl");
+        let (outcome, detail) = compact_session(
+            &fixture.env,
+            AG_SESSION.parse().unwrap(),
+            &log,
+            Trigger::Manual,
+        );
+        assert_eq!(outcome, CompactOutcome::Started, "{detail:?}");
+        let ws: Vec<serde_json::Value> = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "WS")
+            .map(|request| serde_json::from_str::<serde_json::Value>(&request.body).unwrap())
+            .collect();
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0]["payload"]["threadId"], T3_THREAD_ID);
+        assert_eq!(ws[0]["payload"]["text"], "/compact");
     }
 }

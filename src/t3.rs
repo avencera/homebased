@@ -137,15 +137,18 @@ pub enum ProviderThread {
     Claude(ThreadId),
     /// Codex thread id
     Codex(ThreadId),
+    /// Antigravity conversation id
+    Antigravity(ThreadId),
 }
 
 impl ProviderThread {
-    /// T3 provider name, the resume cursor path of a session imported from the
-    /// previous orchestrator, and the native id
-    fn mapping(self) -> (&'static str, &'static str, ThreadId) {
+    /// T3 driver name, the resume cursor path of a session imported from the
+    /// previous orchestrator (when that driver existed in V1), and the native id
+    fn mapping(self) -> (&'static str, Option<&'static str>, ThreadId) {
         match self {
-            Self::Claude(thread) => ("claudeAgent", "$.resume", thread),
-            Self::Codex(thread) => ("codex", "$.threadId", thread),
+            Self::Claude(thread) => ("claudeAgent", Some("$.resume"), thread),
+            Self::Codex(thread) => ("codex", Some("$.threadId"), thread),
+            Self::Antigravity(thread) => ("antigravity", None, thread),
         }
     }
 
@@ -154,25 +157,49 @@ impl ProviderThread {
         match driver {
             "claudeAgent" => Some(Self::Claude(native)),
             "codex" => Some(Self::Codex(native)),
+            "antigravity" => Some(Self::Antigravity(native)),
             _ => None,
         }
     }
 
-    /// Claude session id or Codex thread id
+    /// Parse a saved provider label (`claude`, `codex`, or `antigravity`) with `thread`
     #[must_use]
-    pub fn id(self) -> ThreadId {
-        match self {
-            Self::Claude(thread) | Self::Codex(thread) => thread,
+    pub fn from_provider(provider: &str, thread: ThreadId) -> Option<Self> {
+        match provider {
+            "claude" => Some(Self::Claude(thread)),
+            "codex" => Some(Self::Codex(thread)),
+            "antigravity" => Some(Self::Antigravity(thread)),
+            _ => None,
         }
     }
 
-    /// `claude` or `codex`
+    /// Claude session id, Codex thread id, or Antigravity conversation id
+    #[must_use]
+    pub fn id(self) -> ThreadId {
+        match self {
+            Self::Claude(thread) | Self::Codex(thread) | Self::Antigravity(thread) => thread,
+        }
+    }
+
+    /// `claude`, `codex`, or `antigravity`
     #[must_use]
     pub fn provider(self) -> &'static str {
         match self {
             Self::Claude(_) => "claude",
             Self::Codex(_) => "codex",
+            Self::Antigravity(_) => "antigravity",
         }
+    }
+
+    /// Whether homebased automatically compacts this provider's idle or cold
+    /// threads based on a one-hour prompt cache lifetime
+    ///
+    /// Antigravity manages its own compaction and does not share Claude/Codex's
+    /// one-hour cache penalty, though manual and watch-triggered `/compact`
+    /// still run through T3
+    #[must_use]
+    pub const fn auto_compacts(self) -> bool {
+        matches!(self, Self::Claude(_) | Self::Codex(_))
     }
 }
 
@@ -367,8 +394,9 @@ fn resumed(active: &v2::ActiveThread) -> Option<ProviderThread> {
     ProviderThread::from_driver(&active.driver, native.parse().ok()?)
 }
 
-/// T3 thread that owns `thread`, a Claude session or Codex thread whose
-/// provider is unknown, as its current session or an earlier one
+/// T3 thread that owns `thread`, a Claude session, Codex thread, or
+/// Antigravity conversation whose provider is unknown, as its current session
+/// or an earlier one
 ///
 /// `None` when no T3 thread owns it or T3's state cannot be read
 pub(crate) fn owning_thread(env: &T3Env, thread: ThreadId) -> Option<String> {
@@ -376,9 +404,81 @@ pub(crate) fn owning_thread(env: &T3Env, thread: ThreadId) -> Option<String> {
     [
         ProviderThread::Claude(thread),
         ProviderThread::Codex(thread),
+        ProviderThread::Antigravity(thread),
     ]
     .into_iter()
     .find_map(|candidate| find_thread(&userdata, candidate).ok().flatten())
+}
+
+/// Context usage T3 records on a provider thread row, used for providers
+/// without local JSONL transcripts (such as Antigravity)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct T3ContextUsage {
+    /// Used tokens reported on the provider thread
+    pub(crate) tokens: u64,
+    /// Model context window reported on the provider thread, if any
+    pub(crate) window: Option<u64>,
+    /// Last update timestamp of the provider thread
+    pub(crate) last_active: DateTime<Utc>,
+    /// Last completed compaction item on the owning T3 thread, when requested
+    pub(crate) compacted_at: Option<DateTime<Utc>>,
+}
+
+/// Every non-deleted Antigravity conversation UUID recorded in T3's state
+///
+/// Empty when T3 is not installed or its state cannot be read
+pub(crate) fn antigravity_session_ids(userdata: &Path) -> Vec<ThreadId> {
+    let state = state_path(userdata);
+    if !state.is_file() {
+        return Vec::new();
+    }
+    v2::antigravity_session_ids(&state).unwrap_or_else(|detail| {
+        tracing::debug!(%detail, "T3 Antigravity sessions cannot be read");
+        Vec::new()
+    })
+}
+
+/// Working directory of the non-deleted T3 thread that owns Antigravity
+/// conversation `thread`, if any
+///
+/// Falls back to `env.home` when T3 owns the conversation without an absolute
+/// project or worktree path
+pub(crate) fn antigravity_session_cwd(
+    env: &T3Env,
+    thread: ThreadId,
+) -> Result<Option<PathBuf>, String> {
+    let state = state_path(&env.userdata());
+    if !state.is_file() {
+        return Ok(None);
+    }
+    let Some(workspace) = v2::session_workspace(&state, ProviderThread::Antigravity(thread))?
+    else {
+        return Ok(None);
+    };
+    let cwd = workspace
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| env.home.clone());
+    Ok(Some(cwd))
+}
+
+/// Read context usage recorded by T3 for `provider_thread` under `home`
+///
+/// `None` when T3 is not installed, does not map `provider_thread`, or has no
+/// non-zero `contextUsage.usedTokens` yet
+pub(crate) fn provider_context_usage(
+    home: &Path,
+    provider_thread: ProviderThread,
+    with_compaction: bool,
+) -> Option<T3ContextUsage> {
+    let state = state_path(&home.join(".t3/userdata"));
+    if !state.is_file() {
+        return None;
+    }
+    v2::provider_context_usage(&state, provider_thread, with_compaction)
+        .inspect_err(|detail| tracing::debug!(%detail, "T3 context usage cannot be read"))
+        .ok()
+        .flatten()
 }
 
 /// Whether T3 runs a compaction now in the T3 thread that owns `thread`
@@ -420,13 +520,27 @@ pub(crate) fn runs_delegated_task(env: &T3Env, t3_thread: &str) -> bool {
         })
 }
 
-/// Whether T3's state maps a T3 thread to `thread`, without asking the T3
-/// server, so the answer holds while the server is slow or restarting
+/// Whether T3's state maps a non-deleted T3 thread to `thread`, without asking
+/// the T3 server, so the answer holds while the server is slow or restarting
 pub(crate) fn maps_session(env: &T3Env, thread: ProviderThread) -> bool {
     find_thread(&env.userdata(), thread)
         .ok()
         .flatten()
         .is_some()
+}
+
+/// Whether T3's state has ever recorded `thread` as a provider thread, even
+/// if its owning T3 thread was later deleted
+///
+/// Used by callback routing so a deleted Antigravity thread is not mistaken
+/// for a Codex thread and sent to `codex queue`. Returns `Ok(false)` when T3
+/// is not installed, and `Err` when an existing state database cannot be read
+pub(crate) fn has_recorded_session(env: &T3Env, thread: ProviderThread) -> Result<bool, String> {
+    let state = state_path(&env.userdata());
+    if !state.is_file() {
+        return Ok(false);
+    }
+    v2::has_provider_session(&state, thread)
 }
 
 /// Start a `/compact` turn in the T3 thread that owns a Claude session or

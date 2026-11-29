@@ -135,26 +135,31 @@ pub(crate) struct ContextUse {
 }
 
 impl ContextUse {
-    /// Read `thread` from its Claude transcript or Codex rollout under `home`
+    /// Read `thread` from its Claude transcript, Codex rollout, or T3 state
+    /// under `home`
     ///
     /// `None` when there is no record or its tail has no request
     pub(crate) fn read(home: &Path, thread: ProviderThread) -> Option<Self> {
         match thread {
             ProviderThread::Claude(session) => Self::read_claude(home, session),
             ProviderThread::Codex(thread) => CodexRollouts::scan(home).context(thread),
+            ProviderThread::Antigravity(session) => Self::read_antigravity(home, session),
         }
     }
 
     /// Read a thread whose provider is unknown, and name the provider
     ///
-    /// The ids are UUIDs, so a Claude transcript and a Codex rollout never
-    /// share one; Claude is checked first
+    /// The ids are UUIDs, so providers never share one; Claude is checked
+    /// first, then Codex, then T3-owned Antigravity
     pub(crate) fn find(home: &Path, thread: ThreadId) -> Option<(ProviderThread, Self)> {
         if let Some(usage) = Self::read_claude(home, thread) {
             return Some((ProviderThread::Claude(thread), usage));
         }
-        let usage = CodexRollouts::scan(home).context(thread)?;
-        Some((ProviderThread::Codex(thread), usage))
+        if let Some(usage) = CodexRollouts::scan(home).context(thread) {
+            return Some((ProviderThread::Codex(thread), usage));
+        }
+        let usage = Self::read_antigravity(home, thread)?;
+        Some((ProviderThread::Antigravity(thread), usage))
     }
 
     /// Read the session where T3 runs the next turn of the T3 thread that owns
@@ -168,6 +173,7 @@ impl ContextUse {
         for candidate in [
             ProviderThread::Claude(thread),
             ProviderThread::Codex(thread),
+            ProviderThread::Antigravity(thread),
         ] {
             match next_session(env, candidate) {
                 NextSession::Unowned => {}
@@ -176,6 +182,33 @@ impl ContextUse {
             }
         }
         Self::find(&env.home, thread)
+    }
+
+    /// Read the Antigravity conversation `thread` from T3's state under `home`
+    pub(crate) fn read_antigravity(home: &Path, thread: ThreadId) -> Option<Self> {
+        let usage =
+            crate::t3::provider_context_usage(home, ProviderThread::Antigravity(thread), false)?;
+        Some(Self {
+            tokens: usage.tokens,
+            estimated: false,
+            window: usage.window,
+            last_active: usage.last_active,
+            compacted_at: None,
+        })
+    }
+
+    /// [`Self::read_antigravity`], with the last completed compaction item
+    /// recorded on the owning T3 thread
+    pub(crate) fn read_antigravity_with_compaction(home: &Path, thread: ThreadId) -> Option<Self> {
+        let usage =
+            crate::t3::provider_context_usage(home, ProviderThread::Antigravity(thread), true)?;
+        Some(Self {
+            tokens: usage.tokens,
+            estimated: false,
+            window: usage.window,
+            last_active: usage.last_active,
+            compacted_at: usage.compacted_at,
+        })
     }
 
     /// Whether the Claude session `thread` has a transcript under `home`, with

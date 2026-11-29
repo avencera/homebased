@@ -237,7 +237,7 @@ const OPEN_THREADS_SQL: &str = "
            json_extract(p.payload_json, '$.nativeThreadRef.nativeId'), t.thread_id, t.title, 0
     FROM orchestration_v2_projection_provider_threads p
     JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
-    WHERE COALESCE(p.driver, p.provider) IN ('claudeAgent', 'codex')
+    WHERE COALESCE(p.driver, p.provider) IN ('claudeAgent', 'codex', 'antigravity')
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND json_valid(p.payload_json)
       AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
@@ -485,6 +485,70 @@ fn details_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadDetails> {
     })
 }
 
+const ANTIGRAVITY_SESSIONS_SQL: &str = "
+    SELECT json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
+    FROM orchestration_v2_projection_provider_threads p
+    JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
+    WHERE t.deleted_at IS NULL
+      AND COALESCE(p.driver, p.provider) = 'antigravity'
+      AND json_valid(p.payload_json)
+      AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
+    ORDER BY p.updated_at DESC";
+
+const SESSION_WORKSPACE_SQL: &str = "
+    SELECT COALESCE(
+        CASE WHEN json_valid(t.payload_json)
+             THEN json_extract(t.payload_json, '$.worktreePath') END,
+        pr.workspace_root
+    )
+    FROM orchestration_v2_projection_provider_threads p
+    JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
+    LEFT JOIN projection_projects pr ON pr.project_id = t.project_id
+    WHERE t.deleted_at IS NULL
+      AND COALESCE(p.driver, p.provider) = ?1
+      AND json_valid(p.payload_json)
+      AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?2
+    ORDER BY (t.active_provider_thread_id = p.provider_thread_id) DESC, p.updated_at DESC
+    LIMIT 1";
+
+const HAS_PROVIDER_SESSION_SQL: &str = "
+    SELECT 1
+    FROM orchestration_v2_projection_provider_threads p
+    WHERE COALESCE(p.driver, p.provider) = ?1
+      AND json_valid(p.payload_json)
+      AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?2
+    LIMIT 1";
+
+const PROVIDER_CONTEXT_SQL: &str = "
+    SELECT t.thread_id,
+           p.provider_thread_id,
+           json_extract(p.payload_json, '$.contextUsage.usedTokens'),
+           json_extract(p.payload_json, '$.contextUsage.maxTokens'),
+           p.updated_at
+    FROM orchestration_v2_projection_provider_threads p
+    JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
+    WHERE t.deleted_at IS NULL
+      AND COALESCE(p.driver, p.provider) = ?1
+      AND json_valid(p.payload_json)
+      AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?2
+    ORDER BY (t.active_provider_thread_id = p.provider_thread_id) DESC, p.updated_at DESC
+    LIMIT 1";
+
+const LAST_COMPACTION_SQL: &str = "
+    SELECT COALESCE(
+        CASE WHEN json_valid(payload_json)
+             THEN COALESCE(json_extract(payload_json, '$.completedAt'),
+                           json_extract(payload_json, '$.updatedAt')) END,
+        updated_at
+    )
+    FROM orchestration_v2_projection_turn_items
+    WHERE thread_id = ?1
+      AND provider_thread_id = ?2
+      AND type = 'compaction'
+      AND status = 'completed'
+    ORDER BY ordinal DESC
+    LIMIT 1";
+
 /// T3 thread that owns `provider_thread`, if any
 pub(super) fn find_thread(
     path: &Path,
@@ -497,8 +561,14 @@ pub(super) fn find_thread(
         .query_row(NATIVE_THREAD_SQL, [provider, &session], |row| row.get(0))
         .optional()
         .map_err(|_| "statev2.sqlite thread lookup failed".to_string())?;
-    if native.is_some() || !has_legacy_table(&db)? {
+    if native.is_some() {
         return Ok(native);
+    }
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    if !has_legacy_table(&db)? {
+        return Ok(None);
     }
 
     db.query_row(
@@ -508,6 +578,114 @@ pub(super) fn find_thread(
     )
     .optional()
     .map_err(|_| "statev2.sqlite legacy thread lookup failed".to_string())
+}
+
+/// Every non-deleted Antigravity conversation UUID recorded in T3's state
+pub(super) fn antigravity_session_ids(path: &Path) -> Result<Vec<crate::domain::ThreadId>, String> {
+    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
+    let mut statement = db
+        .prepare(ANTIGRAVITY_SESSIONS_SQL)
+        .map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let raw = row.map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
+        if let Ok(id) = raw.parse() {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Workspace path of the non-deleted T3 thread owning `provider_thread`, if any
+///
+/// Outer `None` means T3 does not own `provider_thread`; inner `None` means T3
+/// owns it without a recorded workspace path
+pub(super) fn session_workspace(
+    path: &Path,
+    provider_thread: ProviderThread,
+) -> Result<Option<Option<String>>, String> {
+    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
+    let (driver, _, session) = provider_thread.mapping();
+    let session = session.to_string();
+    db.query_row(SESSION_WORKSPACE_SQL, [driver, &session], |row| row.get(0))
+        .optional()
+        .map_err(|_| "statev2.sqlite session workspace lookup failed".to_string())
+}
+
+/// Whether `statev2.sqlite` has any provider-thread row for `provider_thread`,
+/// including one whose owning T3 thread was deleted
+pub(super) fn has_provider_session(
+    path: &Path,
+    provider_thread: ProviderThread,
+) -> Result<bool, String> {
+    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
+    let (driver, _, session) = provider_thread.mapping();
+    let session = session.to_string();
+    db.query_row(HAS_PROVIDER_SESSION_SQL, [driver, &session], |_| Ok(()))
+        .optional()
+        .map(|row| row.is_some())
+        .map_err(|_| "statev2.sqlite provider session lookup failed".to_string())
+}
+
+/// Context usage T3 records on the provider thread row for `provider_thread`
+pub(super) fn provider_context_usage(
+    path: &Path,
+    provider_thread: ProviderThread,
+    with_compaction: bool,
+) -> Result<Option<super::T3ContextUsage>, String> {
+    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
+    let (driver, _, session) = provider_thread.mapping();
+    let session = session.to_string();
+    let row = db
+        .query_row(PROVIDER_CONTEXT_SQL, [driver, &session], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .optional()
+        .map_err(|_| "statev2.sqlite context usage lookup failed".to_string())?;
+    let Some((t3_thread, provider_thread_id, used, max, updated_at)) = row else {
+        return Ok(None);
+    };
+    let Some(tokens) = used
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|&n| n > 0)
+    else {
+        return Ok(None);
+    };
+    let window = max
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|&n| n > 0);
+    let Ok(last_active) = DateTime::parse_from_rfc3339(&updated_at).map(|at| at.to_utc()) else {
+        return Ok(None);
+    };
+    let compacted_at = if with_compaction {
+        db.query_row(
+            LAST_COMPACTION_SQL,
+            [&t3_thread, &provider_thread_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .and_then(|at| DateTime::parse_from_rfc3339(&at).ok().map(|at| at.to_utc()))
+    } else {
+        None
+    };
+    Ok(Some(super::T3ContextUsage {
+        tokens,
+        window,
+        last_active,
+        compacted_at,
+    }))
 }
 
 /// Active provider thread of T3 thread `t3_thread`: its driver, its native id

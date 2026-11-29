@@ -331,6 +331,8 @@ pub enum Provider {
     Claude,
     /// Codex
     Codex,
+    /// Antigravity
+    Antigravity,
 }
 
 impl From<crate::t3::ProviderThread> for Provider {
@@ -338,6 +340,7 @@ impl From<crate::t3::ProviderThread> for Provider {
         match thread {
             crate::t3::ProviderThread::Claude(_) => Self::Claude,
             crate::t3::ProviderThread::Codex(_) => Self::Codex,
+            crate::t3::ProviderThread::Antigravity(_) => Self::Antigravity,
         }
     }
 }

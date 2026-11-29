@@ -21,6 +21,7 @@ fn run_json_in_thread(daemon: &Daemon, thread: Option<&str>, args: &[&str]) -> (
         "CODEX_THREAD_ID",
         "CODEX_SESSION_ID",
         "CLAUDE_CODE_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
     ] {
         cmd.env_remove(var);
     }
@@ -227,6 +228,7 @@ fn run_as(daemon: &Daemon, agent: &[(&str, &str)], args: &[&str]) -> (i32, Value
     let mut cmd = daemon.cmd();
     cmd.env_remove("T3CODE_THREAD_ID")
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .envs(agent.iter().copied());
     let output = cmd.arg("--json").args(args).output().unwrap();
     let stream = if output.status.success() {

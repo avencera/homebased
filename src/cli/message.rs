@@ -247,7 +247,7 @@ fn source(
     }
 
     Err(AppError::Usage {
-        message: "set HOMEBASED_TASK_ID, CODEX_THREAD_ID, CODEX_SESSION_ID, or CLAUDE_CODE_SESSION_ID, or pass an explicit source flag".into(),
+        message: "set HOMEBASED_TASK_ID, CODEX_THREAD_ID, CODEX_SESSION_ID, CLAUDE_CODE_SESSION_ID, or ANTIGRAVITY_CONVERSATION_ID, or pass an explicit source flag".into(),
     })
 }
 

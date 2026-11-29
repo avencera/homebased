@@ -635,6 +635,126 @@ fn worker_spec_without_a_thread_reports_to_the_parent_thread() {
 }
 
 #[test]
+fn antigravity_session_submits_delivers_events_and_receives_messages_via_t3() {
+    const T3_THREAD: &str = "44d1e351-3524-4306-bc02-7efed9f59bba";
+    const AG_SESSION: &str = "28b8c270-056c-470f-a343-dc1f12e453fe";
+    let h = Harness::new();
+    let t3 = super::fake_t3::FakeT3::start(None);
+    let state = super::fake_t3::install_t3(&h.user_home, &t3.origin);
+    let db = super::fake_t3::open_state(&state);
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title)
+         VALUES (?1, 'project-app', 'Antigravity Thread')",
+        [T3_THREAD],
+    )
+    .unwrap();
+    super::fake_t3::set_antigravity_session(&db, T3_THREAD, AG_SESSION, 210_000, 1_048_576);
+    drop(db);
+
+    // thread context reads provider, session, and token usage for the Antigravity thread
+    let ctx_out = h
+        .cmd()
+        .env("T3CODE_THREAD_ID", T3_THREAD)
+        .env("ANTIGRAVITY_CONVERSATION_ID", AG_SESSION)
+        .args(["--json", "thread", "context"])
+        .output()
+        .unwrap();
+    assert!(
+        ctx_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ctx_out.stderr)
+    );
+    let ctx: Value = serde_json::from_slice(&ctx_out.stdout).unwrap();
+    assert_eq!(ctx["threads"][0]["provider"], "antigravity");
+    assert_eq!(ctx["threads"][0]["session"], AG_SESSION);
+    assert_eq!(ctx["threads"][0]["tokens"], 210_000);
+    assert_eq!(ctx["threads"][0]["context_window"], 1_048_576);
+
+    // task run fills `thread` from ANTIGRAVITY_CONVERSATION_ID and delivers the event through T3
+    let run_out = h
+        .cmd()
+        .env("T3CODE_THREAD_ID", T3_THREAD)
+        .env("ANTIGRAVITY_CONVERSATION_ID", AG_SESSION)
+        .args(["--quiet", "task", "run", "--name", "ag echo", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let task_id = String::from_utf8(run_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(h.show(&task_id)["thread"], AG_SESSION);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let delivered = loop {
+        let messages = t3.dispatched("message.dispatch");
+        if let Some(found) = messages.into_iter().find(|payload| {
+            payload["threadId"] == T3_THREAD
+                && payload["text"].as_str().is_some_and(|text| {
+                    text.starts_with("HOMEBASED_EVENT ") && text.contains(&task_id)
+                })
+        }) {
+            break found;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for T3 callback"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        delivered["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"event\":\"TASK_SUCCEEDED\"")
+    );
+
+    // direct message to the T3 Antigravity thread delivers through T3 without codex queue
+    let machine = ctx["threads"][0]["machine"].as_str().unwrap();
+    let send_out = h
+        .cmd()
+        .env("CODEX_THREAD_ID", THREAD)
+        .args([
+            "--json",
+            "message",
+            "send",
+            "--machine",
+            machine,
+            "--thread",
+            &format!("thread_{T3_THREAD}"),
+            "--message",
+            "hello antigravity",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        send_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&send_out.stdout).unwrap();
+    assert_eq!(receipt["destination_thread"], AG_SESSION);
+    let msg_delivered = t3
+        .dispatched("message.dispatch")
+        .into_iter()
+        .any(|payload| {
+            payload["threadId"] == T3_THREAD
+                && payload["text"].as_str().is_some_and(|text| {
+                    text.starts_with("HOMEBASED_MESSAGE ") && text.contains("hello antigravity")
+                })
+        });
+    assert!(msg_delivered, "direct message was not dispatched to T3");
+    assert!(
+        h.queue_messages().is_empty(),
+        "fake-codex must not be invoked for Antigravity"
+    );
+}
+
+#[test]
 fn worker_under_a_task_without_a_thread_submits_without_one() {
     let h = Harness::new();
     let mut spec = h.gated_target("threadless-parent", 0);

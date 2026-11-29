@@ -637,7 +637,7 @@ fn selectors(
     }
     if refs.is_empty() {
         let own = caller.selector().ok_or_else(|| AppError::Usage {
-            message: "name a thread, or run this from an agent session that sets T3CODE_THREAD_ID, CODEX_THREAD_ID, or CLAUDE_CODE_SESSION_ID".into(),
+            message: "name a thread, or run this from an agent session that sets T3CODE_THREAD_ID, CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID, or ANTIGRAVITY_CONVERSATION_ID".into(),
         })?;
         return Ok(vec![own]);
     }
@@ -759,6 +759,7 @@ fn child_line(child: &ThreadContext) -> String {
         .map(|provider| match provider {
             crate::thread_ref::Provider::Claude => "claude ",
             crate::thread_ref::Provider::Codex => "codex ",
+            crate::thread_ref::Provider::Antigravity => "antigravity ",
         })
         .unwrap_or_default();
     format!("{provider}{}", child.human_line())

@@ -364,6 +364,34 @@ pub fn set_session(db: &rusqlite::Connection, thread: &str, session: &str) {
     .unwrap();
 }
 
+/// Attach Antigravity conversation `session` to `thread`, with context usage
+pub fn set_antigravity_session(
+    db: &rusqlite::Connection,
+    thread: &str,
+    session: &str,
+    used_tokens: u64,
+    max_tokens: u64,
+) {
+    let id = format!("provider-thread:{session}");
+    let payload = json!({
+        "nativeThreadRef": { "driver": "antigravity", "nativeId": session },
+        "contextUsage": { "usedTokens": used_tokens, "maxTokens": max_tokens }
+    });
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_provider_threads
+         (provider_thread_id, thread_id, provider, driver, provider_instance_id, updated_at, payload_json)
+         VALUES (?1, ?2, 'antigravity', 'antigravity', 'antigravity', '2026-10-02T20:00:00Z', ?3)",
+        rusqlite::params![id, thread, payload.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE orchestration_v2_projection_threads
+         SET active_provider_thread_id = ?1, provider_instance_id = 'antigravity' WHERE thread_id = ?2",
+        rusqlite::params![id, thread],
+    )
+    .unwrap();
+}
+
 /// Add the run `run` of `thread` after its others, or move it to `status`
 pub fn set_run(db: &rusqlite::Connection, thread: &str, run: &str, status: &str) {
     db.execute(

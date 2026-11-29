@@ -78,6 +78,11 @@ impl CodexRollouts {
         self.0.keys().copied()
     }
 
+    /// Whether `thread` has a Codex rollout on disk
+    pub(crate) fn contains(&self, thread: ThreadId) -> bool {
+        self.0.contains_key(&thread)
+    }
+
     /// Context of the Codex thread `thread`
     ///
     /// `None` when it has no rollout or the rollout's tail has no request

@@ -105,6 +105,7 @@ impl Harness {
             .env_remove("CODEX_THREAD_ID")
             .env_remove("CODEX_SESSION_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env("HARNESS_SUPERVISOR_LOG", &self.supervisor_log)
             .current_dir(std::env::temp_dir());
         if let Some(child) = &self.daemon {

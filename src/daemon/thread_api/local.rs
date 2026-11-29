@@ -60,6 +60,7 @@ pub(crate) struct LocalIndex {
     // walking every Codex session or Claude project is skipped unless a lookup needs it
     rollouts: OnceLock<CodexRollouts>,
     claude: OnceLock<Vec<ThreadId>>,
+    antigravity: OnceLock<Vec<ThreadId>>,
     now: DateTime<Utc>,
 }
 
@@ -113,6 +114,7 @@ impl LocalIndex {
             t3,
             rollouts: OnceLock::new(),
             claude: OnceLock::new(),
+            antigravity: OnceLock::new(),
             now,
         })
     }
@@ -142,6 +144,15 @@ impl LocalIndex {
                 .into_iter()
                 .map(ThreadId)
                 .collect();
+            ids.sort_unstable_by_key(|id| id.0);
+            ids.dedup();
+            ids
+        })
+    }
+
+    fn antigravity_sessions(&self) -> &[ThreadId] {
+        self.antigravity.get_or_init(|| {
+            let mut ids = crate::t3::antigravity_session_ids(&self.home().join(".t3/userdata"));
             ids.sort_unstable_by_key(|id| id.0);
             ids.dedup();
             ids
@@ -200,12 +211,19 @@ impl LocalIndex {
                             add(Found::Session(ProviderThread::Claude(session)));
                         } else if self.rollouts().ids().any(|id| id == session) {
                             add(Found::Session(ProviderThread::Codex(session)));
+                        } else if self
+                            .antigravity_sessions()
+                            .binary_search_by_key(&session.0, |id| id.0)
+                            .is_ok()
+                        {
+                            add(Found::Session(ProviderThread::Antigravity(session)));
                         } else if let Some(worker) = self.worker(session) {
                             // a Claude worker saves no transcript unless asked,
                             // yet its task knows the session it runs
                             add(Found::Session(match worker.provider {
                                 Provider::Claude => ProviderThread::Claude(session),
                                 Provider::Codex => ProviderThread::Codex(session),
+                                Provider::Antigravity => ProviderThread::Antigravity(session),
                             }));
                         }
                     }
@@ -238,6 +256,13 @@ impl LocalIndex {
                             add(Found::Session(ProviderThread::Codex(session)));
                         }
                     }
+                    for session in self.antigravity_sessions() {
+                        if !owned.contains(session)
+                            && session.to_string().starts_with(session_prefix)
+                        {
+                            add(Found::Session(ProviderThread::Antigravity(*session)));
+                        }
+                    }
                     // a worker with no transcript or rollout yet, as for a whole id
                     for worker in &self.sources.workers {
                         if !owned.contains(&worker.thread)
@@ -246,6 +271,7 @@ impl LocalIndex {
                             add(Found::Session(match worker.provider {
                                 Provider::Claude => ProviderThread::Claude(worker.thread),
                                 Provider::Codex => ProviderThread::Codex(worker.thread),
+                                Provider::Antigravity => ProviderThread::Antigravity(worker.thread),
                             }));
                         }
                     }
@@ -466,10 +492,12 @@ impl LocalIndex {
                 _ => false,
             })
             .filter_map(|t3| Some((t3.session?, self.resumption(t3))))
+            .filter(|(session, _)| session.auto_compacts())
             .filter_map(|(session, resumption)| {
                 let usage = match session {
                     ProviderThread::Claude(id) => ContextUse::read_claude(self.home(), id),
                     ProviderThread::Codex(id) => self.rollouts().context(id),
+                    ProviderThread::Antigravity(_) => None,
                 }?;
                 usage
                     .idle_compaction_due(self.now, resumption)
@@ -491,6 +519,9 @@ impl LocalIndex {
         let usage = session.and_then(|session| match session {
             ProviderThread::Claude(id) => ContextUse::read_claude_with_compaction(self.home(), id),
             ProviderThread::Codex(id) => self.rollouts().context_with_compaction(id),
+            ProviderThread::Antigravity(id) => {
+                ContextUse::read_antigravity_with_compaction(self.home(), id)
+            }
         });
         let session_id = session.map(ProviderThread::id);
         let worker = session_id.and_then(|id| self.worker(id));
@@ -504,6 +535,11 @@ impl LocalIndex {
                     }
                     ProviderThread::Codex(id) => {
                         usage.is_some() || self.rollouts().ids().any(|known| known == id)
+                    }
+                    ProviderThread::Antigravity(id) => {
+                        t3.is_some()
+                            || usage.is_some()
+                            || crate::t3::maps_session(self.env(), ProviderThread::Antigravity(id))
                     }
                 }
         });
@@ -557,7 +593,9 @@ impl LocalIndex {
             context_window,
             percent,
             last_active: usage.as_ref().map(ContextUse::last_active),
-            cache_warm: usage.as_ref().map(|usage| usage.cache_warm(self.now)),
+            cache_warm: session
+                .filter(|session| session.auto_compacts())
+                .and_then(|_| usage.as_ref().map(|usage| usage.cache_warm(self.now))),
             compacted_at: usage.as_ref().and_then(ContextUse::compacted_at),
             parent_t3_thread: t3.and_then(|t3| t3.parent.clone()),
             child_thread: t3.and_then(|t3| self.link_of(&t3.id)).map(LinkView::info),
@@ -1131,6 +1169,119 @@ mod tests {
             found(&index, OLD, false),
             vec![(OLD.to_owned(), ThreadHost::Terminal, ThreadState::Idle)]
         );
+    }
+
+    #[test]
+    fn antigravity_thread_resolves_session_context_and_skips_idle_compaction() {
+        const T3_AG: &str = "44d1e351-3524-4306-bc02-7efed9f59bba";
+        const AG_CONV: &str = "28b8c270-056c-470f-a343-dc1f12e453fe";
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        fs::create_dir_all(home.join(".t3/userdata")).unwrap();
+        let now = Utc::now();
+        let idle_at = (now - TimeDelta::minutes(57)).to_rfc3339();
+        V2State::create(&state_path(home))
+            .project("homebased", "/work/homebased")
+            .thread(T3_AG, "Antigravity Thread", false)
+            .native("antigravity", AG_CONV, T3_AG)
+            .context_usage(AG_CONV, 262_144, Some(1_048_576), &idle_at);
+
+        let mut src = sources(home);
+        src.waiting.insert(AG_CONV.parse().unwrap());
+        let index = LocalIndex::load(src, now).unwrap();
+
+        // lookup works by both T3 thread id and Antigravity conversation UUID
+        let by_t3 = index.find(&ThreadRef::parse(T3_AG).unwrap(), false);
+        let by_session = index.find(&ThreadRef::parse(AG_CONV).unwrap(), false);
+        assert_eq!(by_t3.len(), 1);
+        assert_eq!(by_session.len(), 1);
+        let ctx = &by_t3[0];
+        assert_eq!(ctx.t3_thread.as_deref(), Some(T3_AG));
+        assert_eq!(ctx.provider, Some(Provider::Antigravity));
+        assert_eq!(ctx.session, Some(AG_CONV.parse().unwrap()));
+        assert_eq!(ctx.session_exists, Some(true));
+        assert_eq!(ctx.state, ThreadState::Waiting);
+        assert_eq!(ctx.tokens, Some(262_144));
+        assert_eq!(ctx.context_window, Some(1_048_576));
+        assert_eq!(ctx.percent, Some(25.0));
+        assert_eq!(ctx.cache_warm, None);
+        assert_eq!(by_session[0].t3_thread, ctx.t3_thread);
+
+        // Antigravity is excluded from automatic idle compaction
+        assert!(index.idle_compaction_due().is_empty());
+    }
+
+    #[test]
+    fn earlier_antigravity_session_is_found_by_uuid_and_prefix_and_compaction_stays_scoped() {
+        const T3_AG: &str = "44d1e351-3524-4306-bc02-7efed9f59bba";
+        const OLD_CONV: &str = "1111aaaa-056c-470f-a343-dc1f12e453fe";
+        const NEW_CONV: &str = "2222bbbb-056c-470f-a343-dc1f12e453fe";
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        fs::create_dir_all(home.join(".t3/userdata")).unwrap();
+        let now = Utc::now();
+        let old_at = (now - TimeDelta::hours(2)).to_rfc3339();
+        let new_at = (now - TimeDelta::minutes(5)).to_rfc3339();
+        let state = V2State::create(&state_path(home))
+            .project("homebased", "/work/homebased")
+            .thread(T3_AG, "Rotating Antigravity Thread", false)
+            .native("antigravity", OLD_CONV, T3_AG)
+            .context_usage(OLD_CONV, 200_000, Some(1_048_576), &old_at)
+            .native("antigravity", NEW_CONV, T3_AG)
+            .context_usage(NEW_CONV, 120_000, Some(1_048_576), &new_at);
+        drop(state);
+
+        // record a completed compaction on the earlier provider thread only
+        let db = rusqlite::Connection::open(state_path(home)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                provider_thread_id TEXT,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let compacted_at = "2026-11-28T10:00:00Z";
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             (turn_item_id, thread_id, provider_thread_id, ordinal, type, status, updated_at, payload_json)
+             VALUES ('item-1', ?1, ?2, 1000001, 'compaction', 'completed', ?3, ?4)",
+            rusqlite::params![
+                T3_AG,
+                format!("provider-thread:{OLD_CONV}"),
+                compacted_at,
+                serde_json::json!({ "completedAt": compacted_at }).to_string(),
+            ],
+        )
+        .unwrap();
+        drop(db);
+
+        let index = LocalIndex::load(sources(home), now).unwrap();
+
+        // active session has no compaction of its own
+        let active = index.find(&ThreadRef::parse(T3_AG).unwrap(), false);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].session, Some(NEW_CONV.parse().unwrap()));
+        assert_eq!(active[0].compacted_at, None);
+
+        // earlier session is found by exact UUID and prefix, and keeps its own compaction timestamp
+        let by_old_uuid = index.find(&ThreadRef::parse(OLD_CONV).unwrap(), false);
+        let by_old_prefix = index.find(&ThreadRef::parse("1111aaaa").unwrap(), true);
+        assert_eq!(by_old_uuid.len(), 1);
+        assert_eq!(by_old_prefix.len(), 1);
+        assert_eq!(by_old_uuid[0].provider, Some(Provider::Antigravity));
+        assert_eq!(by_old_uuid[0].session, Some(OLD_CONV.parse().unwrap()));
+        assert_eq!(by_old_uuid[0].tokens, Some(200_000));
+        assert_eq!(
+            by_old_uuid[0].compacted_at.map(|at| at.to_rfc3339()),
+            Some("2026-11-28T10:00:00+00:00".to_owned())
+        );
+        assert_eq!(by_old_prefix[0].session, by_old_uuid[0].session);
     }
 
     #[test]

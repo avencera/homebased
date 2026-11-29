@@ -1,8 +1,8 @@
 # Send a direct message to a session or thread
 
-`homebased message send` sends one message to a Claude Code session or a Codex
-thread on this or another Fleet machine, or to the running Claude worker of a
-Homebased task.
+`homebased message send` sends one message to a Claude Code session, a Codex
+thread, or a T3-owned Antigravity conversation on this or another Fleet
+machine, or to the running Claude worker of a Homebased task.
 
 ## Choose the destination
 
@@ -27,8 +27,9 @@ homebased --json message send \
 `--machine` accepts a known machine name or stable machine UUID, and stays
 required with `--thread`. `--thread` accepts any thread reference that
 [threads.md](threads.md#thread-references) lists: a Claude Code session id
-(`$CLAUDE_CODE_SESSION_ID`), a Codex thread UUID, T3 chip text, `thread_<id>`,
-or a `t3-thread://` link. The sender looks it up on that machine and sends to
+(`$CLAUDE_CODE_SESSION_ID`), a Codex thread UUID, an Antigravity conversation
+UUID (`$ANTIGRAVITY_CONVERSATION_ID`), T3 chip text, `thread_<id>`, or a
+`t3-thread://` link. The sender looks it up on that machine and sends to
 the thread's session; a T3 thread that has not started a session yet is a
 usage error, and a reference that names several threads fails with
 `thread_ref_ambiguous`. When the lookup finds nothing or cannot run, such as
@@ -96,7 +97,8 @@ that it acted on the message.
 ## Choose the source and conversation
 
 By default, the CLI uses `HOMEBASED_TASK_ID` as the source task. Otherwise, it
-uses `CODEX_THREAD_ID`, then `CODEX_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`, as the source thread. Pass one
+uses `CODEX_THREAD_ID`, then `CODEX_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`,
+then `ANTIGRAVITY_CONVERSATION_ID`, as the source thread. Pass one
 explicit source when these values are not set or when you need a different
 reply route:
 
@@ -109,7 +111,7 @@ The flags are mutually exclusive. The queued `HOMEBASED_MESSAGE` JSON has a
 `source` route with the source machine and thread or task. A recipient can use
 the source route to reply.
 
-The receiver delivers the line in one of three ways:
+The receiver delivers the line in one of four ways:
 
 - A live Claude Code session gets it as its next user turn through its
   messaging socket. When a T3 Code thread owns the session, T3 takes the
@@ -117,6 +119,8 @@ The receiver delivers the line in one of three ways:
 - A Claude Code session with no live process gets it as a new turn in the T3
   Code thread that owns the session. If no T3 thread owns the session, the
   send fails with `message_delivery_failed`.
+- An Antigravity conversation owned by a T3 Code thread gets it as a new turn
+  in that T3 thread.
 - A Codex thread that a T3 Code thread owns gets it as a new turn in that
   thread, so T3 shows it. If T3 cannot take it, or no T3 thread owns the Codex
   thread, it goes through `codex queue`.

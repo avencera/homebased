@@ -70,9 +70,9 @@
 	}
 
 	// the server answers warm as of its last read, so let a countdown that hit
-	// zero since then count as cold
+	// zero since then count as cold; null means the provider has no 1-hour cache window
 	function warm(thread: ContextThread): boolean {
-		return thread.cache_warm && cacheLeft(thread) > 0;
+		return thread.cache_warm === true && cacheLeft(thread) > 0;
 	}
 
 	function expiring(thread: ContextThread): boolean {
@@ -100,8 +100,13 @@
 	const tiers = $derived.by((): Tier[] => {
 		const pick = (settled: boolean, isWarm: boolean) =>
 			listed.filter(
-				(thread) => thread.settled === settled && warm(thread) === isWarm && !expiring(thread)
+				(thread) =>
+					thread.cache_warm !== null &&
+					thread.settled === settled &&
+					warm(thread) === isWarm &&
+					!expiring(thread)
 			);
+		const noCacheWindow = listed.filter((thread) => thread.cache_warm === null && !thread.settled);
 		return [
 			{
 				key: 'active',
@@ -115,6 +120,13 @@
 				title: 'Settled in T3, last hour',
 				note: 'cache warm',
 				threads: pick(true, true),
+				stale: false
+			},
+			{
+				key: 'antigravity',
+				title: 'Active, Antigravity',
+				note: 'no one-hour prompt cache window',
+				threads: newestFirst(noCacheWindow),
 				stale: false
 			},
 			{
@@ -217,7 +229,7 @@
 		return `${Math.round((100 * thread.tokens) / thread.context_window)}%`;
 	}
 
-	const PROVIDER_NAMES = { claude: 'Claude', codex: 'Codex' } as const;
+	const PROVIDER_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' } as const;
 
 	const ESTIMATE_NOTE =
 		"Estimated from the summary until the thread's next message reports the size";
@@ -245,10 +257,10 @@
 
 	<p class="mt-2 max-w-4xl text-muted-foreground">
 		{showSmall
-			? 'Every open T3 Claude and Codex thread.'
-			: `Open T3 Claude and Codex threads whose context is at least ${tokens(minTokens)} tokens.`} Compacting
-		while the cache is warm reads the context at the cached price. A cold thread pays one full read, which
-		its next message would pay anyway, and every later request then reads the short summary.
+			? 'Every open T3 Claude, Codex, and Antigravity thread.'
+			: `Open T3 Claude, Codex, and Antigravity threads whose context is at least ${tokens(minTokens)} tokens.`}
+		Compacting while the cache is warm reads the context at the cached price. A cold thread pays one full
+		read, which its next message would pay anyway, and every later request then reads the short summary.
 	</p>
 
 	<div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -451,7 +463,9 @@
 						'shrink-0 rounded px-1.5 text-[11px] leading-5 font-medium',
 						thread.provider === 'codex'
 							? 'bg-sky-500/15 text-sky-800 dark:text-sky-200'
-							: 'bg-orange-500/15 text-orange-800 dark:text-orange-200'
+							: thread.provider === 'antigravity'
+								? 'bg-violet-500/15 text-violet-800 dark:text-violet-200'
+								: 'bg-orange-500/15 text-orange-800 dark:text-orange-200'
 					]}
 				>
 					{PROVIDER_NAMES[thread.provider]}
@@ -533,7 +547,9 @@
 		</span>
 		<span class="text-muted-foreground"><Elapsed from={thread.last_active} /></span>
 		<span class="tabular-nums">
-			{#if !warm(thread)}
+			{#if thread.cache_warm === null}
+				<span class="text-muted-foreground" title="No one-hour prompt cache window">—</span>
+			{:else if !warm(thread)}
 				<span class="text-muted-foreground">cold</span>
 			{:else if urgent}
 				<span
@@ -602,7 +618,7 @@
 >
 	{target ? PROVIDER_NAMES[target.provider] : 'The agent'} replaces the thread's history with a summary.
 	Messages sent during the compaction wait until it finishes.
-	{#if target && !warm(target)}
+	{#if target && target.cache_warm !== null && !warm(target)}
 		The cache is cold, so the compaction reads the full {tokens(target.tokens)} tokens once.
 	{/if}
 </ConfirmDialog>

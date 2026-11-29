@@ -234,17 +234,8 @@ async fn resolve_destination(recipient: &Recipient) -> Result<(ThreadId, PathBuf
 fn resolve_destination_sync(recipient: &Recipient) -> Result<(ThreadId, PathBuf), AppError> {
     let selected = match recipient {
         Recipient::Thread { thread } => {
-            // delivery also looks for a Claude session before a Codex thread
-            if let Some(cwd) = claude_session_cwd(*thread)? {
-                return Ok((*thread, cwd));
-            }
-            local_sessions()?
-                .into_iter()
-                .filter(|session| session.thread == *thread)
-                .max_by_key(|session| session.modified)
-                .ok_or_else(|| AppError::AgentThreadNotFound {
-                    selector: thread.to_string(),
-                })?
+            let home = receiver_home()?;
+            return resolve_thread_in(&home, session_directory, *thread);
         }
         // a cwd selects only Codex threads: headless Claude workers share their
         // owner's cwd and registry shape, so the newest session there is often a worker
@@ -262,18 +253,64 @@ fn resolve_destination_sync(recipient: &Recipient) -> Result<(ThreadId, PathBuf)
     Ok((selected.thread, selected.cwd))
 }
 
-/// Working directory of the local Claude Code session with this id, if one owns it
-fn claude_session_cwd(thread: ThreadId) -> Result<Option<PathBuf>, AppError> {
-    let home = std::env::var_os("HOME")
+fn resolve_thread_in(
+    home: &Path,
+    codex_sessions_dir: impl FnOnce() -> Result<PathBuf, AppError>,
+    thread: ThreadId,
+) -> Result<(ThreadId, PathBuf), AppError> {
+    // delivery also looks for Claude, then Antigravity, before Codex;
+    // a T3 state error must not block a standalone Codex thread, and Codex
+    // configuration is only checked if neither Claude nor Antigravity matched
+    if let Some(cwd) = claude_session_cwd_in(home, thread)? {
+        return Ok((thread, cwd));
+    }
+    let t3_error = match antigravity_session_cwd_in(home, thread) {
+        Ok(Some(cwd)) => return Ok((thread, cwd)),
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    let sessions_dir = codex_sessions_dir()?;
+    match local_sessions_in(&sessions_dir)?
+        .into_iter()
+        .filter(|session| session.thread == thread)
+        .max_by_key(|session| session.modified)
+    {
+        Some(session) => Ok((session.thread, session.cwd)),
+        None => Err(t3_error.unwrap_or_else(|| AppError::AgentThreadNotFound {
+            selector: thread.to_string(),
+        })),
+    }
+}
+
+fn receiver_home() -> Result<PathBuf, AppError> {
+    std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| AppError::MessageUnavailable {
             message: "receiver HOME is unavailable".into(),
-        })?;
-    ClaudeInbox::session_cwd(&home, thread).map_err(|error| {
+        })
+}
+
+/// Working directory of the local Claude Code session with this id, if one owns it
+fn claude_session_cwd_in(home: &Path, thread: ThreadId) -> Result<Option<PathBuf>, AppError> {
+    ClaudeInbox::session_cwd(home, thread).map_err(|error| {
         tracing::warn!(%thread, "Claude session metadata unavailable: {error}");
         AppError::MessageUnavailable {
             message: format!("cannot inspect local Claude session metadata: {error}"),
+        }
+    })
+}
+
+/// Working directory of the local T3-owned Antigravity conversation with this id, if any
+fn antigravity_session_cwd_in(home: &Path, thread: ThreadId) -> Result<Option<PathBuf>, AppError> {
+    let env = crate::t3::T3Env::new(
+        home.to_path_buf(),
+        std::env::var_os("PATH").unwrap_or_default(),
+    );
+    crate::t3::antigravity_session_cwd(&env, thread).map_err(|error| {
+        tracing::warn!(%thread, "T3 Antigravity session metadata unavailable: {error}");
+        AppError::MessageUnavailable {
+            message: format!("cannot inspect local T3 Antigravity session metadata: {error}"),
         }
     })
 }
@@ -323,9 +360,13 @@ struct SessionMetaPayload {
 
 fn local_sessions() -> Result<Vec<LocalSession>, AppError> {
     let root = session_directory()?;
+    local_sessions_in(&root)
+}
+
+fn local_sessions_in(root: &Path) -> Result<Vec<LocalSession>, AppError> {
     let mut files = Vec::new();
-    match fs::metadata(&root) {
-        Ok(metadata) if metadata.is_dir() => collect_rollouts(&root, &mut files)?,
+    match fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => collect_rollouts(root, &mut files)?,
         Ok(_) => {
             return Err(session_unavailable(
                 "Codex sessions path is not a directory",
@@ -514,5 +555,63 @@ mod tests {
         assert_eq!(body["body"], "Please review this change");
         assert_eq!(body["source"]["kind"], "task");
         assert!(body["source"].get("task").is_some());
+    }
+
+    #[test]
+    fn corrupt_t3_state_does_not_block_codex_message_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let userdata = home.join(".t3/userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        std::fs::write(userdata.join("statev2.sqlite"), "not a sqlite database").unwrap();
+
+        let codex_thread = ThreadId(Uuid::now_v7());
+        let sessions = home.join(".codex/sessions/2026/11/28");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let meta = json!({
+            "type": "session_meta",
+            "payload": { "id": codex_thread.to_string(), "cwd": "/work/codex" }
+        });
+        std::fs::write(
+            sessions.join(format!("rollout-2026-11-28T00-00-00-{codex_thread}.jsonl")),
+            format!("{meta}\n"),
+        )
+        .unwrap();
+
+        let sessions_root = home.join(".codex/sessions");
+        let (resolved, cwd) =
+            super::resolve_thread_in(home, || Ok(sessions_root.clone()), codex_thread).unwrap();
+        assert_eq!(resolved, codex_thread);
+        assert_eq!(cwd, PathBuf::from("/work/codex"));
+
+        // an unknown thread still surfaces the T3 state error rather than claiming not found
+        let missing = ThreadId(Uuid::now_v7());
+        assert!(matches!(
+            super::resolve_thread_in(home, || Ok(sessions_root.clone()), missing),
+            Err(crate::error::AppError::MessageUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_codex_home_does_not_block_antigravity_message_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let userdata = home.join(".t3/userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        let antigravity_thread = ThreadId(Uuid::now_v7());
+        crate::t3::test_support::V2State::create(&userdata.join("statev2.sqlite"))
+            .project("Antigravity project", "/work/ag")
+            .thread("t3-ag-msg", "Antigravity thread", false)
+            .native("antigravity", &antigravity_thread.to_string(), "t3-ag-msg");
+
+        let broken_codex_home = || {
+            Err(crate::error::AppError::MessageUnavailable {
+                message: "CODEX_HOME is empty".into(),
+            })
+        };
+        let (resolved, cwd) =
+            super::resolve_thread_in(home, broken_codex_home, antigravity_thread).unwrap();
+        assert_eq!(resolved, antigravity_thread);
+        assert_eq!(cwd, PathBuf::from("/work/ag"));
     }
 }

@@ -27,7 +27,8 @@ use crate::waiting::{Parking, WaitTargets};
 pub(crate) use delivery::{
     CodexWakeError, OriginSession, PendingRetry, PendingT3Send, ReachableOrigin, append_fallback,
     check_saved_callback, find_saved_inbox_origin, retry_pending_t3, send_codex_queue_attempt,
-    send_saved_queue_attempt, send_t3_claude, wake_codex_thread, wake_stopped_session,
+    send_saved_queue_attempt, send_t3_claude, wake_antigravity_thread, wake_codex_thread,
+    wake_stopped_session,
 };
 pub use delivery::{QUEUE_ATTEMPT_TIMEOUT, QUEUE_ATTEMPT_TIMEOUT_SECS};
 

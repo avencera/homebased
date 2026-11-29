@@ -27,8 +27,8 @@ Every subcommand takes the same references:
 | T3 chip text, copied whole | `[Thread: Fix upload; ref=910af7b5-…]` |
 | T3 thread id | `thread_3f2a…`, or the bare id, or the `threadId: …` line of a `<t3_context>` block |
 | T3 link | `t3-thread://v2/<environment>/<id>`; the environment picks the machine |
-| Claude Code session or Codex thread | its UUID |
-| Nothing | the calling thread itself (`T3CODE_THREAD_ID`, `CODEX_THREAD_ID`, or `CLAUDE_CODE_SESSION_ID`) |
+| Claude Code session, Codex thread, or Antigravity conversation | its UUID |
+| Nothing | the calling thread itself (`T3CODE_THREAD_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`) |
 | `--task <id>` | the origin thread of a Homebased task |
 | `--worker <id>` | the worker session of a Homebased task |
 
@@ -44,8 +44,8 @@ Every subcommand takes the same references:
 Each entry has `machine_name`, `host` (`t3`, `worker`, or `terminal`), `provider`, `session`, `t3_thread`, `t3_link`, `title`, `state`, and the context fields:
 
 - `tokens`: context size of the last request or compaction. `tokens_estimated` is `true` right after a compaction, until the next request.
-- `context_window` and `percent`: Codex records the window; Claude does not, so both are `null` for Claude.
-- `last_active`, `cache_warm` (whether the one-hour prompt cache is still warm, so compacting is cheap), and `compacted_at`, the last compaction within the last 4 MiB of the transcript or rollout.
+- `context_window` and `percent`: Codex and Antigravity record the window; Claude does not, so both are `null` for Claude.
+- `last_active`, `cache_warm` (for Claude and Codex: whether the one-hour prompt cache is still warm, so compacting is cheap; `null` for Antigravity), and `compacted_at`, the last compaction within the last 4 MiB of the transcript or rollout (or the latest completed compaction item in T3 for Antigravity).
 - `state`: `running`, `idle`, `waiting` (a homebased task or job still owes it events, as for a thread that sleeps with `homebased wait --long`, T3 is due to wake it with a T3 subagent's report, or a child thread it launched has not reported yet), `settled`, `archived`, or `unknown` (no usage recorded yet). A thread waiting on its T3 subagents or child threads shows `waiting`, not `idle`. A wait registered with `t3_background_wait` on a command outside homebased does not count, since homebased cannot read it from T3.
 - `task_finished`: `true` when T3 records the delegated task the thread runs as ended (completed, failed, cancelled, or interrupted) and no run is left. Human output shows such an idle thread as `finished`. A new message to the child starts a new task, so it reads `false` again. `false` for a thread T3 records no task for.
 - `settled`: whether T3 settled the thread in its sidebar. `state` shows `waiting` instead while a homebased task still owes the thread events or a T3 subagent is due to report to it, so read this flag, not `state`, to tell whether T3 is done with it.

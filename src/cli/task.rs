@@ -757,7 +757,7 @@ pub(super) fn select_thread(
 ) -> Result<ThreadId, AppError> {
     explicit.or(default).ok_or_else(|| AppError::Usage {
         message:
-            "pass --thread or set CODEX_THREAD_ID, CODEX_SESSION_ID, or CLAUDE_CODE_SESSION_ID"
+            "pass --thread or set CODEX_THREAD_ID, CODEX_SESSION_ID, CLAUDE_CODE_SESSION_ID, or ANTIGRAVITY_CONVERSATION_ID"
                 .into(),
     })
 }

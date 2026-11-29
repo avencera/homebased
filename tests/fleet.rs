@@ -104,6 +104,7 @@ impl Daemon {
             .env_remove("CODEX_THREAD_ID")
             .env_remove("CODEX_SESSION_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env_remove("HOMEBASED_WEB_LISTEN");
         if let Some(codex) = &self.codex_override {
             cmd.env("HOMEBASED_CODEX", codex);

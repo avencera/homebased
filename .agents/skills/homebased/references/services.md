@@ -23,7 +23,7 @@ homebased service start --name watcher --max 2h -- sh -c 'cargo watch -x check'
 
 ## Ownership and cleanup
 
-A service belongs to the thread that started it, found as for `task run`: a worker's parent task thread, otherwise `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`. It ends when one of these happens first:
+A service belongs to the thread that started it, found as for `task run`: a worker's parent task thread, otherwise `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`. It ends when one of these happens first:
 
 - `homebased service stop <id>`. It stops the whole process group, SIGTERM first and SIGKILL after 10 seconds, and returns once the service has ended. Stopping an ended service succeeds and changes nothing.
 - The owner's T3 thread is archived, settled, finished with its delegated task, or deleted. The daemon checks about once a minute, and a thread it cannot find must stay missing for several checks in a row. An owner outside T3, such as a terminal session, is not followed: stop its services yourself.

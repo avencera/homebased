@@ -14,7 +14,8 @@ use crate::callback::stale_context::Resumption;
 use crate::callback::{
     CodexWakeError, HomebasedEvent, OriginSession, PendingRetry, PendingT3Send, ReachableOrigin,
     append_fallback, check_saved_callback, find_saved_inbox_origin, retry_pending_t3,
-    send_codex_queue_attempt, send_t3_claude, wake_codex_thread, wake_stopped_session,
+    send_codex_queue_attempt, send_t3_claude, wake_antigravity_thread, wake_codex_thread,
+    wake_stopped_session,
 };
 use crate::daemon::actors::{StoreMsg, WaiterRegistry, call, send_reply};
 use crate::domain::{ActiveTurn, TaskId, ThreadId};
@@ -454,13 +455,31 @@ pub(crate) async fn dispatch_inbox(
         let route = call(&store, |reply| StoreMsg::OriginRoute { id, reply })
             .await?
             .ok_or(AppError::RouteNotFound { task: id })?;
+        let callback_error = if attempts < 3 && !route.thread.is_detached() {
+            match check_saved_callback(&route.callback) {
+                Ok(()) => None,
+                Err(error) => {
+                    // only a plain Codex route needs the saved Codex binary
+                    let context = route.callback.clone();
+                    let thread = route.thread;
+                    let needs_codex = run_blocking("origin callback check", move || {
+                        matches!(
+                            find_saved_inbox_origin(&context, thread),
+                            Ok(OriginSession::Codex)
+                        )
+                    })
+                    .await?;
+                    needs_codex.then_some(error)
+                }
+            }
+        } else {
+            None
+        };
         let outcome = if attempts >= 3 {
             AttemptOutcome::Settle(DeliveryOutcome::Permanent(last_error.unwrap_or_else(
                 || "queue attempt budget exhausted after daemon restart".into(),
             )))
-        } else if !route.thread.is_detached()
-            && let Err(error) = check_saved_callback(&route.callback)
-        {
+        } else if let Some(error) = callback_error {
             AttemptOutcome::Settle(DeliveryOutcome::Permanent(error))
         } else if let Err(error) = home.prepare_task(id) {
             AttemptOutcome::Settle(DeliveryOutcome::Permanent(format!(
@@ -862,6 +881,7 @@ impl OriginAttempt {
             Ok(OriginSession::Reachable(origin)) => self.send(origin).await,
             Ok(OriginSession::T3Claude(origin)) => self.send_t3_claude(origin).await,
             Ok(OriginSession::Stopped) => self.wake(callback).await,
+            Ok(OriginSession::T3Antigravity) => self.wake_antigravity().await,
             Ok(OriginSession::T3Codex) => self.wake_codex().await,
             Ok(OriginSession::Codex) => self.send_codex(None).await,
             Err(error) => Ok(AttemptOutcome::Settle(DeliveryOutcome::Retryable(error))),
@@ -950,6 +970,30 @@ impl OriginAttempt {
             }
             Err(CodexWakeError::NotStarted(reason)) => attempt.send_codex(Some(reason)).await,
         }
+    }
+
+    /// Send to a T3-owned Antigravity conversation through T3
+    async fn wake_antigravity(self) -> Result<AttemptOutcome, AppError> {
+        let thread = self.thread;
+        let woken = run_blocking("T3 Antigravity wake", move || {
+            wake_antigravity_thread(
+                &self.context,
+                thread,
+                &self.line,
+                &self.paths.callback_log,
+                &self.pending,
+                self.gate(),
+            )
+        })
+        .await?;
+        Ok(match woken {
+            Ok(()) => AttemptOutcome::Settle(DeliveryOutcome::Delivered),
+            Err(SendFailure::Suppressed) => AttemptOutcome::Suppressed,
+            Err(SendFailure::Failed(reason)) => AttemptOutcome::WakeFailed(reason),
+            Err(SendFailure::Held(reason)) => {
+                AttemptOutcome::Settle(DeliveryOutcome::Deferred(reason))
+            }
+        })
     }
 
     /// Wake a stopped Claude session through T3 unless another attempt woke it recently

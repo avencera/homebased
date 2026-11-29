@@ -18,8 +18,8 @@ homebased thread answer <ref> --request <id> --answer <text>... [--machine <name
 
 A thread reference is T3 chip text (`[Thread: <title>; ref=<ref>]`),
 `thread_<id>`, a `t3-thread://v2/<environment>/<id>` link, a bare T3 id (or the
-`threadId: <id>` line of a `<t3_context>` block), a Claude Code session id, or
-a Codex thread id. A chip's `ref` is the id of a context record in the message
+`threadId: <id>` line of a `<t3_context>` block), a Claude Code session id, a
+Codex thread id, or an Antigravity conversation id. A chip's `ref` is the id of a context record in the message
 that carried the chip, not a thread id, and is unique only within that
 message. Run from a T3 thread, homebased reads the record in the newest of that
 thread's last 200 user messages that carries the ref; otherwise, or when none
@@ -57,9 +57,10 @@ provider, session, T3 id and link, title, state (`waiting` when a homebased task
 or job still owes the thread events, T3 is due to wake it with a T3
 subagent's report, or a child thread it launched with `t3 launch --child` has not
 reported yet), context tokens, context window
-and percent (Codex only), last activity in US Central, whether the prompt cache
-is warm, and the last compaction, looked up as far as 4 MiB back in the
-transcript or rollout. `--children` adds every T3 subagent the calling
+and percent (Codex and Antigravity), last activity in US Central, whether the
+prompt cache is warm (Claude and Codex), and the last compaction, looked up as
+far as 4 MiB back in the transcript or rollout (or from T3's compaction turn
+items for Antigravity). `--children` adds every T3 subagent the calling
 T3 thread started with `delegate_task`, with the parent link read from T3's thread
 lineage, and every child thread it launched with `t3 launch --child`, on any
 machine, with a `child_thread` record of its link, its parent, and whether its

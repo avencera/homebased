@@ -125,12 +125,14 @@ pub enum TaskNameError {
 }
 
 /// Environment variables that name the calling agent's own thread, in
-/// precedence order. A Claude Code session id is a thread id: delivery sends to
-/// its session inbox instead of `codex queue`
-pub const THREAD_ENV_VARS: [&str; 3] = [
+/// precedence order. A Claude Code session id or Antigravity conversation id
+/// is a thread id: delivery routes it through T3 Code or a Claude session
+/// inbox instead of `codex queue`
+pub const THREAD_ENV_VARS: [&str; 4] = [
     "CODEX_THREAD_ID",
     "CODEX_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
 /// The calling agent's own thread, from the first of [`THREAD_ENV_VARS`] that is set
@@ -179,7 +181,7 @@ impl ActiveTurn {
     }
 }
 
-/// Codex thread or Claude Code session that submitted the task
+/// Codex thread, Claude Code session, or Antigravity conversation that submitted the task
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ThreadId(pub Uuid);

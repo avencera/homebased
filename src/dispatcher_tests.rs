@@ -250,6 +250,207 @@ async fn ordered_callbacks_use_saved_origin_and_skip_state_only() {
 }
 
 #[tokio::test]
+async fn t3_owned_antigravity_callback_uses_t3_without_codex_queue_or_cold_compaction() {
+    let (_dir, home, mut route) =
+        fixture("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\nexit 0\n");
+    // Antigravity delivery never needs a Codex binary on disk
+    route.callback.codex = crate::submission::CallbackExecutable::Unavailable {
+        reason: "codex is not installed".into(),
+    };
+    let server = FakeT3Server::start(
+        Some(2),
+        vec![
+            FakeResponse::http(200, &serde_json::json!({ "ticket": "fake-ticket" })),
+            FakeResponse::WebSocket(vec![rpc_exit(
+                serde_json::json!({ "_tag": "Success", "value": { "sequence": 11 } }),
+            )]),
+        ],
+    );
+    let userdata = configure_t3(
+        &mut route,
+        &server.origin,
+        i32::try_from(std::process::id()).unwrap(),
+    );
+    let commands = PathBuf::from(&route.callback.env.home).join("commands");
+    let stale_at = (chrono::Utc::now() - chrono::TimeDelta::hours(2)).to_rfc3339();
+    V2State::create(&userdata.join("statev2.sqlite"))
+        .thread(T3_THREAD_ID, "Antigravity thread", false)
+        .native("antigravity", &route.thread.to_string(), T3_THREAD_ID)
+        .context_usage(
+            &route.thread.to_string(),
+            300_000,
+            Some(1_048_576),
+            &stale_at,
+        );
+
+    let mut persisted = Store::open(&home.db_path()).unwrap();
+    persisted.insert_origin_route(&route).unwrap();
+    persisted
+        .accept_inbound_event(&event(&route, 1, true))
+        .unwrap();
+    drop(persisted);
+
+    dispatch(&home, route.task).await;
+
+    assert!(!commands.exists());
+    assert!(matches!(
+        Store::open(&home.db_path())
+            .unwrap()
+            .inbound_events(route.task)
+            .unwrap()[0]
+            .delivery,
+        DeliveryState::Delivered { .. }
+    ));
+    let ws = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "WS")
+        .collect::<Vec<_>>();
+    // exactly one dispatch: the event itself, with no automatic cold `/compact`
+    assert_eq!(ws.len(), 1);
+    let rpc: serde_json::Value = serde_json::from_str(&ws[0].body).unwrap();
+    assert_eq!(rpc["payload"]["threadId"], T3_THREAD_ID);
+    assert!(
+        rpc["payload"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("HOMEBASED_EVENT ")
+    );
+}
+
+#[tokio::test]
+async fn unavailable_t3_antigravity_wake_defers_without_codex_fallback() {
+    let (_dir, home, route) =
+        fixture("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\nexit 0\n");
+    let userdata = PathBuf::from(&route.callback.env.home).join(".t3/userdata");
+    std::fs::create_dir_all(&userdata).unwrap();
+    V2State::create(&userdata.join("statev2.sqlite"))
+        .thread(T3_THREAD_ID, "Antigravity thread", false)
+        .native("antigravity", &route.thread.to_string(), T3_THREAD_ID);
+    let commands = PathBuf::from(&route.callback.env.home).join("commands");
+
+    let mut persisted = Store::open(&home.db_path()).unwrap();
+    persisted.insert_origin_route(&route).unwrap();
+    persisted
+        .accept_inbound_event(&event(&route, 1, true))
+        .unwrap();
+    drop(persisted);
+
+    dispatch(&home, route.task).await;
+
+    assert!(!commands.exists());
+    assert!(matches!(
+        Store::open(&home.db_path())
+            .unwrap()
+            .inbound_events(route.task)
+            .unwrap()[0]
+            .delivery,
+        DeliveryState::AwaitingThread { .. }
+    ));
+}
+
+#[tokio::test]
+async fn deleted_t3_antigravity_callback_does_not_fall_back_to_codex_queue() {
+    let (_dir, home, route) =
+        fixture("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\nexit 0\n");
+    let userdata = PathBuf::from(&route.callback.env.home).join(".t3/userdata");
+    std::fs::create_dir_all(&userdata).unwrap();
+    let state_path = userdata.join("statev2.sqlite");
+    let state = V2State::create(&state_path)
+        .thread(T3_THREAD_ID, "Deleted Antigravity thread", false)
+        .native("antigravity", &route.thread.to_string(), T3_THREAD_ID);
+    drop(state);
+    rusqlite::Connection::open(&state_path)
+        .unwrap()
+        .execute(
+            "UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-11-28T00:00:00Z'
+             WHERE thread_id = ?1",
+            [T3_THREAD_ID],
+        )
+        .unwrap();
+    let commands = PathBuf::from(&route.callback.env.home).join("commands");
+
+    let mut persisted = Store::open(&home.db_path()).unwrap();
+    persisted.insert_origin_route(&route).unwrap();
+    persisted
+        .accept_inbound_event(&event(&route, 1, true))
+        .unwrap();
+    drop(persisted);
+
+    dispatch(&home, route.task).await;
+
+    assert!(!commands.exists());
+    assert!(matches!(
+        Store::open(&home.db_path())
+            .unwrap()
+            .inbound_events(route.task)
+            .unwrap()[0]
+            .delivery,
+        DeliveryState::AwaitingThread { .. }
+    ));
+}
+
+#[tokio::test]
+async fn unreadable_t3_state_retries_instead_of_falling_back_to_codex_queue() {
+    let (_dir, home, route) =
+        fixture("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\nexit 0\n");
+    let userdata = PathBuf::from(&route.callback.env.home).join(".t3/userdata");
+    std::fs::create_dir_all(&userdata).unwrap();
+    std::fs::write(userdata.join("statev2.sqlite"), "not a sqlite database").unwrap();
+    let commands = PathBuf::from(&route.callback.env.home).join("commands");
+
+    let mut persisted = Store::open(&home.db_path()).unwrap();
+    persisted.insert_origin_route(&route).unwrap();
+    persisted
+        .accept_inbound_event(&event(&route, 1, true))
+        .unwrap();
+    drop(persisted);
+
+    dispatch(&home, route.task).await;
+
+    assert!(!commands.exists());
+    let delivery = &Store::open(&home.db_path())
+        .unwrap()
+        .inbound_events(route.task)
+        .unwrap()[0]
+        .delivery;
+    assert!(
+        matches!(delivery, DeliveryState::DeliveryFailed { attempts: 3, .. }),
+        "expected 3 retries ending in DeliveryFailed, got {delivery:?}"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_t3_state_still_delivers_standalone_codex_rollout() {
+    let (_dir, home, route) =
+        fixture("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\nexit 0\n");
+    let userdata = PathBuf::from(&route.callback.env.home).join(".t3/userdata");
+    std::fs::create_dir_all(&userdata).unwrap();
+    std::fs::write(userdata.join("statev2.sqlite"), "not a sqlite database").unwrap();
+    write_rollout(&route, &route.thread.to_string(), 5, false);
+    let commands = PathBuf::from(&route.callback.env.home).join("commands");
+
+    let mut persisted = Store::open(&home.db_path()).unwrap();
+    persisted.insert_origin_route(&route).unwrap();
+    persisted
+        .accept_inbound_event(&event(&route, 1, true))
+        .unwrap();
+    drop(persisted);
+
+    dispatch(&home, route.task).await;
+
+    assert_eq!(lines(&commands).len(), 1);
+    assert!(matches!(
+        Store::open(&home.db_path())
+            .unwrap()
+            .inbound_events(route.task)
+            .unwrap()[0]
+            .delivery,
+        DeliveryState::Delivered { .. }
+    ));
+}
+
+#[tokio::test]
 async fn t3_owned_codex_callback_uses_t3_without_codex_queue() {
     let (_dir, home, mut route) =
         fixture("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\nexit 0\n");

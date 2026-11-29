@@ -457,6 +457,28 @@ impl V2State {
         self
     }
 
+    /// Set `contextUsage` and `updated_at` on the provider thread row for `native_id`
+    pub(crate) fn context_usage(
+        self,
+        native_id: &str,
+        used_tokens: u64,
+        max_tokens: Option<u64>,
+        updated_at: &str,
+    ) -> Self {
+        let id = format!("provider-thread:{native_id}");
+        let usage = json!({ "usedTokens": used_tokens, "maxTokens": max_tokens });
+        self.0
+            .execute(
+                "UPDATE orchestration_v2_projection_provider_threads
+                 SET updated_at = ?2,
+                     payload_json = json_set(payload_json, '$.contextUsage', json(?3))
+                 WHERE provider_thread_id = ?1",
+                rusqlite::params![id, updated_at, usage.to_string()],
+            )
+            .unwrap();
+        self
+    }
+
     /// Select provider `instance` for the next turn of thread `thread_id`,
     /// which switches provider at that turn when its active provider thread
     /// is of another instance
