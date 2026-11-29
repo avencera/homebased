@@ -154,7 +154,11 @@ async fn deliver(
             reply,
         })
     };
-    if owner_put_away(service.owner_t3.clone()).await? {
+    // a standing service never owes an event, so a due one is a bad row
+    let Some(owned) = service.owned() else {
+        return Ok(settle("failed").await?);
+    };
+    if owner_put_away(owned.owner_t3.clone()).await? {
         return Ok(settle("suppressed").await?);
     }
     let Some(ending) = &record.ending else {
@@ -166,15 +170,21 @@ async fn deliver(
         .await
         .map_err(|error| Unsettled::Later(format!("read service log join: {error}")))??;
     let tail = tail.map_or_else(Vec::new, |tail| crate::service::tail_lines(&tail.text));
-    let payload = exited_payload(state.machine.identity.machine, record, ending, &tail);
+    let payload = exited_payload(
+        state.machine.identity.machine,
+        owned.owner,
+        record,
+        ending,
+        &tail,
+    );
     let line = format!("HOMEBASED_EVENT {payload}");
 
     let callback = call(&state.supervisor, |reply| SupervisorMsg::GetCallback {
         reply,
     })
     .await?;
-    let resumption = resumption(&state.store, service.owner).await?;
-    match deliver_service_event(&state.home, service, line, &callback, resumption).await? {
+    let resumption = resumption(&state.store, owned.owner).await?;
+    match deliver_service_event(&state.home, id, owned, line, &callback, resumption).await? {
         Some(DeliveryOutcome::Delivered) => Ok(settle("delivered").await?),
         None => Ok(settle("suppressed").await?),
         Some(DeliveryOutcome::Permanent(message)) => {

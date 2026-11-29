@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// Schema version this binary writes, stored in SQLite's `user_version`
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// One step that moves a database from version `N` to `N + 1`
 ///
@@ -19,7 +19,7 @@ pub const SCHEMA_VERSION: i64 = 26;
 type Migration = fn(&Connection) -> Result<(), rusqlite::Error>;
 
 /// Steps from version 1 up to [`SCHEMA_VERSION`]; add the next one at the end
-const MIGRATIONS: [Migration; 25] = [
+const MIGRATIONS: [Migration; 26] = [
     add_waiting_handoff,
     add_job_route_created_at,
     add_task_usage,
@@ -45,6 +45,7 @@ const MIGRATIONS: [Migration; 25] = [
     add_pruned_outputs,
     add_lineage_detach,
     add_pools,
+    add_standing_services,
 ];
 
 /// Version 2: waiting reports, the continuation release rule, and run chains
@@ -225,16 +226,11 @@ CREATE UNIQUE INDEX pool_machines_machine ON pool_machines (machine_id);
 
 /// Version 15: long-lived services that agents start and do not wait on
 fn add_services(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.execute_batch(SERVICES_TABLE)
+    conn.execute_batch(SERVICES_TABLE_V15)
 }
 
-/// One row per service, live or ended
-///
-/// `service_json` is fixed at start. The worker writes the process columns
-/// and `ending_json`; the daemon writes `stop_request` and may end a service
-/// whose worker is gone. `event_due` marks an end that owes the owner its one
-/// `SERVICE_EXITED` event, which settles like a watch event
-const SERVICES_TABLE: &str = "
+/// The services table version 15 made; [`add_standing_services`] rebuilds it
+const SERVICES_TABLE_V15: &str = "
 CREATE TABLE services (
     id TEXT PRIMARY KEY,
     owner_thread TEXT NOT NULL,
@@ -253,6 +249,63 @@ CREATE TABLE services (
     CHECK (event_due = 0 OR ended_at IS NOT NULL)
 );
 CREATE INDEX services_live ON services (owner_thread) WHERE ended_at IS NULL;
+CREATE INDEX services_events ON services (ended_at) WHERE event_due = 1 AND event_settled_at IS NULL;
+";
+
+/// Version 27: standing services, which config.toml declares and no thread owns
+///
+/// The table is rebuilt because SQLite cannot change a CHECK or drop a NOT
+/// NULL in place; nothing references it. Every row before this version has
+/// an owner and keeps it
+fn add_standing_services(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(&format!(
+        "ALTER TABLE services RENAME TO services_v26;
+         DROP INDEX IF EXISTS services_live;
+         DROP INDEX IF EXISTS services_events;
+         DROP INDEX IF EXISTS services_standing;
+         {SERVICES_TABLE}
+         INSERT INTO services (id, owner_thread, service_json, created_at, worker_pid,
+             child_json, started_at, ready_at, stop_request, ended_at, ending_json,
+             event_due, event_settled_at, event_delivery)
+         SELECT id, owner_thread, service_json, created_at, worker_pid, child_json,
+             started_at, ready_at, stop_request, ended_at, ending_json, event_due,
+             event_settled_at, event_delivery
+         FROM services_v26;
+         DROP TABLE services_v26;"
+    ))
+}
+
+/// One row per service, live or ended
+///
+/// `service_json` is fixed at start. The worker writes the process columns
+/// and `ending_json`; the daemon writes `stop_request` and may end a service
+/// whose worker is gone. A row has exactly one of `owner_thread`, the thread
+/// that started it, and `standing`, the config.toml name of a standing
+/// service. `event_due` marks an end that owes the owner its one
+/// `SERVICE_EXITED` event, which settles like a watch event; a standing
+/// service has no owner to owe one
+const SERVICES_TABLE: &str = "
+CREATE TABLE services (
+    id TEXT PRIMARY KEY,
+    owner_thread TEXT,
+    standing TEXT,
+    service_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    worker_pid INTEGER,
+    child_json TEXT,
+    started_at TEXT,
+    ready_at TEXT,
+    stop_request TEXT CHECK (stop_request IN ('stopped', 'owner_done', 'reconciled')),
+    ended_at TEXT,
+    ending_json TEXT CHECK ((ended_at IS NULL) = (ending_json IS NULL)),
+    event_due INTEGER NOT NULL DEFAULT 0 CHECK (event_due IN (0, 1)),
+    event_settled_at TEXT,
+    event_delivery TEXT CHECK ((event_settled_at IS NULL) = (event_delivery IS NULL)),
+    CHECK ((owner_thread IS NULL) <> (standing IS NULL)),
+    CHECK (event_due = 0 OR (ended_at IS NOT NULL AND owner_thread IS NOT NULL))
+);
+CREATE INDEX services_live ON services (owner_thread) WHERE ended_at IS NULL;
+CREATE INDEX services_standing ON services (standing, created_at) WHERE standing IS NOT NULL;
 CREATE INDEX services_events ON services (ended_at) WHERE event_due = 1 AND event_settled_at IS NULL;
 ";
 
@@ -1445,6 +1498,82 @@ mod tests {
         assert!(follow_up(1, "run-1").is_err());
         follow_up(1, "run-2").unwrap();
         assert!(follow_up(1, "run-3").is_err());
+    }
+
+    #[test]
+    fn a_service_saved_before_standing_services_keeps_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrate(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "DROP TABLE services; {}",
+                super::SERVICES_TABLE_V15
+            ))
+            .unwrap();
+            conn.pragma_update(None, "user_version", 26).unwrap();
+            let service = serde_json::json!({
+                "id": "01a1c0f8-575f-75f7-8f4b-a012f78dedeb",
+                "name": "api",
+                "owner": "4d9345d7-e506-40af-8d67-78de08bc397f",
+                "callback": {
+                    "env": { "path": "/bin", "home": "/tmp" },
+                    "cwd": "/tmp",
+                    "codex": { "type": "available", "path": "/bin/true" },
+                },
+                "cwd": "/tmp",
+                "command": ["pnpm", "dev"],
+                "readiness": { "kind": "spawned" },
+                "ready_timeout": "2m",
+                "max": "12h",
+                "created_at": "2026-11-08T12:00:00Z",
+            });
+            conn.execute(
+                "INSERT INTO services (id, owner_thread, service_json, created_at, stop_request)
+                 VALUES (?1, ?2, ?3, 'x', 'owner_done')",
+                rusqlite::params![
+                    service["id"].as_str(),
+                    service["owner"].as_str(),
+                    service.to_string()
+                ],
+            )
+            .unwrap();
+        }
+
+        let store = crate::store::Store::open(&path).unwrap();
+        let records = store.service_records(None, false).unwrap();
+        assert_eq!(records.len(), 1);
+        let owned = records[0].service.owned().unwrap();
+        assert_eq!(
+            owned.owner.to_string(),
+            "4d9345d7-e506-40af-8d67-78de08bc397f"
+        );
+        assert_eq!(
+            records[0].stop_request,
+            Some(crate::service::StopRequest::OwnerDone)
+        );
+        let fresh = Connection::open_in_memory().unwrap();
+        migrate(&fresh).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(columns(&conn, "services"), columns(&fresh, "services"));
+        // a row has an owner or a standing name, never both or neither
+        for (owner, standing) in [(Some("o"), Some("s")), (None, None)] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO services (id, owner_thread, standing, service_json, created_at)
+                     VALUES ('n', ?1, ?2, '{}', 'x')",
+                    rusqlite::params![owner, standing],
+                )
+                .is_err()
+            );
+        }
+        conn.execute(
+            "INSERT INTO services (id, standing, service_json, created_at, stop_request)
+             VALUES ('n', 'watcher', '{}', 'x', 'reconciled')",
+            [],
+        )
+        .unwrap();
     }
 
     #[test]

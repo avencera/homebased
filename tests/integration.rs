@@ -713,6 +713,8 @@ mod service;
 mod service_mode;
 #[path = "integration/source_rules.rs"]
 mod source_rules;
+#[path = "integration/standing_services.rs"]
+mod standing_services;
 #[path = "integration/submission.rs"]
 mod submission;
 #[path = "integration/threads.rs"]

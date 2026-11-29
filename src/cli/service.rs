@@ -82,11 +82,14 @@ pub enum ServiceCommand {
         command: Vec<String>,
     },
     /// List this thread's running services, with their state
+    ///
+    /// Standing services from config.toml belong to no thread, so they show
+    /// with `--all-threads` or outside an agent session
     List {
         /// Include services that ended
         #[arg(long)]
         ended: bool,
-        /// Services of every thread, not only the caller's
+        /// Services of every thread and standing services, not only the caller's
         #[arg(long)]
         all_threads: bool,
     },
@@ -100,7 +103,8 @@ pub enum ServiceCommand {
         tail: usize,
     },
     /// Stop a service and its process group, and wait until it has ended.
-    /// Idempotent: an ended service is left as it is
+    /// Idempotent: an ended service is left as it is. A standing service is
+    /// refused: remove it from config.toml instead
     Stop {
         /// Service id
         id: ServiceId,
@@ -199,17 +203,13 @@ async fn start(ctx: &Ctx, options: StartOptions) -> Result<ExitCode, AppError> {
 
     let human = format!("started {id} ({}, ready: {})", view.name, view.readiness);
     ctx.print_id(&id.to_string(), &human, json!(view))?;
-    if ctx.output == OutputMode::Human {
+    if let (OutputMode::Human, Some(max)) = (ctx.output, view.max_secs) {
         eprintln!(
             "Stop it with `homebased service stop {id}`. It also stops when this thread is archived or settled, or after {}",
-            humantime::format_duration(view_max(&view))
+            humantime::format_duration(Duration::from_secs(max))
         );
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn view_max(view: &ServiceView) -> Duration {
-    Duration::from_secs(view.max_secs)
 }
 
 /// The error for a service that did not become ready, after printing its

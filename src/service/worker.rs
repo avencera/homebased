@@ -4,7 +4,7 @@
 //! `runner.lock` for its whole life, so the daemon can restart without
 //! touching the service and can tell a vanished worker from a live one. It
 //! spawns the command in its own process group, decides readiness, enforces
-//! the readiness timeout and the `--max` lifetime, stops the group when asked,
+//! the readiness timeout and any `--max` lifetime, stops the group when asked,
 //! and records how the service ended exactly once
 
 use std::collections::BTreeMap;
@@ -197,7 +197,8 @@ async fn supervise(
 
     let started = Instant::now();
     let ready_deadline = started + service.ready_timeout;
-    let max_deadline = started + service.max;
+    // a standing service has no lifetime limit
+    let max_deadline = service.max().map(|max| started + max);
     let mut probe = Probe::new(&service.readiness, &paths.output, started);
     let mut tick = time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -226,7 +227,7 @@ async fn supervise(
                 if !ready && now >= ready_deadline {
                     break Stop::NotReady;
                 }
-                if now >= max_deadline {
+                if max_deadline.is_some_and(|deadline| now >= deadline) {
                     break Stop::MaxElapsed;
                 }
                 if ticks.is_multiple_of(STOP_POLL_TICKS) && stop_requested(store, service.id) {

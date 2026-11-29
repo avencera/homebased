@@ -737,6 +737,12 @@ pub(crate) enum StoreMsg {
         ended: bool,
         reply: RpcReplyPort<Result<Vec<crate::service::ServiceRecord>, AppError>>,
     },
+    /// The newest runs of one standing service, newest first
+    StandingRuns {
+        name: crate::service::StandingName,
+        limit: usize,
+        reply: RpcReplyPort<Result<Vec<crate::service::ServiceRecord>, AppError>>,
+    },
     /// Ask a live service to stop
     RequestServiceStop {
         id: crate::service::ServiceId,
@@ -1588,6 +1594,9 @@ impl Actor for StoreActor {
                 ended,
                 reply,
             } => send_reply(reply, state.service_records(owner, ended)),
+            StoreMsg::StandingRuns { name, limit, reply } => {
+                send_reply(reply, state.standing_runs(&name, limit));
+            }
             StoreMsg::RequestServiceStop { id, request, reply } => {
                 send_reply(reply, state.request_service_stop(id, request));
             }

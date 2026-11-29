@@ -12,7 +12,7 @@ use super::{Store, fmt_time, parse_time};
 use crate::cleanup::ProcessIdentity;
 use crate::domain::ThreadId;
 use crate::error::AppError;
-use crate::service::{Ending, Service, ServiceId, ServiceRecord, StopRequest};
+use crate::service::{Ending, Service, ServiceId, ServiceRecord, StandingName, StopRequest};
 
 const SERVICE_COLUMNS: &str = "service_json, worker_pid, child_json, started_at, ready_at, \
      stop_request, ending_json";
@@ -21,11 +21,12 @@ impl Store {
     /// Save a new service before its worker starts
     pub fn insert_service(&self, service: &Service) -> Result<(), AppError> {
         self.conn.execute(
-            "INSERT INTO services (id, owner_thread, service_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO services (id, owner_thread, standing, service_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 service.id.to_string(),
-                service.owner.to_string(),
+                service.owned().map(|owned| owned.owner.to_string()),
+                service.standing().map(|standing| standing.name.as_str()),
                 serde_json::to_string(service)?,
                 fmt_time(service.created_at)
             ],
@@ -46,7 +47,7 @@ impl Store {
     }
 
     /// Services oldest first: the live ones, or every one with `ended`, of
-    /// `owner` or of every owner
+    /// `owner`, or of every owner and every standing service
     pub fn service_records(
         &self,
         owner: Option<ThreadId>,
@@ -60,6 +61,25 @@ impl Store {
         let rows = statement
             .query_map(
                 params![owner.map(|owner| owner.to_string()), ended],
+                read_record,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().collect()
+    }
+
+    /// The newest `limit` runs of one standing service, newest first
+    pub fn standing_runs(
+        &self,
+        name: &StandingName,
+        limit: usize,
+    ) -> Result<Vec<ServiceRecord>, AppError> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {SERVICE_COLUMNS} FROM services WHERE standing = ?1
+             ORDER BY created_at DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = statement
+            .query_map(
+                params![name.as_str(), i64::try_from(limit).unwrap_or(i64::MAX)],
                 read_record,
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -129,7 +149,7 @@ impl Store {
     /// A stop that was asked for wins over what the worker saw, so a server
     /// that exits while it is being stopped still counts as stopped and
     /// sends no event. The event is due when the end sends one and the
-    /// service has an owner to send it to
+    /// service has an owner to send it to, which a standing service never has
     pub fn end_service(&self, id: ServiceId, ending: Ending) -> Result<bool, AppError> {
         self.immediate(|| {
             let record = self
@@ -149,7 +169,10 @@ impl Store {
             // told the caller, so its end wakes nobody
             let due = ending.end.sends_event()
                 && record.ready_at.is_some()
-                && !record.service.owner.is_detached();
+                && record
+                    .service
+                    .owned()
+                    .is_some_and(|owned| !owned.owner.is_detached());
             self.conn.execute(
                 "UPDATE services SET ended_at = ?2, ending_json = ?3, event_due = ?4
                  WHERE id = ?1",

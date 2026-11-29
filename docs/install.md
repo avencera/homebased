@@ -157,6 +157,22 @@ push with:
 homebased notify test
 ```
 
+## Standing services
+
+To keep a long-running program alive on a machine with no agent thread
+owning it, declare it in `~/.config/homebased/config.toml` and restart the
+daemon:
+
+```toml
+[services.agy-watch]
+command = ["~/.local/bin/cmd", "agy", "watch"]
+cwd = "~"
+env = { RUST_LOG = "info" }
+```
+
+See [Standing services](services.md#standing-services) for how the daemon
+starts, restarts, and replaces it.
+
 ## Keep the host awake (macOS)
 
 On a Mac that serves agents or tunnels, add this section to

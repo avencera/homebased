@@ -6,7 +6,7 @@
 //! `HOMEBASED_CONFIG` must exist, because a managed installation that points at
 //! a missing file is misconfigured
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use crate::fleet::address::{DashboardUrl, MachineAddress};
 use crate::machine::{MachineName, host_machine_name};
 use crate::notify::{Notify, NtfyConfig, NtfyTopic};
 use crate::power::{SleepPolicy, WaitingTasks};
+use crate::service::standing::{StandingName, StandingSpec};
 
 /// Environment variable that selects the config file
 pub const CONFIG_ENV: &str = "HOMEBASED_CONFIG";
@@ -129,6 +130,8 @@ pub struct Config {
     /// The pool slot this daemon fills, from `[temporary]`; set only on a
     /// temporary machine, by its boot data
     pub temporary: Option<TemporaryConfig>,
+    /// Standing services the daemon keeps running, from `[services.<name>]`
+    pub services: BTreeMap<StandingName, StandingSpec>,
 }
 
 /// How a pool coordinator reaches cloudlease and how its machines reach it
@@ -439,6 +442,78 @@ struct RawConfig {
     pools: Option<RawPools>,
     #[serde(default)]
     temporary: Option<RawTemporary>,
+    #[serde(default)]
+    services: BTreeMap<String, RawStandingService>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStandingService {
+    command: Vec<String>,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+impl RawStandingService {
+    fn validate(self, name: &str) -> Result<StandingSpec, String> {
+        if self
+            .command
+            .first()
+            .is_none_or(|program| program.trim().is_empty())
+        {
+            return Err(format!(
+                "services.{name}.command must name a program, such as [\"~/.local/bin/cmd\", \"agy\", \"watch\"]"
+            ));
+        }
+        if let Some(key) = self
+            .env
+            .keys()
+            .find(|key| key.is_empty() || key.contains(['=', '\0']))
+        {
+            return Err(format!(
+                "services.{name}.env has an invalid variable name {key:?}"
+            ));
+        }
+        // every service-run worker removes these, so a declared value would
+        // never reach the service
+        if let Some(key) = self
+            .env
+            .keys()
+            .find(|key| crate::run_env::RUN_MARKER_VARS.contains(&key.as_str()))
+        {
+            return Err(format!(
+                "services.{name}.env cannot set {key}, which homebased sets for its own runs"
+            ));
+        }
+        // the daemon's own working directory is not a stable base
+        if let Some(cwd) = &self.cwd {
+            let raw = cwd.to_string_lossy();
+            if !(cwd.is_absolute() || raw == "~" || raw.starts_with("~/")) {
+                return Err(format!(
+                    "services.{name}.cwd must be an absolute path or start with ~/, not {raw:?}"
+                ));
+            }
+        }
+        Ok(StandingSpec {
+            command: self.command,
+            cwd: self.cwd,
+            env: self.env,
+        })
+    }
+}
+
+fn validate_services(
+    raw: BTreeMap<String, RawStandingService>,
+) -> Result<BTreeMap<StandingName, StandingSpec>, String> {
+    raw.into_iter()
+        .map(|(name, service)| {
+            let spec = service.validate(&name)?;
+            let name = StandingName::parse(&name).map_err(|error| format!("services: {error}"))?;
+            Ok((name, spec))
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1209,6 +1284,7 @@ impl RawConfig {
         let retention = self.retention.validate()?;
         let pools = self.pools.map(RawPools::validate).transpose()?;
         let temporary = self.temporary.map(RawTemporary::validate).transpose()?;
+        let services = validate_services(self.services)?;
         if temporary.is_some() && !(enabled && iroh.is_some()) {
             return Err(
                 "temporary needs fleet.enabled = true and [fleet.iroh] to join its coordinator"
@@ -1245,6 +1321,7 @@ impl RawConfig {
             retention,
             pools,
             temporary,
+            services,
         })
     }
 }
@@ -1278,6 +1355,54 @@ mod tests {
     };
     use crate::daemon::web::DEFAULT_PORT;
     use crate::power::SleepPolicy;
+
+    #[test]
+    fn standing_services_parse_and_refuse_bad_names_commands_and_keys() {
+        let config = Config::parse(
+            "[services.agy-watch]\n\
+             command = [\"~/.local/bin/cmd\", \"agy\", \"watch\"]\n\
+             cwd = \"~\"\n\
+             env = { RUST_LOG = \"info\" }\n\
+             [services.plain]\ncommand = [\"sleep\", \"9\"]\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = config.services.keys().map(|name| name.as_str()).collect();
+        assert_eq!(names, vec!["agy-watch", "plain"]);
+        let agy = config.services.values().next().unwrap();
+        assert_eq!(agy.command, vec!["~/.local/bin/cmd", "agy", "watch"]);
+        assert_eq!(agy.cwd.as_deref(), Some(Path::new("~")));
+        assert_eq!(agy.env["RUST_LOG"], "info");
+        let plain = &config.services.values().nth(1).unwrap();
+        assert_eq!((plain.cwd.as_ref(), plain.env.len()), (None, 0));
+        assert!(Config::default().services.is_empty());
+
+        for (text, said) in [
+            ("[services.Agy]\ncommand = [\"x\"]\n", "lowercase"),
+            ("[services.agy_watch]\ncommand = [\"x\"]\n", "lowercase"),
+            ("[services.agy]\ncommand = []\n", "must name a program"),
+            ("[services.agy]\ncommand = [\"\"]\n", "must name a program"),
+            ("[services.agy]\ncwd = \"/\"\n", "command"),
+            (
+                "[services.agy]\ncommand = [\"x\"]\nrestart = true\n",
+                "unknown field",
+            ),
+            (
+                "[services.agy]\ncommand = [\"x\"]\nenv = { \"A=B\" = \"1\" }\n",
+                "variable name",
+            ),
+            (
+                "[services.agy]\ncommand = [\"x\"]\nenv = { CUDA_VISIBLE_DEVICES = \"\" }\n",
+                "cannot set CUDA_VISIBLE_DEVICES",
+            ),
+            (
+                "[services.agy]\ncommand = [\"./x\"]\ncwd = \"work\"\n",
+                "absolute path",
+            ),
+        ] {
+            let error = Config::parse(text).unwrap_err();
+            assert!(error.contains(said), "{text}: {error}");
+        }
+    }
 
     #[test]
     fn resource_notice_settings_validate_durations_and_keys() {

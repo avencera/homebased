@@ -34,6 +34,7 @@ pub mod pools;
 pub mod queue_api;
 pub(crate) mod retention;
 mod service_api;
+mod standing;
 pub mod t3_launch;
 mod t3_watch;
 mod temporary;
@@ -127,6 +128,8 @@ pub struct AppState {
     pub(crate) fleet_link: Option<fleet_link::FleetLink>,
     /// This machine's lease, when it is a temporary machine
     pub(crate) temporary: temporary::Member,
+    /// Standing services config.toml declared when the daemon started
+    pub(crate) standing: standing::StandingServices,
 }
 
 /// Per-key locks this daemon holds while it resolves or sends one saved route
@@ -263,6 +266,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
         pools: config.pools.clone(),
         fleet_link: link.clone(),
         temporary: temporary::Member::new(config.temporary.is_some()),
+        standing: standing::StandingServices::new(&config.services),
     };
     let sender = tokio::spawn(event_sender::run(
         state.store.clone(),
@@ -274,6 +278,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     let watch_events = tokio::spawn(event_sender::watches::run(state.clone()));
     let service_events = tokio::spawn(event_sender::services::run(state.clone()));
     let service_liveness = tokio::spawn(service_api::run(state.clone()));
+    let standing_services = tokio::spawn(standing::run(state.clone(), notifier.clone()));
     let recovery = tokio::spawn(origin_submit::run(state.clone()));
     let dependency_release = tokio::spawn(dependencies::run(state.clone()));
     let cancellation = tokio::spawn(cancel_delivery::run(state.clone()));
@@ -355,6 +360,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     watch_events.abort();
     service_events.abort();
     service_liveness.abort();
+    standing_services.abort();
     recovery.abort();
     dependency_release.abort();
     cancellation.abort();

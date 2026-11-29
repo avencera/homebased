@@ -1,6 +1,9 @@
 //! Service routes, the check for vanished service workers, and the scan that
 //! stops the services of owners whose T3 thread is done
 //!
+//! Standing services share the routes and the worker check; their reconcile
+//! loop is in [`super::standing`]
+//!
 //! Every route is socket-only: a start runs a command with the caller's
 //! environment, and the others name the commands that run
 
@@ -18,19 +21,20 @@ use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
-use super::AppState;
 use super::actors::{StoreMsg, SupervisorMsg, call};
 use super::thread_api::caller_t3_here;
 use super::thread_api::find_on;
 use super::thread_api::watch_scan::{CallerSeen, GONE_SCANS, owner_reference, owner_seen};
+use super::{AppState, standing};
 use crate::cleanup;
 use crate::domain::{API_VERSION, ThreadId};
 use crate::error::AppError;
 use crate::home::{self, LockMode};
 use crate::runner;
+use crate::service::standing::StandingResponse;
 use crate::service::{
-    Ending, Service, ServiceEnd, ServiceId, ServiceRecord, ServicesResponse, StartRequest,
-    StopRequest, worker,
+    Ending, Owned, Service, ServiceEnd, ServiceId, ServiceKind, ServiceRecord, ServicesResponse,
+    StartRequest, StopRequest, worker,
 };
 use crate::submission::CallbackContext;
 use crate::thread_ref::ThreadState;
@@ -45,6 +49,7 @@ const NAME_MAX_CHARS: usize = 120;
 pub fn socket_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/services", post(start).get(list))
+        .route("/v1/services/standing", get(standing_list))
         .route("/v1/services/{id}", get(show))
         .route("/v1/services/{id}/log", get(log))
         .route("/v1/services/{id}/stop", post(stop))
@@ -69,19 +74,21 @@ async fn start(
     let service = Service {
         id: ServiceId::new(),
         name,
-        owner: body.owner,
-        owner_t3,
-        callback: CallbackContext {
-            env: body.callback_env,
-            cwd: body.callback_cwd,
-            codex,
-        },
         cwd: body.cwd,
         command: body.command,
         readiness: body.readiness,
         ready_timeout: body.ready_timeout,
-        max: body.max,
         created_at: Utc::now(),
+        kind: ServiceKind::Owned(Owned {
+            owner: body.owner,
+            owner_t3,
+            callback: CallbackContext {
+                env: body.callback_env,
+                cwd: body.callback_cwd,
+                codex,
+            },
+            max: body.max,
+        }),
     };
     let id = service.id;
     call(&state.store, |reply| StoreMsg::InsertService {
@@ -220,15 +227,32 @@ async fn log(
 }
 
 /// Ask a service to stop; stopping an ended one changes nothing
+///
+/// A standing service is refused: the daemon would only start it again
 async fn stop(
     State(state): State<AppState>,
     Path(id): Path<ServiceId>,
 ) -> Result<Json<Value>, AppError> {
     let record = require(&state, id).await?;
+    if let Some(standing) = record.service.standing() {
+        let name = &standing.name;
+        return Err(AppError::Usage {
+            message: format!(
+                "service {id} is the standing service {name}, which the daemon keeps running while config.toml declares it; remove [services.{name}] from config.toml and restart the daemon to stop it"
+            ),
+        });
+    }
     if record.is_live() {
         request_stop(&state, id, StopRequest::Stopped).await?;
     }
     Ok(Json(view(&state, require(&state, id).await?)))
+}
+
+async fn standing_list(State(state): State<AppState>) -> Result<Json<StandingResponse>, AppError> {
+    Ok(Json(StandingResponse {
+        api_version: API_VERSION,
+        services: standing::views(&state).await?,
+    }))
 }
 
 async fn require(state: &AppState, id: ServiceId) -> Result<ServiceRecord, AppError> {
@@ -250,7 +274,7 @@ fn view(state: &AppState, record: ServiceRecord) -> Value {
 ///
 /// A worker not spawned yet reads the request when it starts. One that holds
 /// no lock any more is gone, so the service ends here, as the request says
-async fn request_stop(
+pub(super) async fn request_stop(
     state: &AppState,
     id: ServiceId,
     request: StopRequest,
@@ -279,8 +303,13 @@ async fn request_stop(
 }
 
 /// Whether the service's worker still holds its lock
-fn worker_alive(state: &AppState, id: ServiceId) -> bool {
+pub(super) fn worker_alive(state: &AppState, id: ServiceId) -> bool {
     let lock = state.home.service_paths(id).runner_lock;
+    // a worker is spawned only after its lock file exists, so with none there
+    // never was one; a path that cannot be checked falls to the lock below
+    if matches!(lock.try_exists(), Ok(false)) {
+        return false;
+    }
     match home::flock_exclusive(&lock, LockMode::NonBlocking) {
         Err(AppError::LockHeld { .. }) => true,
         Ok(_) => false,
@@ -298,7 +327,7 @@ fn worker_alive(state: &AppState, id: ServiceId) -> bool {
 /// its worker died sends no event. The process group is signalled only while
 /// its leader keeps the identity the worker recorded, so a reused process id
 /// is never hit
-async fn end_lost(state: &AppState, record: &ServiceRecord) {
+pub(super) async fn end_lost(state: &AppState, record: &ServiceRecord) {
     let id = record.service.id;
     let ending = Ending {
         end: ServiceEnd::Lost,
@@ -386,19 +415,24 @@ pub(crate) async fn scan(state: &AppState, memory: &mut OwnerMemory) {
             return;
         }
     };
-    let records: Vec<_> = records
+    // a standing service has no owner to follow, so it is never in the scan
+    let records: Vec<(ServiceId, Owned)> = records
         .into_iter()
-        .filter(|record| !record.service.owner.is_detached() && record.stop_request.is_none())
+        .filter(|record| record.stop_request.is_none())
+        .filter_map(|record| {
+            let owned = record.service.owned()?;
+            (!owned.owner.is_detached()).then(|| (record.service.id, owned.clone()))
+        })
         .collect();
-    let live: HashSet<_> = records.iter().map(|record| record.service.id).collect();
+    let live: HashSet<_> = records.iter().map(|(id, _)| *id).collect();
     memory.gone.retain(|id, _| live.contains(id));
     if records.is_empty() {
         return;
     }
 
     let mut references: Vec<String> = Vec::new();
-    for record in &records {
-        let reference = reference(&record.service);
+    for (_, owned) in &records {
+        let reference = reference(owned);
         if !references.contains(&reference) {
             references.push(reference);
         }
@@ -415,12 +449,9 @@ pub(crate) async fn scan(state: &AppState, memory: &mut OwnerMemory) {
     };
     let found: HashMap<_, _> = references.into_iter().zip(found).collect();
 
-    for record in records {
-        let id = record.service.id;
-        let matches = found
-            .get(&reference(&record.service))
-            .map_or(&[][..], Vec::as_slice);
-        let done = match owner_seen(record.service.owner_t3.as_deref(), matches) {
+    for (id, owned) in records {
+        let matches = found.get(&reference(&owned)).map_or(&[][..], Vec::as_slice);
+        let done = match owner_seen(owned.owner_t3.as_deref(), matches) {
             CallerSeen::Untracked => false,
             CallerSeen::Gone => {
                 let count = memory.gone.entry(id).or_default();
@@ -435,13 +466,13 @@ pub(crate) async fn scan(state: &AppState, memory: &mut OwnerMemory) {
         if !done {
             continue;
         }
-        info!(%id, owner = %record.service.owner, "Stopping service of a finished thread");
+        info!(%id, owner = %owned.owner, "Stopping service of a finished thread");
         if let Err(error) = request_stop(state, id, StopRequest::OwnerDone).await {
             warn!(%id, "stop service of a finished thread: {error}");
         }
     }
 }
 
-fn reference(service: &Service) -> String {
-    owner_reference(service.owner, service.owner_t3.as_deref())
+fn reference(owned: &Owned) -> String {
+    owner_reference(owned.owner, owned.owner_t3.as_deref())
 }

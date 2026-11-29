@@ -43,7 +43,24 @@ homebased service log <id> --tail 100
 homebased --json service stop <id>
 ```
 
-`state` is `starting`, `ready`, `stopping`, or `ended`. An ended service has `end`, `exit`, and `detail`. `end` is `stopped`, `owner_done`, `max_elapsed`, `not_ready`, `exited`, or `lost` (its worker vanished without recording how it ended). `service log` works while the service runs and after it ended.
+`state` is `starting`, `ready`, `stopping`, or `ended`. An ended service has `end`, `exit`, and `detail`. `end` is `stopped`, `owner_done`, `max_elapsed`, `not_ready`, `exited`, `lost` (its worker vanished without recording how it ended), or `reconciled` (the daemon replaced or removed a standing service). `service log` works while the service runs and after it ended.
+
+## Standing services
+
+A program that should run on a machine all the time, with no thread owning it, is a standing service: declare it in that machine's `~/.config/homebased/config.toml` and restart the daemon. Do not keep one alive with `service start`, which stops with your thread or `--max`.
+
+```toml
+[services.agy-watch]
+command = ["~/.local/bin/cmd", "agy", "watch"]   # required argv, no shell; `~/` expanded, bare names on PATH
+cwd = "~"                                        # optional, absolute or `~/`, default the home directory
+env = { RUST_LOG = "info" }                      # optional, set over the daemon's environment
+```
+
+- `env` cannot set homebased's own run variables (`HOMEBASED_TASK_ID`, `CUDA_VISIBLE_DEVICES`, and the like); `config validate --json` shows `env` names, not values.
+- Names are lowercase letters, digits, and dashes. Check the file with `homebased --json config validate` before `homebased daemon restart`.
+- The daemon starts each declared service, restarts one that ends after a backoff (30 seconds, doubling to 10 minutes, reset once a run stays up 10 minutes), replaces one whose declaration or program file changed (an updated binary restarts it, even mid-backoff), and stops one config.toml no longer declares. It reads config.toml only at start.
+- `homebased status` and `homebased ls` show each one as `standing` with its state (`starting`, `running`, `stopping`, `backing_off`, `pending`), pid, restarts in a row, and next restart. `service list --all-threads` lists its runs with `standing` set; `service log <id>` reads one.
+- `service stop` refuses a standing service with `usage`: remove its table from config.toml and restart the daemon. It never sends `SERVICE_EXITED`; with `[notify.ntfy]` set, the user gets a push when it ends 3 times in a row without staying up 10 minutes, and another when it recovers.
 
 ## SERVICE_EXITED
 

@@ -48,6 +48,7 @@ fn validate(ctx: &Ctx) -> Result<ExitCode, AppError> {
             "sleep": config.sleep,
             "waiting_tasks": WaitingTasks::effective(config.waiting_tasks),
             "dashboard": config.dashboard,
+            "services": config.services,
         }))?,
         OutputMode::Quiet => println!("{}", location.path().display()),
         OutputMode::Human => {
@@ -71,6 +72,9 @@ fn validate(ctx: &Ctx) -> Result<ExitCode, AppError> {
                 WaitingTasks::Always => "taken at once".into(),
             };
             println!("waiting tasks: {waiting}");
+            for (name, service) in &config.services {
+                println!("standing service {name}: {}", service.command.join(" "));
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

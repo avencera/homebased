@@ -11,6 +11,9 @@
 //! `SERVICE_EXITED` event, so an agent learns that its server died but is not
 //! woken by a stop it asked for or that cleanup made
 //!
+//! A standing service is the other kind: config.toml declares it, no thread
+//! owns it, and the daemon keeps it running; see [`standing`]
+//!
 //! Services are not tasks: they have no output-inactivity check, never make
 //! a thread wait, and `homebased wait` does not take their ids
 
@@ -31,7 +34,10 @@ use crate::error::AppError;
 use crate::machine::MachineId;
 use crate::submission::CallbackContext;
 
+pub mod standing;
 pub mod worker;
+
+pub use standing::{Standing, StandingName};
 
 /// Event a service's owner gets when the service exits without being asked to
 pub const EXITED_EVENT: &str = "SERVICE_EXITED";
@@ -121,22 +127,12 @@ impl fmt::Display for Readiness {
 
 /// A stored service: what runs and who owns it, fixed when it starts
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ServiceRow", into = "ServiceRow")]
 pub struct Service {
     /// Service id
     pub id: ServiceId,
-    /// Label from `--name`
+    /// Label from `--name`, or a standing service's name
     pub name: String,
-    /// Thread that owns the service and gets its `SERVICE_EXITED` event;
-    /// [`ThreadId::DETACHED`] for a caller outside any agent session
-    pub owner: ThreadId,
-    /// The owner's T3 thread on this machine when it runs in one, so the
-    /// daemon can tell when it is archived, settled, or deleted; `None` looks
-    /// it up by the owner's session on each scan
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_t3: Option<String>,
-    /// Origin-only environment of the owner, for event delivery
-    pub callback: CallbackContext,
     /// Working directory
     pub cwd: PathBuf,
     /// Program and arguments
@@ -144,13 +140,154 @@ pub struct Service {
     /// When `start` counts it as up
     pub readiness: Readiness,
     /// How long `start` waits for readiness before stopping it
-    #[serde(with = "humantime_serde")]
     pub ready_timeout: Duration,
-    /// Longest it may run before it is stopped
-    #[serde(with = "humantime_serde")]
-    pub max: Duration,
     /// When it was started
     pub created_at: DateTime<Utc>,
+    /// Whether a thread owns it or config.toml declares it
+    pub kind: ServiceKind,
+}
+
+impl Service {
+    /// The owning thread's part, for a service a thread started
+    #[must_use]
+    pub fn owned(&self) -> Option<&Owned> {
+        match &self.kind {
+            ServiceKind::Owned(owned) => Some(owned),
+            ServiceKind::Standing(_) => None,
+        }
+    }
+
+    /// The declaration's part, for a standing service
+    #[must_use]
+    pub fn standing(&self) -> Option<&Standing> {
+        match &self.kind {
+            ServiceKind::Owned(_) => None,
+            ServiceKind::Standing(standing) => Some(standing),
+        }
+    }
+
+    /// Longest it may run; a standing service runs until it is replaced
+    #[must_use]
+    pub fn max(&self) -> Option<Duration> {
+        self.owned().map(|owned| owned.max)
+    }
+}
+
+/// Who a service runs for
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceKind {
+    /// A thread started it with `service start`
+    Owned(Owned),
+    /// config.toml declares it and the daemon keeps it running
+    Standing(Standing),
+}
+
+/// The owner of a service a thread started
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owned {
+    /// Thread that owns the service and gets its `SERVICE_EXITED` event;
+    /// [`ThreadId::DETACHED`] for a caller outside any agent session
+    pub owner: ThreadId,
+    /// The owner's T3 thread on this machine when it runs in one, so the
+    /// daemon can tell when it is archived, settled, or deleted; `None` looks
+    /// it up by the owner's session on each scan
+    pub owner_t3: Option<String>,
+    /// Origin-only environment of the owner, for event delivery
+    pub callback: CallbackContext,
+    /// Longest it may run before it is stopped
+    pub max: Duration,
+}
+
+/// `service_json` as stored: an owned service has its owner fields at the
+/// top level, as every row before standing services has
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceRow {
+    id: ServiceId,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_t3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    callback: Option<CallbackContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    standing: Option<Standing>,
+    cwd: PathBuf,
+    command: Vec<String>,
+    readiness: Readiness,
+    #[serde(with = "humantime_serde")]
+    ready_timeout: Duration,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "humantime_serde"
+    )]
+    max: Option<Duration>,
+    created_at: DateTime<Utc>,
+}
+
+impl TryFrom<ServiceRow> for Service {
+    type Error = String;
+
+    fn try_from(row: ServiceRow) -> Result<Self, Self::Error> {
+        let kind = match (row.owner, row.callback, row.max, row.standing) {
+            (Some(owner), Some(callback), Some(max), None) => ServiceKind::Owned(Owned {
+                owner,
+                owner_t3: row.owner_t3,
+                callback,
+                max,
+            }),
+            (None, None, None, Some(standing)) if row.owner_t3.is_none() => {
+                ServiceKind::Standing(standing)
+            }
+            _ => {
+                return Err(
+                    "a service has either an owner, callback, and max, or a standing declaration"
+                        .into(),
+                );
+            }
+        };
+        Ok(Self {
+            id: row.id,
+            name: row.name,
+            cwd: row.cwd,
+            command: row.command,
+            readiness: row.readiness,
+            ready_timeout: row.ready_timeout,
+            created_at: row.created_at,
+            kind,
+        })
+    }
+}
+
+impl From<Service> for ServiceRow {
+    fn from(service: Service) -> Self {
+        let (owner, owner_t3, callback, max, standing) = match service.kind {
+            ServiceKind::Owned(owned) => (
+                Some(owned.owner),
+                owned.owner_t3,
+                Some(owned.callback),
+                Some(owned.max),
+                None,
+            ),
+            ServiceKind::Standing(standing) => (None, None, None, None, Some(standing)),
+        };
+        Self {
+            id: service.id,
+            name: service.name,
+            owner,
+            owner_t3,
+            callback,
+            standing,
+            cwd: service.cwd,
+            command: service.command,
+            readiness: service.readiness,
+            ready_timeout: service.ready_timeout,
+            max,
+            created_at: service.created_at,
+        }
+    }
 }
 
 /// A stop asked of a service from outside its worker
@@ -161,6 +298,8 @@ pub enum StopRequest {
     Stopped,
     /// The owner's T3 thread was archived, settled, or deleted
     OwnerDone,
+    /// The daemon replaces a standing service or no longer runs it
+    Reconciled,
 }
 
 impl StopRequest {
@@ -170,6 +309,7 @@ impl StopRequest {
         match self {
             Self::Stopped => "stopped",
             Self::OwnerDone => "owner_done",
+            Self::Reconciled => "reconciled",
         }
     }
 
@@ -178,6 +318,7 @@ impl StopRequest {
         match value {
             "stopped" => Ok(Self::Stopped),
             "owner_done" => Ok(Self::OwnerDone),
+            "reconciled" => Ok(Self::Reconciled),
             other => Err(AppError::Internal {
                 message: format!("unknown service stop request: {other}"),
             }),
@@ -201,6 +342,9 @@ pub enum ServiceEnd {
     Exited,
     /// Its worker vanished without recording how it ended
     Lost,
+    /// The daemon stopped a standing service whose declaration or program
+    /// file changed, or that config.toml no longer declares
+    Reconciled,
 }
 
 impl ServiceEnd {
@@ -214,6 +358,13 @@ impl ServiceEnd {
         matches!(self, Self::Exited | Self::Lost)
     }
 
+    /// Whether a stop was asked of the service, rather than it ending by
+    /// itself or by its limits
+    #[must_use]
+    pub fn requested(self) -> bool {
+        matches!(self, Self::Stopped | Self::OwnerDone | Self::Reconciled)
+    }
+
     /// Lowercase name, as on the wire
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -224,6 +375,7 @@ impl ServiceEnd {
             Self::NotReady => "not_ready",
             Self::Exited => "exited",
             Self::Lost => "lost",
+            Self::Reconciled => "reconciled",
         }
     }
 }
@@ -233,6 +385,7 @@ impl From<StopRequest> for ServiceEnd {
         match request {
             StopRequest::Stopped => Self::Stopped,
             StopRequest::OwnerDone => Self::OwnerDone,
+            StopRequest::Reconciled => Self::Reconciled,
         }
     }
 }
@@ -323,13 +476,14 @@ impl ServiceRecord {
         ServiceView {
             id: service.id,
             name: service.name.clone(),
-            owner: service.owner,
+            owner: service.owned().map(|owned| owned.owner),
+            standing: service.standing().map(|standing| standing.name.clone()),
             state: self.state(),
             readiness: service.readiness.clone(),
             cwd: service.cwd.clone(),
             command: service.command.clone(),
             pid: self.child.map(|child| child.pid.as_raw()),
-            max_secs: service.max.as_secs(),
+            max_secs: service.max().map(|max| max.as_secs()),
             created_at: service.created_at,
             ready_at: self.ready_at,
             ended_at: self.ending.as_ref().map(|ending| ending.at),
@@ -351,8 +505,11 @@ pub struct ServiceView {
     pub id: ServiceId,
     /// Label
     pub name: String,
-    /// Owning thread
-    pub owner: ThreadId,
+    /// Owning thread; `None` for a standing service
+    pub owner: Option<ThreadId>,
+    /// Name of a standing service in config.toml
+    #[serde(default)]
+    pub standing: Option<StandingName>,
     /// Where it stands
     pub state: ServiceState,
     /// When `start` counts it as up
@@ -363,8 +520,8 @@ pub struct ServiceView {
     pub command: Vec<String>,
     /// Process id of the service, once spawned
     pub pid: Option<i32>,
-    /// Longest lifetime in seconds
-    pub max_secs: u64,
+    /// Longest lifetime in seconds; `None` for a standing service
+    pub max_secs: Option<u64>,
     /// When it was started
     pub created_at: DateTime<Utc>,
     /// When it became ready
@@ -393,8 +550,12 @@ impl ServiceView {
             .pid
             .map(|pid| format!(" pid {pid}"))
             .unwrap_or_default();
+        let standing = match self.standing {
+            Some(_) => " (standing)",
+            None => "",
+        };
         format!(
-            "{} {} {state} ({}){pid} [{}]",
+            "{} {}{standing} {state} ({}){pid} [{}]",
             self.id,
             self.name,
             self.readiness,
@@ -459,6 +620,7 @@ pub struct ServicesResponse {
 #[must_use]
 pub fn exited_payload(
     machine: MachineId,
+    owner: ThreadId,
     record: &ServiceRecord,
     ending: &Ending,
     tail: &[String],
@@ -475,7 +637,7 @@ pub fn exited_payload(
         "event": EXITED_EVENT,
         "service": service.id,
         "name": service.name,
-        "thread": service.owner,
+        "thread": owner,
         "machine": machine,
         "cwd": service.cwd,
         "command": service.command,
@@ -505,8 +667,88 @@ pub fn tail_lines(text: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A standing service's run that started `lasted_secs` before `end_at`,
+    /// ended there with `end`, or is still live without one
+    pub(crate) fn standing_run(
+        end_at: DateTime<Utc>,
+        lasted_secs: i64,
+        end: Option<ServiceEnd>,
+    ) -> ServiceRecord {
+        let started = end_at - chrono::Duration::seconds(lasted_secs);
+        ServiceRecord {
+            service: Service {
+                id: ServiceId::new(),
+                name: "watcher".into(),
+                cwd: "/".into(),
+                command: vec!["/bin/true".into()],
+                readiness: Readiness::Spawned,
+                ready_timeout: Duration::from_secs(60),
+                created_at: started,
+                kind: ServiceKind::Standing(Standing {
+                    name: StandingName::parse("watcher").unwrap(),
+                    digest: "d".into(),
+                    program: None,
+                }),
+            },
+            worker_pid: Some(1),
+            child: None,
+            started_at: Some(started),
+            ready_at: Some(started),
+            stop_request: None,
+            ending: end.map(|end| Ending {
+                end,
+                exit: None,
+                detail: None,
+                at: end_at,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_row_saved_before_standing_services_still_reads_as_owned() {
+        let old = json!({
+            "id": "01a1c0f8-575f-75f7-8f4b-a012f78dedeb",
+            "name": "api",
+            "owner": "4d9345d7-e506-40af-8d67-78de08bc397f",
+            "owner_t3": "t3-thread",
+            "callback": {
+                "env": { "path": "/bin", "home": "/tmp" },
+                "cwd": "/tmp",
+                "codex": { "type": "available", "path": "/bin/true" },
+            },
+            "cwd": "/tmp",
+            "command": ["pnpm", "dev"],
+            "readiness": { "kind": "port", "port": 8787 },
+            "ready_timeout": "2m",
+            "max": "12h",
+            "created_at": "2026-11-08T12:00:00Z",
+        });
+        let service: Service = serde_json::from_value(old.clone()).unwrap();
+        let owned = service.owned().unwrap();
+        assert_eq!(
+            owned.owner.to_string(),
+            "4d9345d7-e506-40af-8d67-78de08bc397f"
+        );
+        assert_eq!(owned.owner_t3.as_deref(), Some("t3-thread"));
+        assert_eq!(service.max(), Some(Duration::from_secs(12 * 3600)));
+        // it saves back in the same shape
+        assert_eq!(serde_json::to_value(&service).unwrap(), old);
+
+        let standing = standing_run(Utc::now(), 1, None).service;
+        let saved = serde_json::to_value(&standing).unwrap();
+        assert!(saved.get("owner").is_none() && saved.get("max").is_none());
+        let read: Service = serde_json::from_value(saved).unwrap();
+        assert_eq!(read.standing().unwrap().name.as_str(), "watcher");
+        assert_eq!(read.max(), None);
+
+        // a row with both an owner and a declaration is refused
+        let mut both = old;
+        both["standing"] = json!({ "name": "watcher", "digest": "d" });
+        assert!(serde_json::from_value::<Service>(both).is_err());
+    }
 
     #[test]
     fn only_an_end_nobody_chose_sends_an_event() {
@@ -517,6 +759,7 @@ mod tests {
             ServiceEnd::NotReady,
             ServiceEnd::Exited,
             ServiceEnd::Lost,
+            ServiceEnd::Reconciled,
         ]
         .into_iter()
         .filter(|end| end.sends_event())

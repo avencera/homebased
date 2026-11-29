@@ -21,6 +21,7 @@ use crate::daemon::api::views::TaskSummary;
 use crate::domain::{ProcessStatus, TaskId, TaskStatus};
 use crate::error::AppError;
 use crate::queue::{JobState, Resource};
+use crate::service::standing::{StandingResponse, StandingState, StandingView};
 use crate::service::{ServiceState, ServiceView, ServicesResponse};
 use crate::store::queue::JobRecord;
 use crate::store::queue::interface::{JobList, ResourceList};
@@ -57,8 +58,10 @@ struct Live {
     tasks: Part<Vec<TaskSummary>>,
     resources: Part<ResourceList>,
     jobs: Part<JobList>,
-    /// Every thread's services that have not ended
+    /// Every thread's services that have not ended, without standing ones
     services: Part<Vec<ServiceView>>,
+    /// Standing services config.toml declared when the daemon started
+    standing: Part<Vec<StandingView>>,
 }
 
 async fn fetch<T: DeserializeOwned>(client: &Client, path: &str) -> Part<T> {
@@ -76,11 +79,12 @@ impl Snapshot {
             Err(err) => return Self::Down(err),
         };
 
-        let (tasks, resources, jobs, services) = tokio::join!(
+        let (tasks, resources, jobs, services, standing) = tokio::join!(
             fetch::<TaskList>(&client, "/v1/tasks?status=held,queued,running"),
             fetch::<ResourceList>(&client, "/v1/resources"),
             fetch::<JobList>(&client, "/v1/resource/jobs"),
             fetch::<ServicesResponse>(&client, "/v1/services?ended=false"),
+            fetch::<StandingResponse>(&client, "/v1/services/standing"),
         );
 
         // a GPU run is a task too; counting it beside its job would show the
@@ -103,7 +107,15 @@ impl Snapshot {
             tasks,
             resources,
             jobs,
-            services: services.map(|response| response.services),
+            // a standing service shows once, as itself
+            services: services.map(|response| {
+                response
+                    .services
+                    .into_iter()
+                    .filter(|service| service.standing.is_none())
+                    .collect()
+            }),
+            standing: standing.map(|response| response.services),
         }))
     }
 }
@@ -197,6 +209,32 @@ impl ServiceCounts {
     }
 }
 
+/// One standing service's state in a few words: its pid, restarts in a
+/// row, and when it starts again
+fn standing_summary(service: &StandingView, now: chrono::DateTime<chrono::Utc>) -> String {
+    let mut parts = Vec::new();
+    if let Some(pid) = service.pid {
+        parts.push(format!("pid {pid}"));
+    }
+    if service.restarts > 0 {
+        parts.push(format!("{} restarts in a row", service.restarts));
+    }
+    if let Some(next) = service.next_restart_at {
+        let wait = (next - now).to_std().unwrap_or_default();
+        let wait = std::time::Duration::from_secs(wait.as_secs());
+        parts.push(format!(
+            "next restart in {}",
+            humantime::format_duration(wait)
+        ));
+    }
+    if let Some(detail) = &service.detail
+        && service.state == StandingState::BackingOff
+    {
+        parts.push(detail.clone());
+    }
+    parts.join(", ")
+}
+
 /// One GPU resource and the job its run belongs to
 #[derive(Debug, Serialize)]
 struct GpuLine {
@@ -280,6 +318,7 @@ fn status_json(snapshot: &Snapshot) -> Value {
         "gpus": part_json(&live.resources, |list| json!(gpu_lines(list, live.jobs.as_ref().ok()))),
         "jobs": part_json(&live.jobs, |list| json!(JobCounts::of(&list.jobs))),
         "services": part_json(&live.services, |services| json!(ServiceCounts::of(services))),
+        "standing": part_json(&live.standing, |standing| json!(standing)),
         "commands": commands,
     })
 }
@@ -341,6 +380,25 @@ fn print_status(snapshot: &Snapshot) {
         }
         Err(err) => println!("services  not read: {err}"),
     }
+
+    match &live.standing {
+        Ok(standing) => {
+            let now = chrono::Utc::now();
+            for service in standing {
+                let summary = standing_summary(service, now);
+                let summary = match summary.is_empty() {
+                    true => String::new(),
+                    false => format!("  {summary}"),
+                };
+                println!(
+                    "standing  {}  {}{summary}",
+                    service.name,
+                    service.state.as_str()
+                );
+            }
+        }
+        Err(err) => println!("standing  not read: {err}"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -349,6 +407,7 @@ enum Kind {
     Task,
     Job,
     Service,
+    Standing,
 }
 
 impl Kind {
@@ -357,6 +416,7 @@ impl Kind {
             Self::Task => "task",
             Self::Job => "job",
             Self::Service => "service",
+            Self::Standing => "standing",
         }
     }
 }
@@ -371,6 +431,9 @@ struct Item {
     /// The resource an active GPU job runs on
     #[serde(skip_serializing_if = "Option::is_none")]
     resource: Option<String>,
+    /// A standing service's pid, restarts in a row, and next start
+    #[serde(skip_serializing_if = "Option::is_none")]
+    standing: Option<StandingView>,
 }
 
 fn items(live: &Live) -> Vec<Item> {
@@ -387,6 +450,7 @@ fn items(live: &Live) -> Vec<Item> {
         state: task.status.as_str(),
         name: task.name.to_string(),
         resource: None,
+        standing: None,
     });
     let jobs = live
         .jobs
@@ -401,6 +465,7 @@ fn items(live: &Live) -> Vec<Item> {
                 JobState::Active { resource } => Some(resource_label(resource, &known)),
                 _ => None,
             },
+            standing: None,
         });
     let services = live.services.iter().flatten().map(|service| Item {
         kind: Kind::Service,
@@ -408,9 +473,20 @@ fn items(live: &Live) -> Vec<Item> {
         state: service.state.as_str(),
         name: service.name.clone(),
         resource: None,
+        standing: None,
+    });
+    let standing = live.standing.iter().flatten().map(|service| Item {
+        kind: Kind::Standing,
+        id: service
+            .service
+            .map_or_else(|| "-".to_owned(), |id| id.to_string()),
+        state: service.state.as_str(),
+        name: service.name.to_string(),
+        resource: None,
+        standing: Some(service.clone()),
     });
 
-    tasks.chain(jobs).chain(services).collect()
+    tasks.chain(jobs).chain(services).chain(standing).collect()
 }
 
 /// The parts of the view the daemon did not give, by name
@@ -420,6 +496,7 @@ fn failures(live: &Live) -> Vec<(&'static str, &AppError)> {
         ("gpus", live.resources.as_ref().err()),
         ("jobs", live.jobs.as_ref().err()),
         ("services", live.services.as_ref().err()),
+        ("standing", live.standing.as_ref().err()),
     ]
     .into_iter()
     .filter_map(|(part, err)| err.map(|err| (part, err)))
@@ -427,7 +504,7 @@ fn failures(live: &Live) -> Vec<(&'static str, &AppError)> {
 }
 
 /// `homebased ls`: every held, queued, or running task, GPU queue job, and
-/// service on this machine
+/// service on this machine, and every standing service
 pub async fn list(ctx: &Ctx) -> Result<ExitCode, AppError> {
     let live = match Snapshot::read(ctx).await {
         Snapshot::Down(err) => return Err(err),
@@ -472,14 +549,22 @@ fn print_items(items: &[Item]) {
         return;
     }
 
-    println!("{:<8} {:<36} {:<9} NAME", "KIND", "ID", "STATE");
+    println!("{:<8} {:<36} {:<11} NAME", "KIND", "ID", "STATE");
+    let now = chrono::Utc::now();
     for item in items {
-        let on = item
-            .resource
-            .as_ref()
-            .map_or_else(String::new, |resource| format!("  on {resource}"));
+        let on = match (&item.resource, &item.standing) {
+            (Some(resource), _) => format!("  on {resource}"),
+            (None, Some(standing)) => {
+                let summary = standing_summary(standing, now);
+                match summary.is_empty() {
+                    true => String::new(),
+                    false => format!("  {summary}"),
+                }
+            }
+            (None, None) => String::new(),
+        };
         println!(
-            "{:<8} {:<36} {:<9} {}{on}",
+            "{:<8} {:<36} {:<11} {}{on}",
             item.kind.as_str(),
             item.id,
             item.state,

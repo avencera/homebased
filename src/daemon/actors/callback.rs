@@ -779,16 +779,17 @@ pub(crate) async fn deliver_watch_event(
 /// `None` means a send check suppressed it, which a service event never has
 pub(crate) async fn deliver_service_event(
     home: &Home,
-    service: &crate::service::Service,
+    service: crate::service::ServiceId,
+    owned: &crate::service::Owned,
     line: String,
     callback: &ActorRef<CallbackMsg>,
     resumption: Resumption,
 ) -> Result<Option<DeliveryOutcome>, AppError> {
-    let dir = home.service_paths(service.id).delivery;
+    let dir = home.service_paths(service).delivery;
     std::fs::create_dir_all(&dir)?;
     let attempt = OriginAttempt {
-        context: service.callback.clone(),
-        thread: service.owner,
+        context: owned.callback.clone(),
+        thread: owned.owner,
         line,
         paths: CallbackPaths {
             callback_log: dir.join("callback.log"),
@@ -806,7 +807,7 @@ pub(crate) async fn deliver_service_event(
     };
     if matches!(outcome, DeliveryOutcome::Delivered) {
         let _ = callback.cast(CallbackMsg::Delivered {
-            thread: service.owner,
+            thread: owned.owner,
         });
     }
     Ok(Some(outcome))
