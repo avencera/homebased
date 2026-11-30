@@ -202,6 +202,18 @@ fn unrecorded_outcome(route: &OriginRoute) -> Option<DependencyOutcome> {
 /// Held routes whose task never launched: held, cancelled, or refused
 const UNLAUNCHED: &str = "json_extract(route_json, '$.submission.type') IN ('held', 'rejected')";
 
+/// The holdable routes that also match `filter`, in submit order
+pub(super) fn dependent_routes_sql(filter: &str) -> String {
+    format!(
+        "SELECT task_id,route_json,after_json,after_rule,wait_for_machine,mem_peak_mib,
+                priority
+         FROM origin_routes
+         WHERE (after_json IS NOT NULL OR wait_for_machine = 1 OR mem_peak_mib IS NOT NULL)
+           AND json_valid(route_json) AND {filter}
+         ORDER BY task_id"
+    )
+}
+
 /// One task that its origin holds or ended before launch, for the task list
 #[derive(Debug, Clone)]
 pub struct UnlaunchedTask {
@@ -238,10 +250,7 @@ pub enum HeldCancel {
 impl Store {
     /// Routes that still wait for dependencies or for their remote launch to be answered
     pub fn held_routes(&self) -> Result<Vec<DependentRoute>, AppError> {
-        self.dependent_routes(
-            "json_extract(route_json, '$.submission.type') = 'held'
-             AND json_extract(route_json, '$.submission.phase.type') IN ('waiting', 'launching')",
-        )
+        self.dependent_routes(super::schema::HELD_ROUTE)
     }
 
     /// Set the level a task waiting for memory is admitted at
@@ -343,15 +352,7 @@ impl Store {
 
     /// Routes that may be held: those with dependencies, and those that wait for their machine
     fn dependent_routes(&self, filter: &str) -> Result<Vec<DependentRoute>, AppError> {
-        let sql = format!(
-            "SELECT task_id,route_json,after_json,after_rule,wait_for_machine,mem_peak_mib,
-                    priority
-             FROM origin_routes
-             WHERE (after_json IS NOT NULL OR wait_for_machine = 1 OR mem_peak_mib IS NOT NULL)
-               AND json_valid(route_json) AND {filter}
-             ORDER BY task_id"
-        );
-        let mut statement = self.conn.prepare(&sql)?;
+        let mut statement = self.conn.prepare(&dependent_routes_sql(filter))?;
         let rows = statement
             .query_map([], |row| {
                 Ok((

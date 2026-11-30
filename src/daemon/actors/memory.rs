@@ -33,7 +33,7 @@ use crate::domain::TaskId;
 use crate::error::AppError;
 use crate::machine::MachineId;
 use crate::memory::{
-    Claim, ClaimOwner, Gauge, Gib, MemPeak, MemoryHold, MemoryReview, MemoryWait, Room,
+    Claim, ClaimOwner, Gauge, Gib, MemPeak, MemoryHold, MemoryReview, MemoryWait, Residence, Room,
 };
 use crate::queue::JobId;
 use crate::spec::{NormalizedSpec, NormalizedWorkload};
@@ -248,6 +248,8 @@ pub(crate) struct MemoryState {
     /// Tasks whose review the store already answered for, so a pass does not
     /// ask it again each second; the store keeps the durable once-only mark
     reviewed: HashSet<TaskId>,
+    /// What running claims' process trees hold, with the readings it reuses
+    residence: Residence,
 }
 
 /// The room under the bar now, what each running task held, and the jobs
@@ -316,6 +318,7 @@ impl Actor for MemoryActor {
             task_waits: HashMap::new(),
             blocking: HashMap::new(),
             reviewed: HashSet::new(),
+            residence: Residence::default(),
         })
     }
 
@@ -366,7 +369,7 @@ impl MemoryState {
         })
         .await?;
         let limits = &self.args.limits;
-        let (mut room, holdings) = match limits.gauge.measure(&claims) {
+        let (mut room, holdings) = match limits.gauge.measure(&claims, &mut self.residence) {
             Ok(usage) => (
                 Room::new(limits.bar, usage.used, usage.outstanding),
                 Holding::running(&claims, &usage.held),

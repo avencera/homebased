@@ -8,7 +8,7 @@
 //! end and moves its job in the same transaction
 
 pub mod ci;
-mod delivery;
+pub(super) mod delivery;
 mod gpu_idle;
 pub mod interface;
 mod jobs;

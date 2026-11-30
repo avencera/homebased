@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// Schema version this binary writes, stored in SQLite's `user_version`
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 
 /// One step that moves a database from version `N` to `N + 1`
 ///
@@ -19,7 +19,7 @@ pub const SCHEMA_VERSION: i64 = 27;
 type Migration = fn(&Connection) -> Result<(), rusqlite::Error>;
 
 /// Steps from version 1 up to [`SCHEMA_VERSION`]; add the next one at the end
-const MIGRATIONS: [Migration; 26] = [
+const MIGRATIONS: [Migration; 27] = [
     add_waiting_handoff,
     add_job_route_created_at,
     add_task_usage,
@@ -46,6 +46,7 @@ const MIGRATIONS: [Migration; 26] = [
     add_lineage_detach,
     add_pools,
     add_standing_services,
+    add_poll_indexes,
 ];
 
 /// Version 2: waiting reports, the continuation release rule, and run chains
@@ -273,6 +274,42 @@ fn add_standing_services(conn: &Connection) -> Result<(), rusqlite::Error> {
          FROM services_v26;
          DROP TABLE services_v26;"
     ))
+}
+
+/// Version 28: indexes on the rows the daemon's poll loops read
+fn add_poll_indexes(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(&poll_indexes())
+}
+
+/// A route the release loop polls each second: held, and waiting for its
+/// dependencies or for its launch to be answered
+///
+/// The query and [`poll_indexes`] share this text, since SQLite uses a
+/// partial index only for a query that repeats its WHERE terms
+pub(super) const HELD_ROUTE: &str = "json_valid(route_json)
+    AND json_extract(route_json, '$.submission.type') = 'held'
+    AND json_extract(route_json, '$.submission.phase.type') IN ('waiting', 'launching')";
+
+/// A job route whose origin still owes the sending: held for its `after`
+/// tasks, or sent and not yet confirmed by its authority
+pub(super) const OWED_JOB_ROUTE: &str = "json_valid(route_json)
+    AND json_extract(route_json, '$.owes_final_event') = 1
+    AND json_extract(route_json, '$.submission.state') IN ('held', 'unknown')";
+
+/// A job route with an inbox event not yet delivered to its thread
+pub(super) const UNSETTLED_JOB_ROUTE: &str = "settled_seq < accepted_seq";
+
+/// Indexes on the few live rows among the settled ones the poll loops skip
+///
+/// Without them each pass scans every route ever saved, parsing its JSON
+fn poll_indexes() -> String {
+    format!(
+        "CREATE INDEX IF NOT EXISTS origin_routes_held ON origin_routes (task_id) WHERE {HELD_ROUTE};
+         CREATE INDEX IF NOT EXISTS resource_job_routes_owed ON resource_job_routes (created_at)
+             WHERE {OWED_JOB_ROUTE};
+         CREATE INDEX IF NOT EXISTS resource_job_routes_unsettled ON resource_job_routes (job_id)
+             WHERE {UNSETTLED_JOB_ROUTE};"
+    )
 }
 
 /// One row per service, live or ended
@@ -821,6 +858,7 @@ fn schema() -> String {
         .replace("{PRUNED_OUTPUTS_TABLE}", PRUNED_OUTPUTS_TABLE)
         .replace("{RECEIPT_ACKNOWLEDGED_AT}", RECEIPT_ACKNOWLEDGED_AT)
         .replace("{RECEIPT_SETTLED_AT}", RECEIPT_SETTLED_AT)
+        + &poll_indexes()
 }
 
 /// Every table of the current schema, with the columns and tables shared with
@@ -1277,6 +1315,7 @@ mod tests {
 
         // version 1 is the current schema without what version 2 added
         let v1 = schema()
+            .replace(&super::poll_indexes(), "")
             .replace(&format!(",\n    {}", super::ROUTE_MEM_PEAK), "")
             .replace(&format!(",\n    {}", super::ROUTE_PRIORITY), "")
             .replace(&format!(",\n    {}", super::TASK_MEMORY_REVIEW), "")
@@ -1584,5 +1623,36 @@ mod tests {
         migrate(&conn).unwrap();
         assert_eq!(table_names(&conn), tables);
         assert_eq!(user_version(&conn), SCHEMA_VERSION);
+    }
+
+    fn plan(conn: &Connection, sql: &str) -> String {
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_polled_queries_read_their_partial_indexes_after_an_upgrade() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX origin_routes_held;
+             DROP INDEX resource_job_routes_owed;
+             DROP INDEX resource_job_routes_unsettled;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 27).unwrap();
+        migrate(&conn).unwrap();
+
+        let held = crate::store::dependency::dependent_routes_sql(super::HELD_ROUTE);
+        assert!(plan(&conn, &held).contains("USING INDEX origin_routes_held"));
+        let owed = crate::store::queue::delivery::held_job_routes_sql();
+        assert!(plan(&conn, &owed).contains("USING INDEX resource_job_routes_owed"));
+        let inbox = crate::store::queue::delivery::pending_job_inbox_sql();
+        assert!(plan(&conn, &inbox).contains("USING INDEX resource_job_routes_unsettled"));
     }
 }

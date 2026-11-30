@@ -57,6 +57,13 @@ pub struct Store {
 /// timeout, since the daemon's callers stop waiting then anyway
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Page cache of each connection, in KiB as SQLite's negative `cache_size` takes it
+///
+/// The daemon's poll loops reread the same tables several times a second;
+/// with SQLite's 2 MiB default every pass read its pages from the OS again.
+/// The cache grows only as pages are read, so a short-lived connection stays small
+const CACHE_KIB: i64 = 64 * 1024;
+
 impl Store {
     /// Open the SQLite file at `path`, applying the initial schema when empty
     pub fn open(path: &Path) -> Result<Self, AppError> {
@@ -75,6 +82,7 @@ impl Store {
         conn.busy_timeout(busy_timeout)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         schema::migrate(&transaction)?;
         transaction.commit()?;

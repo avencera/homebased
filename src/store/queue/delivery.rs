@@ -136,12 +136,7 @@ impl Store {
     /// Routes the origin still owns sending: held for their `after` tasks, or
     /// released and not yet confirmed by the authority
     pub fn held_job_routes(&self) -> Result<Vec<JobRoute>, AppError> {
-        let mut statement = self.conn.prepare(
-            "SELECT job_id FROM resource_job_routes
-             WHERE json_extract(route_json,'$.owes_final_event') = 1
-               AND json_extract(route_json,'$.submission.state') IN ('held','unknown')
-             ORDER BY created_at",
-        )?;
+        let mut statement = self.conn.prepare(&held_job_routes_sql())?;
         let jobs = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -770,10 +765,7 @@ impl Store {
 
     /// Earliest undelivered callback per origin job, in sequence order
     pub fn pending_job_inbox(&self) -> Result<Vec<(JobRoute, RoutedJobEvent)>, AppError> {
-        let mut statement = self.conn.prepare(
-            "SELECT i.job_id,i.event_json FROM resource_job_inbox i
-            JOIN resource_job_routes r ON r.job_id=i.job_id WHERE i.seq=r.settled_seq+1",
-        )?;
+        let mut statement = self.conn.prepare(&pending_job_inbox_sql())?;
         let rows = statement
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -988,3 +980,24 @@ fn read_seq(seq: i64) -> Result<u64, AppError> {
 
 #[cfg(test)]
 mod tests;
+
+/// Job routes the origin still owes sending, oldest first
+pub(in crate::store) fn held_job_routes_sql() -> String {
+    format!(
+        "SELECT job_id FROM resource_job_routes WHERE {} ORDER BY created_at",
+        crate::store::schema::OWED_JOB_ROUTE
+    )
+}
+
+/// The next undelivered inbox event of each job route
+///
+/// An inbox event and the `accepted_seq` that counts it commit together, so
+/// only an unsettled route has one
+pub(in crate::store) fn pending_job_inbox_sql() -> String {
+    format!(
+        "SELECT i.job_id,i.event_json FROM resource_job_inbox i
+         JOIN resource_job_routes r ON r.job_id=i.job_id
+         WHERE {} AND i.seq=r.settled_seq+1",
+        crate::store::schema::UNSETTLED_JOB_ROUTE
+    )
+}

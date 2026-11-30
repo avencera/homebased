@@ -11,9 +11,11 @@
 //! allocated yet, and [`Room`] hands out what is left in the caller's order.
 //! The daemon's memory actor decides that order
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -389,11 +391,179 @@ fn outstanding(claims: &[Claim], held: &[u64]) -> u64 {
 ///
 /// Trees are read through procfs, so off Linux, where no real cgroup gauge
 /// exists and submit refuses a peak, every tree holds nothing
-fn held_by(claims: &[Claim]) -> Vec<u64> {
+fn held_by(claims: &[Claim], residence: &mut Residence<impl ProcRead>) -> Vec<u64> {
     claims
         .iter()
-        .map(|claim| claim.root.map_or(0, tree_resident))
+        .map(|claim| claim.root.map_or(0, |root| residence.tree(root)))
         .collect()
+}
+
+/// How long a process's proportional reading is reused while its resident
+/// count holds
+const PROPORTIONAL_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// Least change of a process's resident count, since its proportional
+/// reading, that takes a new one; a sixteenth of the count when larger
+const PROPORTIONAL_DRIFT: u64 = 64 * MIB;
+
+/// What process trees hold, with each process's proportional count reused
+/// while its resident count holds
+///
+/// `smaps_rollup` walks every resident page to split shared ones, about 40 ms
+/// per GiB, while `status` keeps counters. The memory actor measures several
+/// times a second, so reading every tree's `smaps_rollup` each time held a CPU
+/// on a machine running large workers. A reused reading is debited what the
+/// process gave back since and never credited what it took, so it counts
+/// at most what the process holds and the room it leaves promised can only
+/// grow. A tree whose processes changed is read again in full, since a fork
+/// or an exit moves the shares of pages the processes split
+#[derive(Debug)]
+pub struct Residence<R = Procfs> {
+    procfs: R,
+    readings: HashMap<u32, Reading>,
+    trees: HashMap<u32, Vec<u32>>,
+}
+
+/// A process's proportional count and the resident count it was read with
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    resident: u64,
+    proportional: u64,
+    at: Instant,
+}
+
+impl Default for Residence {
+    fn default() -> Self {
+        Self::with(Procfs)
+    }
+}
+
+impl<R: ProcRead> Residence<R> {
+    /// A reader over `procfs` with nothing read yet
+    pub fn with(procfs: R) -> Self {
+        Self {
+            procfs,
+            readings: HashMap::new(),
+            trees: HashMap::new(),
+        }
+    }
+
+    /// Bytes `root` and every descendant hold
+    ///
+    /// A process that exits mid-walk counts nothing
+    fn tree(&mut self, root: u32) -> u64 {
+        let pids = self.walk(root);
+        let changed = self.trees.get(&root) != Some(&pids);
+        let now = Instant::now();
+        let mut total = 0;
+        for &pid in &pids {
+            let Some(resident) = self.procfs.resident(pid) else {
+                self.readings.remove(&pid);
+                continue;
+            };
+            let reused = self.readings.get(&pid).filter(|reading| {
+                !changed
+                    && now.saturating_duration_since(reading.at) < PROPORTIONAL_MAX_AGE
+                    && resident.abs_diff(reading.resident)
+                        < PROPORTIONAL_DRIFT.max(reading.resident / 16)
+            });
+            total += match reused {
+                Some(reading) => reading
+                    .proportional
+                    .saturating_sub(reading.resident.saturating_sub(resident)),
+                None => {
+                    // kernels without the proportional fields count resident pages
+                    let proportional = self.procfs.proportional(pid).unwrap_or(resident);
+                    self.readings.insert(
+                        pid,
+                        Reading {
+                            resident,
+                            proportional,
+                            at: now,
+                        },
+                    );
+                    proportional
+                }
+            };
+        }
+        self.trees.insert(root, pids);
+        total
+    }
+
+    /// `root` and its descendants, sorted
+    fn walk(&self, root: u32) -> Vec<u32> {
+        let mut pids = Vec::new();
+        let mut frontier = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(pid) = frontier.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            pids.push(pid);
+            frontier.extend(self.procfs.children(pid));
+        }
+        pids.sort_unstable();
+        pids
+    }
+
+    /// Forget the trees and processes no claim in `claims` still has
+    fn retain(&mut self, claims: &[Claim]) {
+        self.trees
+            .retain(|root, _| claims.iter().any(|claim| claim.root == Some(*root)));
+        let live: HashSet<u32> = self.trees.values().flatten().copied().collect();
+        self.readings.retain(|pid, _| live.contains(pid));
+    }
+}
+
+/// The procfs reads a tree walk makes, so a walk can be checked against a
+/// process table it controls
+pub trait ProcRead {
+    /// Children of every thread of `pid`
+    fn children(&self, pid: u32) -> Vec<u32>;
+    /// Anonymous and shared-memory resident bytes, or `None` once it exited
+    fn resident(&self, pid: u32) -> Option<u64>;
+    /// Its proportional share of the same pages, when the kernel reports it
+    fn proportional(&self, pid: u32) -> Option<u64>;
+}
+
+/// The running kernel's procfs
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Procfs;
+
+impl ProcRead for Procfs {
+    /// Children come from `/proc/<pid>/task/<tid>/children`, so a walk reads
+    /// only the tree, not every process on the machine
+    fn children(&self, pid: u32) -> Vec<u32> {
+        let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return Vec::new();
+        };
+        threads
+            .flatten()
+            .filter_map(|thread| fs::read_to_string(thread.path().join("children")).ok())
+            .flat_map(|list| {
+                list.split_whitespace()
+                    .filter_map(|child| child.parse().ok())
+                    .collect::<Vec<u32>>()
+            })
+            .collect()
+    }
+
+    fn resident(&self, pid: u32) -> Option<u64> {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        Some(
+            (kib(&status, "RssAnon:").unwrap_or(0) + kib(&status, "RssShmem:").unwrap_or(0)) * 1024,
+        )
+    }
+
+    /// Proportional counts split a page among every process that maps it, so
+    /// forked workers that still share their parent's pages are not counted
+    /// once each, which would leave too little room promised. File-backed
+    /// pages are left out: the gauge already subtracts the reclaimable ones,
+    /// and a smaller count here only keeps more room promised
+    fn proportional(&self, pid: u32) -> Option<u64> {
+        let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+        Some((kib(&text, "Pss_Anon:")? + kib(&text, "Pss_Shmem:")?) * 1024)
+    }
 }
 
 /// Where the memory in use is read
@@ -428,10 +598,11 @@ impl Gauge {
     /// instant. Each claim's residence is read before and after the cgroup,
     /// and the lower one counts, so memory a worker allocates or frees between
     /// the reads is at worst counted twice, never missed
-    pub fn measure(&self, claims: &[Claim]) -> Result<Usage, String> {
-        let before = held_by(claims);
+    pub fn measure(&self, claims: &[Claim], residence: &mut Residence) -> Result<Usage, String> {
+        residence.retain(claims);
+        let before = held_by(claims, residence);
         let used = self.read()?;
-        let after = held_by(claims);
+        let after = held_by(claims, residence);
         let held: Vec<u64> = before
             .into_iter()
             .zip(after)
@@ -523,59 +694,6 @@ fn own_cgroup() -> Option<PathBuf> {
     dir.join("memory.current").exists().then_some(dir)
 }
 
-/// Resident memory of `root` and every descendant
-///
-/// Children come from `/proc/<pid>/task/<tid>/children`, so a walk reads
-/// only the tree, not every process on the machine. A process that exits
-/// mid-walk counts nothing
-fn tree_resident(root: u32) -> u64 {
-    let mut total = 0;
-    let mut frontier = vec![root];
-    let mut seen = std::collections::HashSet::new();
-    while let Some(pid) = frontier.pop() {
-        if !seen.insert(pid) {
-            continue;
-        }
-        total += resident_bytes(pid);
-        frontier.extend(children(pid));
-    }
-    total
-}
-
-fn children(pid: u32) -> Vec<u32> {
-    let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
-        return Vec::new();
-    };
-    threads
-        .flatten()
-        .filter_map(|thread| fs::read_to_string(thread.path().join("children")).ok())
-        .flat_map(|list| {
-            list.split_whitespace()
-                .filter_map(|child| child.parse().ok())
-                .collect::<Vec<u32>>()
-        })
-        .collect()
-}
-
-/// A process's share of its anonymous and shared-memory resident bytes
-///
-/// Proportional counts split a page among every process that maps it, so
-/// forked workers that still share their parent's pages are not counted once
-/// each, which would leave too little room promised. Kernels without the
-/// proportional fields fall back to resident counts. File-backed pages are
-/// left out: the gauge already subtracts the reclaimable ones, and a smaller
-/// count here only keeps more room promised
-fn resident_bytes(pid: u32) -> u64 {
-    let proportional = fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
-        .ok()
-        .and_then(|text| Some(kib(&text, "Pss_Anon:")? + kib(&text, "Pss_Shmem:")?));
-    let kib_total = proportional.unwrap_or_else(|| {
-        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-        kib(&status, "RssAnon:").unwrap_or(0) + kib(&status, "RssShmem:").unwrap_or(0)
-    });
-    kib_total * 1024
-}
-
 /// The kB value of the `key` line of a procfs file
 fn kib(text: &str, key: &str) -> Option<u64> {
     text.lines()
@@ -585,7 +703,13 @@ fn kib(text: &str, key: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Claim, Gauge, MemPeak, MemoryWait, Room, cgroup_used, kib, outstanding};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use super::{
+        Claim, ClaimOwner, Gauge, MemPeak, MemoryWait, ProcRead, Residence, Room, cgroup_used, kib,
+        outstanding,
+    };
 
     fn gib(value: f64) -> MemPeak {
         MemPeak::from_gib(value).unwrap()
@@ -639,7 +763,10 @@ mod tests {
             peak: gib(3.0),
             root: None,
         }];
-        assert_eq!(super::held_by(&claims), [0]);
+        assert_eq!(
+            super::held_by(&claims, &mut super::Residence::default()),
+            [0]
+        );
         assert_eq!(outstanding(&claims, &[0]), 3 << 30);
         // a claim counts the lower of its two readings
         assert_eq!(outstanding(&claims, &[1 << 30]), 2 << 30);
@@ -707,5 +834,100 @@ mod tests {
         write("run-sibling.scope", gib);
 
         assert_eq!(Gauge::new(Some(measured)).read().unwrap(), 26 * gib);
+    }
+
+    /// A process table whose proportional reads are counted
+    #[derive(Default)]
+    struct FakeProcs {
+        children: RefCell<HashMap<u32, Vec<u32>>>,
+        resident: RefCell<HashMap<u32, u64>>,
+        proportional: RefCell<HashMap<u32, u64>>,
+        walks: RefCell<u32>,
+    }
+
+    impl FakeProcs {
+        fn set(&self, pid: u32, resident: u64, proportional: u64) {
+            self.resident.borrow_mut().insert(pid, resident);
+            self.proportional.borrow_mut().insert(pid, proportional);
+        }
+    }
+
+    impl ProcRead for &FakeProcs {
+        fn children(&self, pid: u32) -> Vec<u32> {
+            self.children
+                .borrow()
+                .get(&pid)
+                .cloned()
+                .unwrap_or_default()
+        }
+        fn resident(&self, pid: u32) -> Option<u64> {
+            self.resident.borrow().get(&pid).copied()
+        }
+        fn proportional(&self, pid: u32) -> Option<u64> {
+            *self.walks.borrow_mut() += 1;
+            self.proportional.borrow().get(&pid).copied()
+        }
+    }
+
+    #[test]
+    fn a_steady_tree_is_walked_once_and_a_reused_reading_never_overcounts() {
+        let gib = 1u64 << 30;
+        let procs = FakeProcs::default();
+        procs.set(10, 8 * gib, 6 * gib);
+        let mut residence = Residence::with(&procs);
+        assert_eq!(residence.tree(10), 6 * gib);
+        assert_eq!(residence.tree(10), 6 * gib);
+        assert_eq!(*procs.walks.borrow(), 1);
+
+        // growth under the drift is not credited until the next walk
+        procs.set(10, 8 * gib + 100 * (1 << 20), 7 * gib);
+        assert_eq!(residence.tree(10), 6 * gib);
+        // what it gave back is debited at once
+        procs.set(10, 8 * gib - 200 * (1 << 20), 7 * gib);
+        assert_eq!(residence.tree(10), 6 * gib - 200 * (1 << 20));
+        assert_eq!(*procs.walks.borrow(), 1);
+
+        // a drift past a sixteenth of the count takes a new reading
+        procs.set(10, 10 * gib, 7 * gib);
+        assert_eq!(residence.tree(10), 7 * gib);
+        assert_eq!(*procs.walks.borrow(), 2);
+    }
+
+    #[test]
+    fn a_fork_reads_the_whole_tree_again() {
+        let gib = 1u64 << 30;
+        let procs = FakeProcs::default();
+        procs.set(10, 4 * gib, 4 * gib);
+        let mut residence = Residence::with(&procs);
+        assert_eq!(residence.tree(10), 4 * gib);
+
+        // the child shares its parent's pages, so each now holds half
+        procs.children.borrow_mut().insert(10, vec![11]);
+        procs.set(10, 4 * gib, 2 * gib);
+        procs.set(11, 4 * gib, 2 * gib);
+        assert_eq!(residence.tree(10), 4 * gib);
+        assert_eq!(*procs.walks.borrow(), 3);
+
+        // the child exits: the parent's pages are its own again
+        procs.children.borrow_mut().remove(&10);
+        procs.resident.borrow_mut().remove(&11);
+        procs.set(10, 4 * gib, 4 * gib);
+        assert_eq!(residence.tree(10), 4 * gib);
+        assert_eq!(*procs.walks.borrow(), 4);
+    }
+
+    #[test]
+    fn readings_of_ended_claims_are_dropped() {
+        let procs = FakeProcs::default();
+        procs.set(10, 1 << 30, 1 << 30);
+        let mut residence = Residence::with(&procs);
+        residence.tree(10);
+        residence.retain(&[Claim {
+            owner: ClaimOwner::Job(crate::queue::JobId::new()),
+            peak: gib(1.0),
+            root: Some(20),
+        }]);
+        assert!(residence.readings.is_empty());
+        assert!(residence.trees.is_empty());
     }
 }

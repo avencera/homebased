@@ -11,7 +11,11 @@ less its page cache, active or inactive, which the kernel reclaims under the
 cgroup's cap; shmem (tmpfs) and unevictable (mlocked) pages stay counted, and
 a configured cgroup that is itself a scope counts once. Work already started counts at its
 declared peak until it grows that large, so two items that each fit alone
-cannot both start into the same room. Items wait in a fixed order: GPU queue jobs in
+cannot both start into the same room. Growth is read from each process's
+proportional share (`smaps_rollup`), read again when its resident count moves
+by 64 MiB or a sixteenth, whichever is larger, when its process tree forks or
+loses a process, and every 30 seconds; growth smaller than that counts at the
+next read, so the room a task leaves promised is never understated. Items wait in a fixed order: GPU queue jobs in
 serving order, then tasks by `priority`, and in submit order within a level. A
 waiting item keeps its room, so smaller work behind it cannot start ahead of it
 and keep it waiting. A job whose GPU is busy keeps no room until the GPU is
