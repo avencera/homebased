@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+pub(crate) mod sim;
+
 /// Path of the `homebased` binary cargo built for this test run
 ///
 /// Cargo sets `CARGO_BIN_EXE_homebased` only for integration tests. The final
