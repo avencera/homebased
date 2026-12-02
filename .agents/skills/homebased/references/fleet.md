@@ -2,13 +2,7 @@
 
 ## Config file
 
-The default file is `~/.config/homebased/config.toml`. It is optional. If it
-does not exist, Fleet is disabled. Select another file with the global
-`--config <path>` flag or `HOMEBASED_CONFIG`. An explicitly selected file must
-exist and pass validation. The daemon reads the file at startup.
-
-Fleet is off unless `fleet.enabled = true`. This example uses the current
-config keys:
+Default: `~/.config/homebased/config.toml` (optional; if absent, Fleet is disabled). Override with `--config <path>` or `HOMEBASED_CONFIG` (explicit paths must exist and pass validation). Read at daemon startup.
 
 ```toml
 [fleet]
@@ -27,84 +21,48 @@ address = "http://main:7677"
 address = "http://training:7677"
 ```
 
-`machine_name` is optional; Homebased uses the host name when it is absent.
-Choose a unique name for each installation. DNS-SD/mDNS is on by default.
-Tailscale discovery is off by default. Its port defaults to `7677`. Each
-configured peer address is an HTTP base URL. HTTPS, paths, query strings, and
-user information are not valid address parts. If no port is present, Homebased
-uses `7677`. The listener accepts single-label LAN names, `.local` names,
-`.ts.net` names, LAN or tailnet IP addresses, and its bind IP in the HTTP
-`Host` header. It rejects other public DNS names.
+- `machine_name`: optional (defaults to hostname); must be unique across live machines.
+- Discovery defaults: `mdns = true`, `tailscale = false`, `tailscale_port = 7677` (setting `tailscale_port` requires `tailscale = true`).
+- `address`: HTTP base URL only (no HTTPS, path, query, or userinfo; default port `7677`). Accepted HTTP `Host` headers: `localhost`, single-label LAN names, `*.local`, `*.ts.net`, LAN/tailnet IPs, and the bind IP.
+- Every Fleet machine needs `HOMEBASED_WEB_LISTEN` set ([setup.md](setup.md#dashboard-listener)). Plain Fleet HTTP has no authentication (exposes Fleet routes and the dashboard file browser) — use only on a trusted LAN/tailnet, or use the iroh link below.
 
-Every Fleet machine needs an `HOMEBASED_WEB_LISTEN` address. This HTTP
-listener serves Fleet requests and the optional dashboard. Plain Fleet HTTP has
-no authentication. A reachable peer can use Fleet routes and the dashboard file
-browser, so use a trusted LAN or tailnet, or the iroh link below. The daemon
-still works for local tasks when Fleet is disabled or its TCP listener is off.
-
-Validate config and load changes with a daemon restart:
+Validate and apply changes:
 
 ```bash
 homebased --json config validate
 homebased daemon restart
 ```
 
-`config validate --json` prints the chosen path, whether the file exists, the
-machine-name source, and the effective Fleet settings. It exits with
-`config_invalid` when an explicit file is missing or the TOML is not valid.
+`config validate --json` outputs the chosen path, existence, machine-name source, and effective settings (`config_invalid` exit 2 on bad TOML or missing explicit file).
 
 ## iroh link
 
-A machine with `[fleet.iroh]` runs an iroh endpoint that authenticates peers
-by endpoint id. A `[[fleet.machines]]` entry names a peer's id with `iroh`,
-and the order to try HTTP and the link with `transports`:
+`[fleet.iroh]` runs an authenticated iroh endpoint (authenticated by endpoint id). `[[fleet.machines]]` entries specify peer `iroh` ids and transport order:
 
 ```toml
 [fleet.iroh]
 relays = "n0"                 # or ["https://relay.example.com"], or "disabled"
-port = 7679                   # UDP
-peers = ["<endpoint id>"]     # optional: more ids allowed the whole Fleet API
+port = 7679                   # UDP (0 picks a port at start)
+peers = ["<endpoint id>"]     # optional: extra ids allowed the full Fleet API
 
 [[fleet.machines]]
 address = "http://main:7677"
 iroh = "<main's endpoint id>"
-transports = ["http", "iroh"] # omitted: the transports the entry has, HTTP first
+transports = ["http", "iroh"] # omitted: entry's configured transports, HTTP first
 # iroh_addrs = ["192.168.1.10:7679"]        # needed unless relays = "n0"
 # iroh_relay = "https://relay.example.com"  # or this, with custom relays
 ```
 
-- `homebased --json fleet endpoint-id` prints this installation's id. It reads
-  the state directory, works with the daemon down, and makes the key on first
-  use.
-- Every listed `transports` entry needs its key (`address` or `iroh`), and every
-  key needs its transport listed. `config validate` refuses anything else.
-- An entry's `iroh` id is granted the whole Fleet API; `peers` adds ids this
-  daemon does not dial. Every other id is refused. List each peer on both
-  sides so events come back over the link.
-- An entry without `http` is link-only: that peer is never reached at an HTTP
-  address, even a discovered one, once a link probe has confirmed its id
-  (`iroh` in `fleet machines`). Confirm it with both transports listed before
-  dropping `http`.
-- To turn HTTP off on a machine whose peers all reach it over the link, set
-  `HOMEBASED_WEB_LISTEN=127.0.0.1:7677`, not `off`: link streams are handed to
-  that listener. The CLI uses the Unix socket either way.
-- `fleet machines` shows `local.iroh` (own id, relays, each allowed id with its
-  grant and connection), each peer's link-confirmed `iroh` id, and an `iroh` id
-  on each link address. A pair keeps one connection; `dialed_by` and `since`
-  stay put once it settles.
-
-Changing `[fleet.iroh]` or `[[fleet.machines]]` needs a daemon restart, like
-any config change.
-
-The config file is the source for configured addresses. Fleet UUIDs, cached
-discovery data, and addresses added by `fleet add` are stored in Homebased
-state. `fleet add` does not edit the config file.
+- `homebased --json fleet endpoint-id` prints this installation's id (works with daemon down; generates key on first use).
+- Every `transports` entry requires its matching key (`address` or `iroh`) and vice versa (`config validate` enforces this).
+- Only endpoint ids in `[[fleet.machines]]` or `[fleet.iroh].peers` are allowed. List each peer on both sides so callbacks return over the link.
+- An entry without `http` is link-only once a probe confirms its `iroh` id (`fleet machines`); confirm with both transports before dropping `http`.
+- To disable LAN HTTP on a link-only machine, set `HOMEBASED_WEB_LISTEN=127.0.0.1:7677` (not `off` — link streams forward to that listener).
+- `fleet machines` shows `local.iroh` and each peer's confirmed `iroh` id. Restart the daemon after config edits.
 
 ## Machine commands
 
-All `fleet` commands use the local daemon socket. `fleet machines` works while
-Fleet is disabled and returns the local machine with an empty peer list. The
-other commands require Fleet to be enabled.
+All `fleet` commands use the local socket (`fleet machines` works with Fleet disabled; others require Fleet enabled). Config holds static peers; `fleet add`, UUIDs, and discovery cache live in daemon state (`fleet add` does not edit `config.toml`).
 
 ```bash
 homebased --json fleet machines
@@ -116,42 +74,14 @@ homebased --json fleet remove http://training:7677
 homebased --json fleet remove <machine-uuid>
 ```
 
-- `machines` shows the local identity, known peers, and addresses that have
-  not yet been verified.
-- `discover` runs a probe round over known addresses and returns the resulting
-  inventory.
-- `probe` accepts a known machine name, machine UUID, or HTTP address. A direct
-  address probe reports the identity and protocol compatibility that answered.
-- `add` saves an explicit address in the peer directory and starts a probe.
-- `remove <http-address>` removes that explicit address. `remove <name>` or
-  `remove <machine-uuid>` forgets the known machine and its explicit addresses.
+- `machines`: local identity, known peers, and unverified addresses.
+- `discover`: probes all known addresses now.
+- `probe`: probes a machine name, UUID, or HTTP address and reports protocol compatibility.
+- `add`: stores an explicit address and starts a probe.
+- `remove`: removes an explicit address or forgets a machine (configured addresses remain in `config.toml` until edited out and restarted).
 
-A configured address is not removed by `fleet remove`; it remains in the
-config file and can bind to the machine again. Remove it from the file and
-restart the daemon to stop managing it.
+Machine UUIDs identify installations, not addresses — never copy a Homebased state directory when cloning a machine. Duplicate live UUIDs or names block routing until fixed.
 
-Machine UUIDs identify installations, not addresses. Do not copy a Homebased
-state directory when cloning a machine. A stale address cannot redirect a
-request to a different machine UUID. Duplicate live UUIDs and duplicate live
-names block routing until they are resolved.
+## Remote tasks
 
-## Remote task routes
-
-Submit through the local daemon that owns the Codex thread. Add a machine name
-to the submit JSON to run the child on that Fleet machine. The origin keeps the
-thread, request mapping, callback context, and event delivery. The executor
-keeps the child process, logs, reports, and evidence. See [submit.md](submit.md)
-for the spec, dry run, request UUID, and callback environment rules.
-
-Use `task show`, `task log`, and `task cancel` through the local daemon. `show`
-and `log` find a task by its full UUID in the known Fleet. `cancel` uses the
-saved executor identity and stores a local cancellation request before it
-returns. See [inspect.md](inspect.md) for offline state and cancellation
-results.
-
-Machines must run the same homebased version to see held tasks across the
-Fleet. Until an older machine updates, it reports a newer peer that has held
-tasks as unavailable.
-
-Plain Fleet HTTP has no authentication. Do not route it over a network that
-you do not trust; use the iroh link there.
+Submit on the machine that owns the submitting thread and set `machine` in the spec (or `--machine` on `task run`); see [submit.md](submit.md) for spec/dry-run/env rules and [inspect.md](inspect.md) for cross-Fleet `task show`, `task log`, and `task cancel`. Machines must run the same homebased version to read held tasks across Fleet.

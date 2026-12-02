@@ -1,6 +1,6 @@
 # Run builds and tests through the CI queue
 
-The CI queue spreads build and test jobs across Fleet machines. A job names a class, such as `rust`, `android`, `xcode`, or `sim`. Homebased picks the machine: one with a free slot of the class that admits the run (not drained, load per core and free disk within limits). Use it instead of claiming a slot by hand with lock files.
+The CI queue spreads build and test jobs across Fleet machines by class (such as `rust`, `android`, `xcode`, or `sim`). Homebased picks a machine with a free slot that admits the run (not drained, load per core and free disk within limits). Use it instead of manual lock files.
 
 ## Submit
 
@@ -10,37 +10,37 @@ homebased --json ci run --class rust --job-id "$job" --git -- cargo test --works
 homebased wait --next "$job"
 ```
 
-- `--git` runs at this checkout's HEAD, in the same subdirectory, fetched from the branch's upstream remote. Push first: submit refuses a HEAD that no remote branch contains.
+- `--git` runs at this checkout's HEAD in the same subdirectory, fetched from the branch's upstream remote (or `--remote <name>`, else `origin`). Push first: submit refuses a HEAD no remote branch contains.
 - `--repo <url> --commit <sha> [--workdir <dir>]` names the commit directly.
-- Without either, the job runs in the current directory, which must exist at that path on the machine that runs it. Add `--machine <name>` for such a job.
-- `--machine <name>` pins the job. Otherwise any machine that offers the class may run it.
-- `--kill-after` (default `1h`, at most `24h`) is a hard limit. Past it the queue kills the run's whole process group and the job fails.
-- `--priority high|medium|low` orders the waiting jobs. CI jobs never preempt each other.
-- `--after <task-or-job>` holds the job until those succeed.
-- `--keep <path>` keeps an untracked path through the clean before each run. Ignored files such as `target/` are always kept, so each slot's clone stays warm.
+- Without `--git` or `--repo`, the job runs in the current directory, which must exist at that path on the execution machine; pass `--machine <name>`.
+- `--machine <name>` pins the job; otherwise any machine offering the class may run it.
+- `--kill-after` (default `1h`, range `1s` to `24h`) is a hard limit; past it the queue kills the process group and fails the job.
+- `--priority high|medium|low` (default `medium`) orders waiting jobs. CI jobs never preempt each other.
+- `--after <task-or-job>` holds the job until those dependencies succeed.
+- `--keep <path>` keeps an untracked path across the pre-run clean. Ignored files such as `target/` are always kept so slot clones stay warm.
 
-Submit fails with `class_not_offered` when no reachable machine it may use offers the class, unless the class is an open pool's: its machines are created on demand ([pools.md](pools.md)). A stopped or releasing pool refuses its class with `pool_ended`, which names why, even when another machine offers it. `homebased ci slots` lists what each machine offers.
+Submit fails with `class_not_offered` (exit 3) when no reachable eligible machine offers the class, unless it is an open pool's class ([pools.md](pools.md)). A stopped or releasing pool fails its class with `pool_ended` (exit 5), naming why, even if another machine offers it. `homebased ci slots` lists what each machine offers.
 
-The run sees `HOMEBASED_RESOURCE` set to its slot, such as `rust-3`, and `HOMEBASED_JOB_ID`. Use the slot name to keep per-slot ports or emulators apart.
+Runs receive `HOMEBASED_RESOURCE` (the slot name, such as `rust-3`) and `HOMEBASED_JOB_ID`. Use `HOMEBASED_RESOURCE` to isolate per-slot ports or emulators.
 
 ## Events
 
-A CI job is a queue job and sends one final event: `JOB_SUCCEEDED`, `JOB_FAILED`, or `JOB_CANCELLED`. `resource job show <job>` shows whether it is still held or already running. A `JOB_FAILED` with a `timeout` object (`limit`, `ran_secs`, `at`) means the run passed `--kill-after`. Read the log with `homebased task log <run-task> --tail 100`, where `resource job show <job>` names the run task. Then fix the hang or raise the limit; do not resubmit unchanged.
+A CI job is a queue job and sends one final event: `JOB_SUCCEEDED`, `JOB_FAILED`, or `JOB_CANCELLED`. A `JOB_FAILED` with a `timeout` object (`limit`, `ran_secs`, `at`) hit `--kill-after`. Inspect with `homebased --json resource job show <job>` (which names the run task) and `homebased task log <run-task> --tail 100`, then fix the hang or raise `--kill-after` before resubmitting.
 
-## While it waits
+## While waiting
 
-- `homebased resource job show <job>` shows `held` while the job waits on this machine for a slot.
-- `homebased ci move <job> --machine <name>`, `--any`, or `--priority <level>` changes a waiting job. A job already sent to a machine is refused and stays there: `resource job move <job> --priority <level>` reorders it in that machine's queue, and to run it elsewhere, cancel it and submit again.
-- `homebased resource job cancel <job>` cancels it, waiting or running.
+- `homebased --json resource job show <job>` reports `held` while waiting on this machine for a slot.
+- `homebased --json ci move <job>` with `--machine <name>`, `--any`, or `--priority <level>` updates a waiting job. Once sent to a machine, `ci move` is refused: use `resource job move <job> --priority <level>` to reorder on that machine, or cancel and resubmit to run elsewhere.
+- `homebased --json resource job cancel <job>` cancels a waiting or running job.
 
 ## Operate
 
 | Command | Effect |
 | --- | --- |
-| `ci capacity <class> <n> [--machine <name>]` | Set how many jobs of the class the machine runs at once. A cut lets running jobs finish |
-| `ci drain --reason <why> [--machine <name>]` | Start no new CI jobs there; running ones finish |
-| `ci undrain [--machine <name>]` | Reopen it |
-| `ci slots [--machine <name>]` | Admission, load, disk, classes, and slots of each machine |
-| `ci stats [--since 24h] [--machine <name>] [--class <class>]` | p50 and p90 queue wait and run time per machine and class, and timeouts |
+| `ci capacity <class> <n> [--machine <name>]` | Set concurrent slots (`0`–`32`; `0` stops taking the class). A cut lets running jobs finish |
+| `ci drain --reason <why> [--machine <name>]` | Stop starting new CI jobs there; running jobs finish |
+| `ci undrain [--machine <name>]` | Reopen the machine |
+| `ci slots [--machine <name>]` | Admission, load, disk, classes, and slots per machine |
+| `ci stats [--since 24h] [--machine <name>] [--class <class>]` | p50/p90 queue wait, run time, and timeouts per machine and class |
 
-Change capacity or drain a machine only when the user asks or the machine's owner runbook says to. See `docs/ci-queue.md` in the homebased repository for admission settings.
+Change capacity or drain a machine only when the user asks or the machine's runbook requires it. Admission settings are in `docs/ci-queue.md`.
