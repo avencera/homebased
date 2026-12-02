@@ -16,6 +16,7 @@ use crate::domain::ThreadId;
 use crate::error::AppError;
 use crate::queue::delivery::{JobRoute, JobSubmission};
 use crate::retention::{LiveReason, OutputKind, PruneReason};
+use crate::service::standing::HISTORY;
 
 /// Where a task or job stands for retention
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,15 @@ pub(crate) enum Standing {
 pub(crate) struct RecordFact {
     /// Thread its events go to
     pub(crate) thread: ThreadId,
+    /// Whether it may be pruned
+    pub(crate) standing: Standing,
+}
+
+/// A service run's row on this machine
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServiceFact {
+    /// Thread that started it; a standing service has none
+    pub(crate) owner: Option<ThreadId>,
     /// Whether it may be pruned
     pub(crate) standing: Standing,
 }
@@ -67,6 +77,8 @@ pub(crate) struct RetentionFacts {
     pub(crate) job_routes: HashMap<Uuid, Standing>,
     /// Ended tasks and jobs that something still needs, and why
     pub(crate) needed: HashMap<Uuid, LiveReason>,
+    /// Service rows
+    pub(crate) services: HashMap<Uuid, ServiceFact>,
     /// Tombstones
     pub(crate) pruned: HashSet<(OutputKind, Uuid)>,
     /// CI slot lanes by name
@@ -107,6 +119,16 @@ pub(crate) struct Tombstone {
 }
 
 const TERMINAL_TASK: &str = "status NOT IN ('queued', 'running')";
+
+/// Service rows with whether each has ended, owes an unsettled event, or is
+/// among its standing service's newest [`HISTORY`] runs, ranked the way
+/// [`Store::standing_runs`] reads them
+const SERVICE_STANDINGS: &str = "SELECT id, owner_thread, ended_at IS NOT NULL,
+         event_due = 1 AND event_settled_at IS NULL,
+         standing IS NOT NULL AND ROW_NUMBER() OVER (
+             PARTITION BY standing ORDER BY created_at DESC, id DESC) <= ?1,
+         MAX(COALESCE(ended_at, ''), COALESCE(event_settled_at, ''))
+     FROM services";
 
 /// Whether task or job `?1` has an unsettled event, or changed or had an
 /// event settle after `?2`
@@ -183,6 +205,35 @@ impl Store {
                 ])?;
             }
             Ok(kept)
+        })
+    }
+
+    /// Delete the rows of ended service runs the pass is about to prune, in
+    /// one write transaction; returns the ids it deleted
+    ///
+    /// Each row is rechecked under the write lock, so a row that came to be
+    /// needed after the pass read its facts stays. An ended row never runs
+    /// again and newer runs only push a standing service's older ones out of
+    /// its history, so this only matters for a row the plan misjudged. The
+    /// row goes before its directory, so a crash between the two leaves a
+    /// directory no row names, which a later pass removes once it is old
+    pub(crate) fn delete_service_runs(&self, ids: &[Uuid]) -> Result<HashSet<Uuid>, AppError> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        self.immediate(|| {
+            let prunable: HashSet<Uuid> = service_facts(&self.conn)?
+                .into_iter()
+                .filter(|(_, fact)| matches!(fact.standing, Standing::Ended(_)))
+                .map(|(id, _)| id)
+                .collect();
+            let mut delete = self.conn.prepare("DELETE FROM services WHERE id = ?1")?;
+            let mut deleted = HashSet::new();
+            for &id in ids.iter().filter(|id| prunable.contains(id)) {
+                delete.execute([id.to_string()])?;
+                deleted.insert(id);
+            }
+            Ok(deleted)
         })
     }
 
@@ -274,6 +325,7 @@ fn read_facts(conn: &Connection, checkout_root: &Path) -> Result<RetentionFacts,
         jobs,
         job_routes,
         needed: needs.0,
+        services: service_facts(conn)?,
         pruned: tombstones(conn)?,
         lanes: lane_facts(conn)?,
         clones: clone_uses(conn, checkout_root)?,
@@ -607,6 +659,38 @@ fn uuids_in(value: &Value) -> Vec<Uuid> {
     }
 
     found
+}
+
+fn service_facts(conn: &Connection) -> Result<HashMap<Uuid, ServiceFact>, AppError> {
+    let mut statement = conn.prepare(SERVICE_STANDINGS)?;
+    let history = i64::try_from(HISTORY).unwrap_or(i64::MAX);
+    let rows = statement
+        .query_map([history], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    rows.into_iter()
+        .map(|(id, owner, ended, unsettled, recent, at)| {
+            let standing = match (ended, unsettled, recent) {
+                (false, _, _) => Standing::Live(LiveReason::Running),
+                (true, true, _) => Standing::Live(LiveReason::UnsettledEvents),
+                (true, false, true) => Standing::Live(LiveReason::StandingHistory),
+                // dated by the later of its end and its event settling, like
+                // a task
+                (true, false, false) => Standing::Ended(parse_time(&at)?),
+            };
+            let owner = owner.as_deref().map(uuid).transpose()?.map(ThreadId);
+            Ok((uuid(&id)?, ServiceFact { owner, standing }))
+        })
+        .collect()
 }
 
 fn tombstones(conn: &Connection) -> Result<HashSet<(OutputKind, Uuid)>, AppError> {

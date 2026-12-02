@@ -1,5 +1,6 @@
 //! Join the directories on disk with what the database says about their owners
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
@@ -8,7 +9,7 @@ use super::disk::{self, Usage};
 use super::{Entry, EntryState, LiveReason, OutputKind, Owner};
 use crate::error::AppError;
 use crate::home::RUNNER_LOCK_FILE;
-use crate::store::{RecordFact, RetentionFacts, Standing};
+use crate::store::{RecordFact, RetentionFacts, ServiceFact, Standing};
 
 /// Where a pass looks
 #[derive(Debug, Clone)]
@@ -17,6 +18,8 @@ pub(super) struct Roots {
     pub(super) tasks: PathBuf,
     /// `jobs/`
     pub(super) jobs: PathBuf,
+    /// `services/`
+    pub(super) services: PathBuf,
     /// CI slot clone root
     pub(super) checkouts: PathBuf,
 }
@@ -41,6 +44,30 @@ pub(super) fn entries(
             return Ok(entries);
         }
         entries.extend(job_entry(facts, id, path));
+    }
+    let mut seen = HashSet::new();
+    for (id, path) in disk::uuid_dirs(&roots.services)? {
+        if stop() {
+            return Ok(entries);
+        }
+        seen.insert(id);
+        entries.extend(service_entry(facts, id, path));
+    }
+    // a run whose worker never started has a row and no directory
+    let mut bare: Vec<(&Uuid, &ServiceFact)> = facts
+        .services
+        .iter()
+        .filter(|(id, _)| !seen.contains(id))
+        .collect();
+    bare.sort_by_key(|(id, _)| **id);
+    for (&id, fact) in bare {
+        entries.push(Entry {
+            kind: OutputKind::Service,
+            path: roots.services.join(id.to_string()),
+            owner: Owner::Service { id },
+            bytes: 0,
+            state: service_state(fact),
+        });
     }
     for (lane, path) in disk::slot_clones(&roots.checkouts)? {
         if stop() {
@@ -104,6 +131,40 @@ fn job_entry(facts: &RetentionFacts, id: Uuid, path: PathBuf) -> Option<Entry> {
         bytes: usage.bytes,
         state,
     })
+}
+
+fn service_entry(facts: &RetentionFacts, id: Uuid, path: PathBuf) -> Option<Entry> {
+    let usage = disk::measure(&path).ok()?;
+    let (owner, state) = match facts.services.get(&id) {
+        // the worker records the end and then exits, so it may hold the lock
+        // a moment longer
+        Some(_) if disk::lock_held(&path.join(RUNNER_LOCK_FILE)) => (
+            Owner::Service { id },
+            EntryState::Live {
+                reason: LiveReason::Locked,
+            },
+        ),
+        Some(fact) => (Owner::Service { id }, service_state(fact)),
+        None => (Owner::Unreferenced, unreferenced_state(&path, &usage)),
+    };
+
+    Some(Entry {
+        kind: OutputKind::Service,
+        path,
+        owner,
+        bytes: usage.bytes,
+        state,
+    })
+}
+
+fn service_state(fact: &ServiceFact) -> EntryState {
+    match fact.standing {
+        Standing::Live(reason) => EntryState::Live { reason },
+        Standing::Ended(at) => EntryState::Ended {
+            at,
+            thread: fact.owner,
+        },
+    }
 }
 
 fn record_state(

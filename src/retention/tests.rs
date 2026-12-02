@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -98,12 +99,68 @@ impl Fixture {
         id
     }
 
+    /// A service row created at `created`, ended at `ended` unless live, with
+    /// a 4 KiB `output.log` in its directory when `with_dir`
+    fn service(&self, run: ServiceRun<'_>) -> Uuid {
+        let id = Uuid::now_v7();
+        let ended = run.ended.map(stamp);
+        self.conn
+            .execute(
+                "INSERT INTO services (id, owner_thread, standing, service_json, created_at,
+                     ended_at, ending_json, event_due)
+                 VALUES (?1, ?2, ?3, '{}', ?4, ?5, CASE WHEN ?5 IS NOT NULL THEN '{}' END, ?6)",
+                params![
+                    id.to_string(),
+                    run.owner.map(|owner| owner.to_string()),
+                    run.standing,
+                    stamp(run.created),
+                    ended,
+                    run.unsettled_event,
+                ],
+            )
+            .unwrap();
+        if run.with_dir {
+            let at = run.ended.unwrap_or(run.created);
+            write_dated(&self.service_dir(id).join("output.log"), 4096, at);
+        }
+        id
+    }
+
+    fn service_dir(&self, id: Uuid) -> PathBuf {
+        self.home.services_dir().join(id.to_string())
+    }
+
     fn task_dir(&self, id: Uuid) -> PathBuf {
         self.home.tasks_dir().join(id.to_string())
     }
 
     fn pass(&self, config: &RetentionConfig, mode: PassMode) -> super::GcReport {
         run_pass(&self.home, &self.checkouts(), config, mode, &|| false).unwrap()
+    }
+}
+
+/// One service run for [`Fixture::service`]
+#[derive(Clone, Copy)]
+struct ServiceRun<'a> {
+    owner: Option<Uuid>,
+    standing: Option<&'a str>,
+    created: DateTime<Utc>,
+    ended: Option<DateTime<Utc>>,
+    unsettled_event: bool,
+    with_dir: bool,
+}
+
+impl ServiceRun<'_> {
+    /// An owned run that ended an hour after it started, with its directory
+    fn owned(owner: Uuid, created: DateTime<Utc>) -> Self {
+        Self {
+            owner: Some(owner),
+            standing: None,
+            created,
+            ended: Some(created + chrono::Duration::hours(1)),
+            unsettled_event: false,
+            with_dir: true,
+        }
     }
 }
 
@@ -121,7 +178,7 @@ fn write_dated(path: &Path, bytes: usize, at: DateTime<Utc>) {
     let mut dir = path.parent();
     while let Some(current) = dir {
         if current.file_name().is_some_and(|name| {
-            ["tasks", "jobs", "checkouts"].contains(&name.to_string_lossy().as_ref())
+            ["tasks", "jobs", "services", "checkouts"].contains(&name.to_string_lossy().as_ref())
         }) {
             break;
         }
@@ -533,4 +590,145 @@ fn a_size_limit_prunes_the_oldest_young_output_but_never_inside_min_age_or_keep_
             }),
         ]
     );
+}
+
+#[test]
+fn a_pass_prunes_ended_service_runs_with_their_rows_but_keeps_standing_history() {
+    let fixture = Fixture::new();
+    let config = RetentionConfig::default();
+    let old = days_ago(20);
+    let hour = |hours: i64| old + chrono::Duration::hours(hours);
+
+    // one thread's six old runs: keep_last 3 keeps the newest three, a held
+    // runner lock keeps another, and the oldest never got a directory
+    let thread = Uuid::now_v7();
+    let no_dir = fixture.service(ServiceRun {
+        with_dir: false,
+        ..ServiceRun::owned(thread, hour(0))
+    });
+    let locked = fixture.service(ServiceRun::owned(thread, hour(1)));
+    let lock_path = fixture.service_dir(locked).join("runner.lock");
+    write_dated(&lock_path, 0, hour(2));
+    let lock = nix::fcntl::Flock::lock(
+        File::open(&lock_path).unwrap(),
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+    let aged = fixture.service(ServiceRun::owned(thread, hour(2)));
+    let recent: Vec<Uuid> = (3..6)
+        .map(|offset| fixture.service(ServiceRun::owned(thread, hour(offset))))
+        .collect();
+
+    // old runs something still needs, each on a thread of its own
+    let live = fixture.service(ServiceRun {
+        ended: None,
+        ..ServiceRun::owned(Uuid::now_v7(), old)
+    });
+    let unsettled = fixture.service(ServiceRun {
+        unsettled_event: true,
+        ..ServiceRun::owned(Uuid::now_v7(), old)
+    });
+    let young = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(5)));
+
+    // a crash-looping standing service: 40 old ended runs and a live newest
+    // one, so its newest 32 are the live run and 31 ended ones
+    let standing = |name, created, ended| ServiceRun {
+        owner: None,
+        standing: Some(name),
+        created,
+        ended,
+        unsettled_event: false,
+        with_dir: true,
+    };
+    let looping: Vec<Uuid> = (0..40)
+        .map(|offset| {
+            let created = hour(offset);
+            fixture.service(standing(
+                "web",
+                created,
+                Some(created + chrono::Duration::minutes(1)),
+            ))
+        })
+        .collect();
+    let looping_live = fixture.service(standing("web", hour(40), None));
+    // a quiet standing service's two old runs stay in its history
+    let quiet: Vec<Uuid> = (0..2)
+        .map(|offset| fixture.service(standing("api", hour(offset), Some(hour(offset + 1)))))
+        .collect();
+
+    // a directory no row names, from a pass interrupted after its delete, and
+    // one whose worker still holds its lock
+    let orphan = fixture.service_dir(Uuid::now_v7());
+    write_dated(&orphan.join("output.log"), 4096, old);
+    let orphan_locked = fixture.service_dir(Uuid::now_v7());
+    write_dated(&orphan_locked.join("runner.lock"), 0, old);
+    let orphan_lock = nix::fcntl::Flock::lock(
+        File::open(orphan_locked.join("runner.lock")).unwrap(),
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+
+    let rows = |fixture: &Fixture| -> BTreeSet<Uuid> {
+        let mut statement = fixture.conn.prepare("SELECT id FROM services").unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|id| Uuid::parse_str(&id.unwrap()).unwrap())
+            .collect()
+    };
+    let dirs = |fixture: &Fixture| -> BTreeSet<PathBuf> {
+        fs::read_dir(fixture.home.services_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let rows_before = rows(&fixture);
+    let dirs_before = dirs(&fixture);
+
+    let dry = fixture.pass(&config, PassMode::DryRun);
+    let dry_kind = &dry.kinds[2];
+    assert_eq!(dry_kind.kind, OutputKind::Service);
+    assert_eq!(dry_kind.pruned, 2 + 9 + 1);
+    assert_eq!(rows(&fixture), rows_before, "a dry run deletes no row");
+    assert_eq!(
+        dirs(&fixture),
+        dirs_before,
+        "a dry run removes no directory"
+    );
+
+    let report = fixture.pass(&config, PassMode::Apply);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+
+    let mut kept_rows: BTreeSet<Uuid> = recent.iter().copied().collect();
+    kept_rows.extend([locked, live, unsettled, young, looping_live]);
+    kept_rows.extend(&looping[9..]);
+    kept_rows.extend(&quiet);
+    assert_eq!(rows(&fixture), kept_rows);
+    assert_eq!(looping[9..].len() + 1, crate::service::standing::HISTORY);
+
+    // every kept row keeps its directory, and only the locked orphan stays
+    let mut kept_dirs: BTreeSet<PathBuf> = kept_rows
+        .iter()
+        .map(|id| fixture.service_dir(*id))
+        .collect();
+    kept_dirs.insert(orphan_locked.clone());
+    assert_eq!(dirs(&fixture), kept_dirs);
+    for gone in [no_dir, aged].iter().chain(&looping[..9]) {
+        assert!(!fixture.service_dir(*gone).exists());
+    }
+    assert!(!orphan.exists());
+
+    let kind = &report.kinds[2];
+    assert_eq!(kind.kind, OutputKind::Service);
+    assert_eq!(kind.pruned, 2 + 9 + 1, "{:?}", report.pruned);
+    // the thread's newest three and the young run, its thread's only one
+    assert_eq!(kind.kept_recent, 3 + 1);
+    // the locked run and orphan, the live and unsettled runs, and the
+    // standing history of 32 plus 2
+    assert_eq!(kind.kept_live, 2 + 2 + 32 + 2);
+    assert_eq!(kind.kept_young, 0);
+
+    let again = fixture.pass(&config, PassMode::Apply);
+    assert!(again.pruned.is_empty(), "{:?}", again.pruned);
+    drop((lock, orphan_lock));
 }

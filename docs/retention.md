@@ -3,7 +3,9 @@
 The daemon prunes the output that finished work leaves in its state
 directory: task directories (`tasks/<id>`, which hold `output.log` and the
 `evidence` of task events), queue job directories (`jobs/<id>`, which hold the
-checkpoint state all runs of a job share), and idle CI slot clones. It runs a
+checkpoint state all runs of a job share), ended service runs (their row and
+`services/<id>`, which holds the service's `output.log`), and idle CI slot
+clones. It runs a
 pass 10 minutes after it starts and then every `retention.interval`.
 
 A pass prunes only output whose task or job has ended and whose events are
@@ -15,9 +17,19 @@ parked agent's chain or to an earlier run of a job that has not ended, that
 usage has not been read yet. It also keeps the newest `keep_last` ended tasks
 and jobs of each thread, whatever their age. A CI clone is pruned only while
 its slot has no run and only if a run used it; its age counts from its last
-run. A task directory that no record names, such as one an earlier release
-left, is dated by its newest file and kept while a worker holds its runner
-lock.
+run. A task or service directory that no record names, such as one an
+earlier release left, is dated by its newest file and kept while a worker
+holds its runner lock.
+
+A service run is pruned only once it has ended, its `SERVICE_EXITED` event has
+settled, and its worker no longer holds its runner lock; its age counts from
+the later of its end and its event settling. `keep_last` counts the newest
+ended runs of each owner thread. A standing service always keeps its newest 32
+runs, live or ended, because its restart backoff and failure alerts read them;
+older ones age out like any other run, so a crash loop restarting every 10
+minutes (about 144 runs a day) stays bounded. Pruning a run deletes its row
+together with its directory, so `service list --ended` no longer lists it and
+`service log <id>` fails with `service_not_found`.
 
 These protections read this machine's database only. Work that ran here for
 another machine is kept until its events are delivered there, but a task or
@@ -42,6 +54,10 @@ keep_last = 3        # newest ended tasks of each thread, always kept
 [retention.jobs]
 max_age = "14d"
 keep_last = 1
+
+[retention.services]
+max_age = "14d"
+keep_last = 3        # newest ended runs of each owner thread, always kept
 
 [retention.ci]
 max_age = "7d"       # slot clones; the next CI job on the slot clones again

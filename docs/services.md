@@ -96,6 +96,10 @@ reads its output, and the vanished-worker check covers it. It never sends
 standing service fails with `usage`, because the daemon would only start it
 again: remove its table from config.toml and restart the daemon instead.
 
+Ended runs, owned or standing, and their logs are pruned after
+`retention.services.max_age` (default 14 days), except each standing
+service's newest 32 runs; see [Retention](retention.md).
+
 `homebased status` prints one `standing` line per declared service, and
 `homebased ls` one `standing` row, with its state (`starting`, `running`,
 `stopping`, `backing_off`, or `pending`), pid, restarts in a row, and when it

@@ -1,14 +1,16 @@
-//! Retention of the on-disk output that finished tasks, jobs, and CI slots leave
-//! in the state directory
+//! Retention of the on-disk output that finished tasks, jobs, services, and CI
+//! slots leave in the state directory
 //!
-//! A pass lists every task directory, job directory, and CI slot clone, joins
+//! A pass lists every task directory, job directory, service run, and CI slot
+//! clone, joins
 //! each one with what the database says about its owner ([`Entry`]), and lets
 //! [`plan`] decide per kind which to prune under a [`RetentionConfig`]. Only an
 //! entry whose owner has ended and that nothing may still read can be pruned:
 //! the inventory marks every other entry [`EntryState::Live`], and the plan never
 //! prunes a live entry. Pruning a task or job row leaves a tombstone, so
 //! `homebased task log` says the output was pruned instead of reading an empty
-//! file
+//! file. Pruning a service run deletes its row with its directory, except the
+//! newest runs of a standing service, which its backoff reads
 
 mod disk;
 mod inventory;
@@ -70,6 +72,10 @@ pub struct RetentionConfig {
     /// GPU and CI queue job directories: `jobs/<id>`, which hold the
     /// checkpoint state all runs of a job share
     pub jobs: RecordRule,
+    /// Service runs: `services/<id>` and the row of an ended run; `keep_last`
+    /// counts per owner thread, and a standing service always keeps its
+    /// newest [`crate::service::standing::HISTORY`] runs
+    pub services: RecordRule,
     /// CI slot clones under the checkout root, which a later CI job on the
     /// same slot reuses; age counts from the slot's last run
     pub ci: Limits,
@@ -109,6 +115,13 @@ impl Default for RetentionConfig {
                 },
                 keep_last: 1,
             },
+            services: RecordRule {
+                limits: Limits {
+                    max_age: 14 * DAY,
+                    max_size: None,
+                },
+                keep_last: 3,
+            },
             ci: Limits {
                 max_age: 7 * DAY,
                 max_size: None,
@@ -122,6 +135,7 @@ impl RetentionConfig {
         match kind {
             OutputKind::Task => self.tasks.limits,
             OutputKind::Job => self.jobs.limits,
+            OutputKind::Service => self.services.limits,
             OutputKind::Checkout => self.ci,
         }
     }
@@ -130,6 +144,7 @@ impl RetentionConfig {
         match kind {
             OutputKind::Task => self.tasks.keep_last,
             OutputKind::Job => self.jobs.keep_last,
+            OutputKind::Service => self.services.keep_last,
             // a clone belongs to a slot, not a thread
             OutputKind::Checkout => 0,
         }
@@ -144,13 +159,15 @@ pub enum OutputKind {
     Task,
     /// `jobs/<id>`
     Job,
+    /// `services/<id>` and its row
+    Service,
     /// `<checkout root>/<remote>/<slot>`
     Checkout,
 }
 
 impl OutputKind {
     /// Every kind, in report order
-    pub const ALL: [Self; 3] = [Self::Task, Self::Job, Self::Checkout];
+    pub const ALL: [Self; 4] = [Self::Task, Self::Job, Self::Service, Self::Checkout];
 
     /// Storage and wire name
     #[must_use]
@@ -158,6 +175,7 @@ impl OutputKind {
         match self {
             Self::Task => "task",
             Self::Job => "job",
+            Self::Service => "service",
             Self::Checkout => "checkout",
         }
     }
@@ -176,6 +194,12 @@ pub enum Owner {
     /// another machine, whose output lives there
     Delivery {
         /// Task or job id
+        id: Uuid,
+    },
+    /// A service run's row, which pruning deletes with its directory; the
+    /// directory may be missing, such as for a run whose worker never started
+    Service {
+        /// Service id
         id: Uuid,
     },
     /// A directory no record on this machine names, such as one left by a
@@ -214,6 +238,9 @@ pub enum LiveReason {
     /// A Claude task whose token usage the daemon has not read from its log
     /// yet; a pruned log's usage is lost for good
     UsageUnread,
+    /// One of a standing service's newest runs, which its backoff and failure
+    /// alerts read
+    StandingHistory,
 }
 
 /// What the database and the directory say about one entry

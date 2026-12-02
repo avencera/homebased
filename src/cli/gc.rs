@@ -130,6 +130,7 @@ const fn kind_label(kind: OutputKind) -> &'static str {
     match kind {
         OutputKind::Task => "tasks",
         OutputKind::Job => "jobs",
+        OutputKind::Service => "services",
         OutputKind::Checkout => "ci",
     }
 }

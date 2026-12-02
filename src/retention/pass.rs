@@ -61,6 +61,7 @@ pub fn run_pass(
     let roots = Roots {
         tasks: home.tasks_dir(),
         jobs: home.jobs_dir(),
+        services: home.services_dir(),
         checkouts: checkout_root.to_path_buf(),
     };
     let entries = inventory::entries(&roots, &facts, stop)?;
@@ -116,10 +117,23 @@ fn apply(
             .filter_map(|&index| tombstone(decided[index].0, decided[index].1))
             .collect();
         let needed = store.save_tombstones(Utc::now(), started_at, &ids, &tombstones)?;
+        let runs: Vec<Uuid> = batch
+            .iter()
+            .filter_map(|&index| match decided[index].0.owner {
+                Owner::Service { id } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let deleted = store.delete_service_runs(&runs)?;
 
         for &index in batch {
             let entry = decided[index].0;
             if entry_id(entry).is_some_and(|id| needed.contains(&id)) {
+                continue;
+            }
+            if let Owner::Service { id } = entry.owner
+                && !deleted.contains(&id)
+            {
                 continue;
             }
             match remove(store, entry, trash) {
@@ -135,11 +149,13 @@ fn apply(
     Ok(done)
 }
 
-/// The task or job id an entry's directory is named by; slot clones have none
+/// The task or job id an entry's directory is named by; service runs are
+/// rechecked by [`Store::delete_service_runs`] instead, and slot clones have
+/// none
 const fn entry_id(entry: &Entry) -> Option<Uuid> {
     match entry.owner {
         Owner::Record { id } | Owner::Delivery { id } => Some(id),
-        Owner::Unreferenced | Owner::Slot { .. } => None,
+        Owner::Service { .. } | Owner::Unreferenced | Owner::Slot { .. } => None,
     }
 }
 

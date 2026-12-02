@@ -174,10 +174,16 @@ impl Home {
         TaskPaths::new(self.task_dir(id))
     }
 
+    /// Directory holding one subdirectory per service run.
+    #[must_use]
+    pub fn services_dir(&self) -> PathBuf {
+        self.root.join(SERVICES_DIR)
+    }
+
     /// Layout for one service.
     #[must_use]
     pub fn service_paths(&self, id: ServiceId) -> ServicePaths {
-        let dir = self.root.join(SERVICES_DIR).join(id.to_string());
+        let dir = self.services_dir().join(id.to_string());
         ServicePaths {
             output: dir.join("output.log"),
             runner_lock: dir.join(RUNNER_LOCK_FILE),
