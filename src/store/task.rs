@@ -198,7 +198,7 @@ impl Store {
 
     /// Record the worker pid
     pub fn set_pid(&self, id: TaskId, pid: i32) -> Result<(), AppError> {
-        let now = fmt_time(Utc::now());
+        let now = fmt_time(self.now());
         self.conn.execute(
             "UPDATE tasks SET pid = ?1, updated_at = ?2 WHERE id = ?3",
             params![pid, now, id.to_string()],
@@ -215,7 +215,7 @@ impl Store {
         let updated = self.conn.execute(
             "UPDATE tasks SET child_pid = ?1, child_start_time = ?2, updated_at = ?3
              WHERE id = ?4 AND status = 'running' AND child_pid IS NULL",
-            params![pid, start, fmt_time(Utc::now()), id.to_string()],
+            params![pid, start, fmt_time(self.now()), id.to_string()],
         )?;
         Ok(updated == 1)
     }

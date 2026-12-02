@@ -169,7 +169,7 @@ async fn dispatch(home: &Home, id: TaskId) {
 }
 
 async fn dispatch_with(home: &Home, id: TaskId, waiters: WaiterRegistry) {
-    let (store, handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -475,7 +475,7 @@ async fn t3_owned_codex_callback_uses_t3_without_codex_queue() {
         .unwrap();
     drop(persisted);
 
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -942,7 +942,7 @@ async fn deliver_to_t3_v2_claude(origin: &str, thread: V2Thread) -> T3ClaudeDeli
         std::fs::write(pending_path.with_extension("hold"), since.to_rfc3339()).unwrap();
     }
 
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -1441,7 +1441,7 @@ async fn unavailable_t3_codex_wake_falls_back_and_marks_delivery() {
         .unwrap();
     drop(persisted);
 
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -1639,7 +1639,7 @@ async fn duplicate_wakes_share_one_in_flight_dispatcher() {
         .accept_inbound_event(&event(&route, 1, true))
         .unwrap();
     drop(persisted);
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -1691,7 +1691,7 @@ async fn duplicate_wakes_share_one_in_flight_dispatcher() {
 #[tokio::test]
 async fn push_only_after_failed_wake_until_delivery() {
     let (_dir, home, route) = fixture("#!/bin/sh\nexit 0\n");
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -1779,7 +1779,7 @@ async fn stopped_claude_session_waits_and_retry_delivers_to_live_socket() {
         .unwrap();
     drop(persisted);
 
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -1920,7 +1920,7 @@ async fn throttled_wake_check_waits_without_a_push() {
         .unwrap();
     drop(persisted);
 
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -2044,7 +2044,7 @@ async fn fallback_write_error_does_not_block_later_success() {
 #[tokio::test]
 async fn callback_actor_survives_an_unavailable_store() {
     let (_dir, home, route) = fixture("#!/bin/sh\nexit 0\n");
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -2145,7 +2145,7 @@ async fn new_claude_process_receives_each_waiting_event_exactly_once() {
     }
     drop(persisted);
 
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(
@@ -2452,7 +2452,7 @@ async fn compaction_holds_the_event_until_it_lands(imported: bool) {
         .unwrap();
     drop(persisted);
 
-    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+    let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
         .await
         .unwrap();
     let (callback, callback_handle) = CallbackActor::spawn(

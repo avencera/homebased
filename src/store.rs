@@ -6,6 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, TransactionBehavior};
 
+use crate::clock::Clock;
 use crate::domain::{
     ContainerExitEvidence, ExitReason, ProcessGroupExitEvidence, TaskExitEvidence,
 };
@@ -54,6 +55,7 @@ pub use thread_watch::{WatchRecord, WatchUpdate, WorkerThread};
 pub struct Store {
     conn: Connection,
     tasks_dir: PathBuf,
+    clock: Clock,
 }
 
 /// Wait for another connection's write lock. It matches the daemon's actor call
@@ -90,7 +92,23 @@ impl Store {
         schema::migrate(&transaction)?;
         transaction.commit()?;
         let tasks_dir = path.parent().unwrap_or(Path::new(".")).join("tasks");
-        Ok(Self { conn, tasks_dir })
+        Ok(Self {
+            conn,
+            tasks_dir,
+            clock: Clock::System,
+        })
+    }
+
+    /// Read the time from `clock` instead of the host's clock
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The current time of this store's clock
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
     }
 
     /// Run `body` inside `BEGIN IMMEDIATE`, rolling back on error

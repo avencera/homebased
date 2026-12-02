@@ -7,7 +7,9 @@ pub(crate) mod watches;
 use crate::fleet::probe::VerifiedDestination;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use axum::http::StatusCode;
 use futures_util::FutureExt;
@@ -448,7 +450,9 @@ async fn classify_error(
 #[cfg(test)]
 mod tests {
     use super::{MAX_BACKOFF, Retry, backoff};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    use tokio::time::Instant;
 
     #[tokio::test]
     async fn panicked_task_worker_returns_its_key_for_retry() {

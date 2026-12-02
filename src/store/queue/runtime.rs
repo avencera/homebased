@@ -46,7 +46,7 @@ impl Store {
         let Some(checkpoint) = self.run_checkpoint(task)? else {
             return Ok(());
         };
-        self.mark_run_executing(checkpoint.run.resource, task, Utc::now())?;
+        self.mark_run_executing(checkpoint.run.resource, task, self.now())?;
         Ok(())
     }
 
@@ -150,7 +150,7 @@ impl Store {
                         && open
                         && decide(&self.queue_snapshot(
                             record.machine,
-                            Utc::now(),
+                            self.now(),
                             NoticeThresholds::default(),
                         )?)
                         .blocked
@@ -159,7 +159,7 @@ impl Store {
                         self.conn.execute(
                             "UPDATE resource_blocked_notices SET ended_at = COALESCE(ended_at, ?2)
                              WHERE id = ?1",
-                            params![notice.episode, fmt_time(Utc::now())],
+                            params![notice.episode, fmt_time(self.now())],
                         )?;
                     }
                     current
@@ -178,7 +178,7 @@ impl Store {
                 self.conn.execute(
                     "UPDATE resource_job_events SET suppressed_at = COALESCE(suppressed_at, ?3)
                      WHERE job_id = ?1 AND seq = ?2",
-                    params![job.to_string(), seq, fmt_time(Utc::now())],
+                    params![job.to_string(), seq, fmt_time(self.now())],
                 )?;
             }
             Ok(current)
@@ -204,7 +204,7 @@ impl Store {
             let changed = self.conn.execute(
                 "UPDATE tasks SET check_due_at = ?1, updated_at = ?1
                  WHERE id = ?2 AND status = 'running' AND check_due_at IS NULL",
-                params![fmt_time(Utc::now()), task.to_string()],
+                params![fmt_time(self.now()), task.to_string()],
             )?;
             if changed == 0 {
                 return Ok(false);

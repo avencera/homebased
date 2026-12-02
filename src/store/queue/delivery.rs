@@ -126,7 +126,7 @@ impl Store {
                 params![
                     route.job.to_string(),
                     serde_json::to_string(route)?,
-                    fmt_time(Utc::now())
+                    fmt_time(self.now())
                 ],
             )?;
             Ok(route.clone())
@@ -886,7 +886,7 @@ impl Store {
             self.conn.execute(
                 "UPDATE resource_job_inbox SET suppressed_at = COALESCE(suppressed_at, ?3)
                  WHERE job_id = ?1 AND seq = ?2",
-                params![job.to_string(), sql_seq, fmt_time(Utc::now())],
+                params![job.to_string(), sql_seq, fmt_time(self.now())],
             )?;
             self.settle_job_event_inner(job, seq, sql_seq)
         })

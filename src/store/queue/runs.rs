@@ -559,7 +559,7 @@ impl Store {
                 serde_json::to_string(&stored_reason)?,
                 evidence.process_group.as_str(),
                 evidence.container.to_storage()?,
-                fmt_time(Utc::now()),
+                fmt_time(self.now()),
                 worker_thread.map(|thread| thread.to_string()),
                 task.to_string(),
                 from.as_str()
@@ -586,7 +586,7 @@ impl Store {
                 worker_thread = COALESCE(?2, worker_thread)
              WHERE id = ?3 AND status = ?4",
             params![
-                fmt_time(Utc::now()),
+                fmt_time(self.now()),
                 worker_thread.map(|thread| thread.to_string()),
                 task.to_string(),
                 from.as_str()
@@ -681,7 +681,7 @@ impl Store {
                 resume,
                 failed_run(after.state),
                 terminal,
-                fmt_time(Utc::now()),
+                fmt_time(self.now()),
                 job.id.to_string(),
             ],
         )?;
@@ -713,7 +713,7 @@ impl Store {
     /// its next start, and the attempt's GPU summary must end at the exit. A
     /// run lost with no `exit.json` has no record of when it ended
     fn run_exit_time(&self, task: TaskId) -> DateTime<Utc> {
-        let now = Utc::now();
+        let now = self.now();
         std::fs::metadata(self.tasks_dir.join(task.to_string()).join("exit.json"))
             .and_then(|metadata| metadata.modified())
             .map_or(now, |modified| DateTime::<Utc>::from(modified).min(now))

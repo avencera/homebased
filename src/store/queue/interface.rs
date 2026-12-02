@@ -516,14 +516,11 @@ impl Store {
                     job,
                     placement,
                 } => serde_json::to_value(self.move_job(machine, *operation, *job, *placement)?)?,
-                QueueRequest::Cancel { operation, job } => serde_json::to_value(self.cancel_job(
-                    machine,
-                    *operation,
-                    *job,
-                    chrono::Utc::now(),
-                )?)?,
+                QueueRequest::Cancel { operation, job } => {
+                    serde_json::to_value(self.cancel_job(machine, *operation, *job, self.now())?)?
+                }
                 QueueRequest::Preempt { operation, job } => serde_json::to_value(
-                    self.preempt_job(machine, *operation, *job, chrono::Utc::now(), memory)?,
+                    self.preempt_job(machine, *operation, *job, self.now(), memory)?,
                 )?,
                 QueueRequest::Release {
                     operation,
@@ -540,7 +537,7 @@ impl Store {
                     *operation,
                     *job,
                     control,
-                    chrono::Utc::now(),
+                    self.now(),
                 )?)?,
                 QueueRequest::CiStatus => {
                     return Err(AppError::Internal {
@@ -554,7 +551,7 @@ impl Store {
                 QueueRequest::CiDrain { reason } => {
                     let drain = reason.clone().map(|reason| Drain {
                         reason,
-                        since: chrono::Utc::now(),
+                        since: self.now(),
                     });
                     self.set_ci_drain(machine, drain)?;
                     serde_json::to_value(self.ci_slot_list(machine)?)?

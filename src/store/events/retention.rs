@@ -1,6 +1,6 @@
 //! Compaction of settled event payloads into digest receipts
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Duration as ChronoDuration;
 use rusqlite::{TransactionBehavior, params};
 
 use super::{decode, encode, event_digest, is_terminal_callback_event, storage, stored_event};
@@ -26,7 +26,7 @@ impl Store {
     /// corresponding receipt is inserted before its payload row is deleted, and
     /// keeps when the event settled, which output retention dates a task by
     pub(crate) fn compact_old_event_payloads(&mut self) -> Result<EventRetentionBatch, EventError> {
-        let cutoff = fmt_time(Utc::now() - ChronoDuration::days(EVENT_RETENTION_DAYS));
+        let cutoff = fmt_time(self.now() - ChronoDuration::days(EVENT_RETENTION_DAYS));
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)

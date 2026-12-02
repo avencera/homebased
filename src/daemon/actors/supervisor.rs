@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort, SupervisionEvent};
 
+use crate::clock::Clock;
 use crate::daemon::actors::callback::{CallbackActor, CallbackArgs, CallbackMsg};
 use crate::daemon::actors::memory::{
     MEMORY_NAME, MemoryActor, MemoryArgs, MemoryLimits, MemoryMsg,
 };
-use crate::daemon::actors::queue::{QUEUE_NAME, QueueActor, QueueArgs, QueueMsg};
+use crate::daemon::actors::queue::{QUEUE_NAME, QueueActor, QueueArgs, QueueMsg, Supervised};
 use crate::daemon::actors::task::{TaskActor, TaskMsg, cancel_task};
 use crate::daemon::actors::{StoreActor, StoreMsg, WaiterRegistry, call, send_reply};
 use crate::domain::{
@@ -226,7 +227,7 @@ impl Actor for SupervisorActor {
         let (store, _store_handle) = StoreActor::spawn_linked(
             Some(STORE_NAME.into()),
             StoreActor,
-            home.db_path(),
+            home.db_path().into(),
             myself.get_cell(),
         )
         .await?;
@@ -278,16 +279,20 @@ impl Actor for SupervisorActor {
         recovery::recover_tasks(&myself, &mut state).await?;
         let (queue, _) = QueueActor::spawn_linked(
             Some(QUEUE_NAME.into()),
-            QueueActor,
+            QueueActor::new(),
             QueueArgs {
                 home: state.home.clone(),
                 machine,
                 store: state.store.clone(),
-                supervisor: myself.clone(),
+                processes: Arc::new(Supervised {
+                    home: state.home.clone(),
+                    supervisor: myself.clone(),
+                }),
                 thresholds,
                 ci,
                 commits,
                 memory: state.memory.clone(),
+                clock: Clock::System,
             },
             myself.get_cell(),
         )

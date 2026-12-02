@@ -91,7 +91,7 @@ impl Store {
             };
             let priority = new.spec.priority;
             let position = self.level(new.machine, priority)?.len() + 1;
-            let now = fmt_time(Utc::now());
+            let now = fmt_time(self.now());
             self.conn.execute(
                 "INSERT INTO resource_jobs (id, machine, origin_machine, thread_id, spec_json,
                     spec_digest, env_path, env_home, target_resource, priority, position, state,
@@ -115,7 +115,7 @@ impl Store {
                     new.origin_protocol.0,
                 ],
             )?;
-            self.open_ci_timing(new, Utc::now())?;
+            self.open_ci_timing(new, self.now())?;
             let entered = match new.placement {
                 Some(placement) => Some(self.enter(new.machine, new.id, placement)?),
                 None => None,
@@ -607,7 +607,7 @@ impl Store {
                 kind,
                 digest,
                 serde_json::to_string(&result)?,
-                fmt_time(Utc::now()),
+                fmt_time(self.now()),
             ],
         )?;
         Ok(result)
@@ -628,7 +628,7 @@ impl Store {
             params![
                 state.as_str(),
                 failed_run(state),
-                fmt_time(Utc::now()),
+                fmt_time(self.now()),
                 job.id.to_string()
             ],
         )?;
@@ -638,7 +638,7 @@ impl Store {
     fn touch_job(&self, id: JobId) -> Result<(), AppError> {
         self.conn.execute(
             "UPDATE resource_jobs SET updated_at = ?1 WHERE id = ?2",
-            params![fmt_time(Utc::now()), id.to_string()],
+            params![fmt_time(self.now()), id.to_string()],
         )?;
         Ok(())
     }
@@ -769,7 +769,7 @@ impl Store {
             (JobEventKind::JobFailed, Some(run)) => self.run_timeout(run.task)?,
             _ => None,
         };
-        self.close_ci_timing(job, event, timeout.is_some(), Utc::now())?;
+        self.close_ci_timing(job, event, timeout.is_some(), self.now())?;
         let event = JobEvent {
             job,
             seq: u64::try_from(seq).map_err(|_| corrupt("negative event sequence"))?,
@@ -779,7 +779,7 @@ impl Store {
             resource_label: resource.and_then(|resource| resource.label),
             process,
             attention,
-            at: Utc::now(),
+            at: self.now(),
             blocked,
             held_ending: None,
             gpu_idle,

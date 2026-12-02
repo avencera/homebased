@@ -1,7 +1,6 @@
 //! Task state changes and the events they produce: status CAS, cancel,
 //! inactivity reminders, and reports
 
-use chrono::Utc;
 use rusqlite::{Connection, params};
 
 use super::chain::{check_waiting_on, park_on, parking_on};
@@ -65,7 +64,7 @@ impl Store {
                  WHERE id = ?4 AND status = ?5",
                 params![
                     to.as_str(),
-                    fmt_time(Utc::now()),
+                    fmt_time(self.now()),
                     worker_thread.map(|thread| thread.to_string()),
                     id.to_string(),
                     from.as_str()
@@ -164,7 +163,7 @@ impl Store {
                 serde_json::to_string(reason)?,
                 evidence.process_group.as_str(),
                 evidence.container.to_storage()?,
-                fmt_time(Utc::now()),
+                fmt_time(self.now()),
                 worker_thread.map(|thread| thread.to_string()),
                 id.to_string(),
                 from.as_str()
@@ -271,7 +270,7 @@ impl Store {
                 && let Some(job) = self.job_run_link(id)?
                 && let Some(run) = self.run_of_job(job)?.filter(|run| run.task == id)
             {
-                self.request_stop(run.resource, Some(id), StopCause::UserCancel, Utc::now())?;
+                self.request_stop(run.resource, Some(id), StopCause::UserCancel, self.now())?;
             }
             self.request_cancel_inner(id)
         })
@@ -283,7 +282,7 @@ impl Store {
             "UPDATE tasks SET cancel_requested_at = ?1, updated_at = ?1
                  WHERE id = ?2 AND cancel_requested_at IS NULL
                    AND status NOT IN ('succeeded', 'failed', 'cancelled', 'lost', 'preempted')",
-            params![fmt_time(Utc::now()), id.to_string()],
+            params![fmt_time(self.now()), id.to_string()],
         )?;
         if let Some(row) = self.cas_exit_inner(
             id,
@@ -311,7 +310,7 @@ impl Store {
             if !self.is_event_task(id)? {
                 return Ok(false);
             }
-            let now = fmt_time(Utc::now());
+            let now = fmt_time(self.now());
             let changed = self.conn.execute(
                 "UPDATE tasks SET check_due_at=?1, updated_at=?1
                  WHERE id=?2 AND check_due_at IS NULL AND status='running'",
@@ -349,7 +348,7 @@ impl Store {
                 return Ok(false);
             }
             let produced = ProducedMemoryReview {
-                at: Utc::now(),
+                at: self.now(),
                 review,
             };
             let changed = self.conn.execute(
@@ -424,7 +423,7 @@ impl Store {
                     seq,
                     outcome.kind().as_str(),
                     summary,
-                    fmt_time(Utc::now()),
+                    fmt_time(self.now()),
                     waiting_on,
                     notes,
                 ],

@@ -18,6 +18,8 @@ mod rows;
 mod runs;
 mod runtime;
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;
 
 pub use delivery::JobCursors;

@@ -156,7 +156,7 @@ impl Store {
                 watch.alerts,
                 source.map(SampleSource::as_str),
                 serde_json::to_string(watch)?,
-                fmt_time(Utc::now()),
+                fmt_time(self.now()),
             ],
         )?;
         Ok(())
@@ -240,7 +240,7 @@ impl Store {
             .map(|watch| watch.episode);
         Ok(running
             && episode == Some(notice.episode)
-            && !self.gpu_idle_silence(job, Utc::now())?.silenced())
+            && !self.gpu_idle_silence(job, self.now())?.silenced())
     }
 
     /// The job's silence at `now`, from its latest control and its spec
@@ -375,7 +375,7 @@ impl Store {
             )
             .collect::<Result<Vec<_>, AppError>>()?;
         Ok(GpuIdleDetail {
-            silence: self.gpu_idle_silence(job, Utc::now())?,
+            silence: self.gpu_idle_silence(job, self.now())?,
             controls: self.gpu_idle_controls(job)?,
             attempts,
         })

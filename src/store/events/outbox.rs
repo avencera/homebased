@@ -2,7 +2,6 @@
 
 use std::num::NonZeroU64;
 
-use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{decode, encode, executor_identity_on, sql_seq, storage, task_ids, validate};
@@ -203,7 +202,7 @@ impl Store {
                 "UPDATE executor_outbox
                  SET state='acknowledged', acknowledged_at=COALESCE(acknowledged_at,?1)
                  WHERE task_id=?2 AND seq=?3",
-                params![fmt_time(Utc::now()), task.to_string(), sql_seq(seq.get())?],
+                params![fmt_time(self.now()), task.to_string(), sql_seq(seq.get())?],
             )
             .map_err(storage)?;
         if changed == 0 {
