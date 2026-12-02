@@ -198,7 +198,18 @@ fn restore_retired(
     trash: &Path,
     failures: &mut Vec<PruneFailure>,
 ) -> Result<(), AppError> {
-    let left = disk::uuid_dirs(trash)?;
+    // an unreadable trash only stops service runs, which then cannot move
+    // into it, not the rest of the pass
+    let left = match disk::uuid_dirs(trash) {
+        Ok(left) => left,
+        Err(error) => {
+            failures.push(PruneFailure {
+                path: trash.to_path_buf(),
+                error: error.to_string(),
+            });
+            return Ok(());
+        }
+    };
     let ids: Vec<Uuid> = left.iter().map(|(id, _)| *id).collect();
     let kept = store.existing_services(&ids)?;
     for (id, path) in left {

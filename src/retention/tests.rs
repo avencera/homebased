@@ -853,3 +853,69 @@ fn service_rows(fixture: &Fixture) -> BTreeSet<Uuid> {
         .map(|id| Uuid::parse_str(&id.unwrap()).unwrap())
         .collect()
 }
+
+#[test]
+fn a_rolled_back_run_whose_directory_cannot_return_keeps_its_row() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut config = RetentionConfig::default();
+    config.services.keep_last = 0;
+    // an old run that a rollback left with its directory in the trash
+    let run = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+    let trash = fixture.home.retired_services_dir();
+    fs::create_dir_all(&trash).unwrap();
+    fs::rename(fixture.service_dir(run), trash.join(run.to_string())).unwrap();
+
+    // a read-only `services/` keeps the restore from putting it back
+    let services = fixture.home.services_dir();
+    fs::set_permissions(&services, fs::Permissions::from_mode(0o555)).unwrap();
+    let blocked = fixture.pass(&config, PassMode::Apply);
+    fs::set_permissions(&services, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(blocked.pruned.is_empty(), "{:?}", blocked.pruned);
+    assert_eq!(service_rows(&fixture), BTreeSet::from([run]));
+    assert!(trash.join(run.to_string()).join("output.log").exists());
+
+    // once it can go back, the next pass restores it and prunes it whole
+    let next = fixture.pass(&config, PassMode::Apply);
+    assert!(next.failures.is_empty(), "{:?}", next.failures);
+    assert_eq!(next.pruned.len(), 1);
+    assert!(service_rows(&fixture).is_empty());
+    assert!(!trash.exists());
+}
+
+#[test]
+fn an_unreadable_service_trash_stops_only_service_runs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut config = RetentionConfig::default();
+    config.tasks.keep_last = 0;
+    config.services.keep_last = 0;
+    let task = fixture.ended_task(Uuid::now_v7(), days_ago(20));
+    let run = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+    // a trash holding a directory it cannot sort out, so it stays in place
+    let trash = fixture.home.retired_services_dir();
+    write_dated(
+        &trash.join(Uuid::now_v7().to_string()).join("output.log"),
+        16,
+        days_ago(20),
+    );
+    fs::set_permissions(&trash, fs::Permissions::from_mode(0o000)).unwrap();
+    let report = fixture.pass(&config, PassMode::Apply);
+    fs::set_permissions(&trash, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pruned: Vec<&Path> = report.pruned.iter().map(|e| e.path.as_path()).collect();
+    assert_eq!(pruned, [fixture.task_dir(task).as_path()]);
+    assert!(!fixture.task_dir(task).exists());
+    assert_eq!(service_rows(&fixture), BTreeSet::from([run]));
+    assert!(fixture.service_dir(run).join("output.log").exists());
+    assert!(!report.failures.is_empty());
+}

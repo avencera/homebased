@@ -166,15 +166,15 @@ const SERVICE_STANDINGS: &str = "SELECT id, owner_thread,
 
 /// Whether service run `?1` may still be pruned: it ended, owes no unsettled
 /// event, and is not among its standing service's newest runs, which holds
-/// when its service has a `?2`-th newer run (0-based). The lookup stops at
-/// that run, so a long history costs no more than the newest few
+/// when its service has a `?2`-th newer run (0-based). The `created_at`
+/// bound lets `services_standing` start at the run itself and stop at that
+/// newer run, so a long history of older runs costs nothing
 const SERVICE_PRUNABLE: &str = "SELECT EXISTS (SELECT 1 FROM services s
      WHERE s.id = ?1 AND s.ended_at IS NOT NULL
        AND NOT (s.event_due = 1 AND s.event_settled_at IS NULL)
        AND (s.standing IS NULL OR (SELECT n.id FROM services n
-           WHERE n.standing = s.standing
-             AND (n.created_at > s.created_at
-                  OR (n.created_at = s.created_at AND n.id > s.id))
+           WHERE n.standing = s.standing AND n.created_at >= s.created_at
+             AND (n.created_at > s.created_at OR n.id > s.id)
            ORDER BY n.created_at, n.id LIMIT 1 OFFSET ?2) IS NOT NULL))";
 
 /// Whether task or job `?1` has an unsettled event, or changed or had an
@@ -297,6 +297,15 @@ impl Store {
                     continue;
                 }
                 let moved = trash.join(id.to_string());
+                // an earlier retirement rolled back and its directory could
+                // not be put back; the row stays with it until it is
+                if moved.exists() {
+                    done.unmoved.push((
+                        dir.clone(),
+                        format!("its directory is still in {}", trash.display()),
+                    ));
+                    continue;
+                }
                 let moved = match std::fs::rename(dir, &moved) {
                     Ok(()) => Some(moved),
                     // a run whose worker never started has no directory
