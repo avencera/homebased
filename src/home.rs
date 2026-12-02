@@ -180,12 +180,23 @@ impl Home {
         self.root.join(SERVICES_DIR)
     }
 
+    /// Where retention moves a service run's directory while it deletes the
+    /// run's row; a dot name keeps it out of the run listing.
+    #[must_use]
+    pub fn retired_services_dir(&self) -> PathBuf {
+        self.services_dir().join(".homebased-gc")
+    }
+
     /// Layout for one service.
     #[must_use]
     pub fn service_paths(&self, id: ServiceId) -> ServicePaths {
         let dir = self.services_dir().join(id.to_string());
         ServicePaths {
             output: dir.join("output.log"),
+            retired_output: self
+                .retired_services_dir()
+                .join(id.to_string())
+                .join("output.log"),
             runner_lock: dir.join(RUNNER_LOCK_FILE),
             worker_log: dir.join("worker.log"),
             delivery: dir.join("delivery"),
@@ -249,6 +260,8 @@ pub struct ServicePaths {
     pub dir: PathBuf,
     /// Combined stdout/stderr of the service.
     pub output: PathBuf,
+    /// `output` while retention is retiring the run, before its row goes.
+    pub retired_output: PathBuf,
     /// Exclusive flock held by `service-run` while the service is supervised.
     pub runner_lock: PathBuf,
     /// Stderr of `service-run` itself.
@@ -258,9 +271,13 @@ pub struct ServicePaths {
 }
 
 impl ServicePaths {
-    /// Read `output.log` like [`TaskPaths::read_output`].
+    /// Read `output.log` like [`TaskPaths::read_output`], or its retired
+    /// copy when retention moved it away but has not deleted the row yet.
     pub fn read_output(&self, tail: Option<usize>) -> Result<Option<OutputTail>, AppError> {
-        read_output_file(&self.output, tail)
+        match read_output_file(&self.output, tail)? {
+            Some(output) => Ok(Some(output)),
+            None => read_output_file(&self.retired_output, tail),
+        }
     }
 }
 

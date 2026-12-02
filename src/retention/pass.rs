@@ -49,18 +49,17 @@ pub fn run_pass(
     let store = Store::open_with_busy_timeout(&home.db_path(), BUSY_TIMEOUT)?;
     let trash = Trash {
         clones: disk::trash_dir(checkout_root),
-        services: disk::trash_dir(&home.services_dir()),
+        services: home.retired_services_dir(),
     };
     let mut failures = Vec::new();
     if mode == PassMode::Apply {
-        for dir in [&trash.clones, &trash.services] {
-            if let Err(error) = disk::empty_trash(dir) {
-                failures.push(PruneFailure {
-                    path: dir.clone(),
-                    error: error.to_string(),
-                });
-            }
+        if let Err(error) = disk::empty_trash(&trash.clones) {
+            failures.push(PruneFailure {
+                path: trash.clones.clone(),
+                error: error.to_string(),
+            });
         }
+        restore_retired(&store, &home.services_dir(), &trash.services, &mut failures)?;
     }
 
     let facts = store.retention_facts(checkout_root)?;
@@ -145,10 +144,7 @@ fn apply(
             retirement
                 .unmoved
                 .into_iter()
-                .map(|(path, error)| PruneFailure {
-                    path,
-                    error: error.to_string(),
-                }),
+                .map(|(path, error)| PruneFailure { path, error }),
         );
         let retired: HashMap<Uuid, Option<PathBuf>> = retirement
             .retired
@@ -188,14 +184,38 @@ fn apply(
     }
 
     // the service trash sits among the run directories, so it goes once
-    // empty rather than waiting for the next pass
-    if let Err(error) = disk::empty_trash(&trash.services) {
-        failures.push(PruneFailure {
-            path: trash.services.clone(),
-            error: error.to_string(),
-        });
-    }
+    // empty; anything left in it is the next pass's to sort out
+    let _ = std::fs::remove_dir(&trash.services);
     Ok(done)
+}
+
+/// Sort out what an earlier pass left in the service trash: a directory
+/// whose row is gone is removed, and one whose row a rollback kept goes back
+/// to `services/`, so no live row loses its log
+fn restore_retired(
+    store: &Store,
+    services: &Path,
+    trash: &Path,
+    failures: &mut Vec<PruneFailure>,
+) -> Result<(), AppError> {
+    let left = disk::uuid_dirs(trash)?;
+    let ids: Vec<Uuid> = left.iter().map(|(id, _)| *id).collect();
+    let kept = store.existing_services(&ids)?;
+    for (id, path) in left {
+        let result = if kept.contains(&id) {
+            std::fs::rename(&path, services.join(id.to_string()))
+        } else {
+            disk::remove(&path)
+        };
+        if let Err(error) = result {
+            failures.push(PruneFailure {
+                path,
+                error: error.to_string(),
+            });
+        }
+    }
+    let _ = std::fs::remove_dir(trash);
+    Ok(())
 }
 
 /// The task or job id an entry's directory is named by; service runs are

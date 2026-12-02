@@ -770,35 +770,79 @@ fn a_service_run_whose_directory_cannot_move_keeps_its_row_until_a_later_pass() 
     if nix::unistd::geteuid().is_root() {
         return;
     }
+    // with the trash already there the move fails; without it, making the
+    // trash fails, which must not stop the pass removing the task it
+    // tombstoned in the same batch
+    for trash_exists in [true, false] {
+        let fixture = Fixture::new();
+        let mut config = RetentionConfig::default();
+        config.services.keep_last = 0;
+        config.tasks.keep_last = 0;
+        let run = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+        let other = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+        let task = fixture.ended_task(Uuid::now_v7(), days_ago(20));
+
+        // a read-only `services/` lets nothing move out of it
+        let services = fixture.home.services_dir();
+        let trash = fixture.home.retired_services_dir();
+        if trash_exists {
+            fs::create_dir_all(&trash).unwrap();
+        }
+        fs::set_permissions(&services, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = fixture.pass(&config, PassMode::Apply);
+        fs::set_permissions(&services, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let failed: BTreeSet<PathBuf> = blocked
+            .failures
+            .iter()
+            .map(|failure| failure.path.clone())
+            .collect();
+        assert!(failed.contains(&fixture.service_dir(run)), "{failed:?}");
+        let pruned: Vec<&Path> = blocked.pruned.iter().map(|e| e.path.as_path()).collect();
+        assert_eq!(pruned, [fixture.task_dir(task).as_path()]);
+        assert!(!fixture.task_dir(task).exists());
+        assert_eq!(service_rows(&fixture), BTreeSet::from([run, other]));
+        assert!(fixture.service_dir(run).join("output.log").exists());
+
+        let next = fixture.pass(&config, PassMode::Apply);
+        assert!(next.failures.is_empty(), "{:?}", next.failures);
+        assert_eq!(next.pruned.len(), 2);
+        assert!(service_rows(&fixture).is_empty());
+        assert!(!fixture.service_dir(run).exists());
+        assert!(!trash.exists());
+    }
+}
+
+#[test]
+fn a_pass_returns_a_retired_directory_whose_row_survived_and_empties_the_rest() {
     let fixture = Fixture::new();
-    let mut config = RetentionConfig::default();
-    config.services.keep_last = 0;
-    let run = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
-    let other = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+    let config = RetentionConfig::default();
+    // a rollback after the move left this young run's row and its
+    // directory in the trash
+    let kept = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(5)));
+    let trash = fixture.home.retired_services_dir();
+    fs::create_dir_all(&trash).unwrap();
+    fs::rename(fixture.service_dir(kept), trash.join(kept.to_string())).unwrap();
+    // and a directory whose row did go
+    let gone = trash.join(Uuid::now_v7().to_string());
+    write_dated(&gone.join("output.log"), 4096, days_ago(20));
 
-    // a read-only `services/` lets nothing move out of it
-    let services = fixture.home.services_dir();
-    fs::create_dir_all(services.join(".homebased-gc")).unwrap();
-    fs::set_permissions(&services, fs::Permissions::from_mode(0o555)).unwrap();
-    let blocked = fixture.pass(&config, PassMode::Apply);
-    fs::set_permissions(&services, fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = fixture
+        .home
+        .service_paths(crate::service::ServiceId::from_uuid(kept));
+    let read = paths.read_output(None).unwrap().unwrap();
+    assert_eq!(
+        read.text.len(),
+        4096,
+        "the log reads from the trash meanwhile"
+    );
 
-    let failed: BTreeSet<PathBuf> = blocked
-        .failures
-        .iter()
-        .map(|failure| failure.path.clone())
-        .collect();
-    assert!(failed.contains(&fixture.service_dir(run)), "{failed:?}");
-    assert!(blocked.pruned.is_empty(), "{:?}", blocked.pruned);
-    assert_eq!(service_rows(&fixture), BTreeSet::from([run, other]));
-    assert!(fixture.service_dir(run).join("output.log").exists());
+    let report = fixture.pass(&config, PassMode::Apply);
 
-    let next = fixture.pass(&config, PassMode::Apply);
-    assert!(next.failures.is_empty(), "{:?}", next.failures);
-    assert_eq!(next.pruned.len(), 2);
-    assert!(service_rows(&fixture).is_empty());
-    assert!(!fixture.service_dir(run).exists());
-    assert!(!services.join(".homebased-gc").exists());
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(service_rows(&fixture), BTreeSet::from([kept]));
+    assert!(fixture.service_dir(kept).join("output.log").exists());
+    assert!(!trash.exists());
 }
 
 fn service_rows(fixture: &Fixture) -> BTreeSet<Uuid> {

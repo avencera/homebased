@@ -65,8 +65,8 @@ pub(crate) enum ServiceState {
 pub(crate) struct Retirement {
     /// Runs whose rows it deleted
     pub(crate) retired: Vec<RetiredRun>,
-    /// Run directories it could not move, whose rows it kept
-    pub(crate) unmoved: Vec<(PathBuf, std::io::Error)>,
+    /// Run directories it could not move, with why, whose rows it kept
+    pub(crate) unmoved: Vec<(PathBuf, String)>,
 }
 
 /// A service run the pass moved out of `services/` and whose row it deleted
@@ -165,16 +165,17 @@ const SERVICE_STANDINGS: &str = "SELECT id, owner_thread,
      FROM services";
 
 /// Whether service run `?1` may still be pruned: it ended, owes no unsettled
-/// event, and is not among its standing service's newest `?2` runs. Runs of a
-/// standing service are counted through `services_standing`, so a recheck
-/// costs one index range per run rather than a pass over the table
+/// event, and is not among its standing service's newest runs, which holds
+/// when its service has a `?2`-th newer run (0-based). The lookup stops at
+/// that run, so a long history costs no more than the newest few
 const SERVICE_PRUNABLE: &str = "SELECT EXISTS (SELECT 1 FROM services s
      WHERE s.id = ?1 AND s.ended_at IS NOT NULL
        AND NOT (s.event_due = 1 AND s.event_settled_at IS NULL)
-       AND (s.standing IS NULL OR (SELECT COUNT(*) FROM services n
+       AND (s.standing IS NULL OR (SELECT n.id FROM services n
            WHERE n.standing = s.standing
              AND (n.created_at > s.created_at
-                  OR (n.created_at = s.created_at AND n.id > s.id))) >= ?2))";
+                  OR (n.created_at = s.created_at AND n.id > s.id))
+           ORDER BY n.created_at, n.id LIMIT 1 OFFSET ?2) IS NOT NULL))";
 
 /// Whether task or job `?1` has an unsettled event, or changed or had an
 /// event settle after `?2`
@@ -260,9 +261,10 @@ impl Store {
     /// Each run is rechecked under the write lock, so a run that came to be
     /// needed after the pass read its facts stays. The row and the directory
     /// go together: a directory that cannot be moved keeps its row, so its
-    /// log stays readable and the next pass tries again, and a crash leaves
-    /// either both or a trash directory the next pass empties. A run whose
-    /// worker still holds its runner lock stays too
+    /// log stays readable and the next pass tries again. A rollback after a
+    /// move leaves a row whose directory is in `trash` under its id, which
+    /// the next pass moves back before it empties `trash`. A run whose worker
+    /// still holds its runner lock stays too
     pub(crate) fn retire_service_runs(
         &self,
         runs: &[(Uuid, PathBuf)],
@@ -272,15 +274,25 @@ impl Store {
         if runs.is_empty() {
             return Ok(Retirement::default());
         }
+        // a trash that cannot be made keeps every run, and leaves the rest of
+        // the pass, such as task directories already tombstoned, to go on
+        if let Err(error) = std::fs::create_dir_all(trash) {
+            return Ok(Retirement {
+                retired: Vec::new(),
+                unmoved: runs
+                    .iter()
+                    .map(|(_, dir)| (dir.clone(), error.to_string()))
+                    .collect(),
+            });
+        }
         self.immediate(|| {
-            std::fs::create_dir_all(trash)?;
             let mut prunable = self.conn.prepare(SERVICE_PRUNABLE)?;
             let mut delete = self.conn.prepare("DELETE FROM services WHERE id = ?1")?;
-            let history = i64::try_from(HISTORY).unwrap_or(i64::MAX);
+            let newest = i64::try_from(HISTORY - 1).unwrap_or(i64::MAX);
             let mut done = Retirement::default();
             for (id, dir) in runs {
                 let still: bool =
-                    prunable.query_row(params![id.to_string(), history], |row| row.get(0))?;
+                    prunable.query_row(params![id.to_string(), newest], |row| row.get(0))?;
                 if !still || lock_held(dir) {
                     continue;
                 }
@@ -290,7 +302,7 @@ impl Store {
                     // a run whose worker never started has no directory
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     Err(error) => {
-                        done.unmoved.push((dir.clone(), error));
+                        done.unmoved.push((dir.clone(), error.to_string()));
                         continue;
                     }
                 };
@@ -299,6 +311,20 @@ impl Store {
             }
             Ok(done)
         })
+    }
+
+    /// The ids among `ids` that still have a service row
+    pub(crate) fn existing_services(&self, ids: &[Uuid]) -> Result<HashSet<Uuid>, AppError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT EXISTS (SELECT 1 FROM services WHERE id = ?1)")?;
+        let mut found = HashSet::new();
+        for &id in ids {
+            if statement.query_row([id.to_string()], |row| row.get(0))? {
+                found.insert(id);
+            }
+        }
+        Ok(found)
     }
 
     /// When a task's or job's output was pruned, if it was
