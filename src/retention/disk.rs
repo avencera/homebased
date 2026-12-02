@@ -162,10 +162,11 @@ pub(super) fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-/// The directory slot clones are moved into before removal, under the
-/// checkout root so the move is a rename on the same filesystem
-pub(super) fn trash_dir(checkout_root: &Path) -> PathBuf {
-    checkout_root.join(".homebased-gc")
+/// The directory entries under `root` are moved into before removal, inside
+/// `root` so the move is a rename on the same filesystem; its dot name keeps
+/// it out of every listing a pass makes
+pub(super) fn trash_dir(root: &Path) -> PathBuf {
+    root.join(".homebased-gc")
 }
 
 /// Remove whatever an interrupted pass left in the trash directory

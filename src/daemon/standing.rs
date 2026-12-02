@@ -23,16 +23,12 @@ use super::service_api::{end_lost, request_stop, worker_alive};
 use crate::error::AppError;
 use crate::notify::{Notice, NoticePriority, Notifier};
 use crate::service::standing::{
-    Alert, AlertMemory, Declared, FAILING_RUNS, StandingSpec, StandingView, Streak, Timing,
+    Alert, AlertMemory, Declared, FAILING_RUNS, HISTORY, StandingSpec, StandingView, Streak, Timing,
 };
 use crate::service::{
     Ending, Readiness, Service, ServiceEnd, ServiceId, ServiceKind, ServiceRecord, Standing,
     StandingName, StopRequest, worker,
 };
-
-/// Runs of one standing service read per pass; enough for the longest
-/// backoff and the failure count
-const HISTORY: usize = 32;
 
 /// Readiness timeout of a run; a standing run counts as up once it has run
 /// for a second, so this only bounds a worker that cannot tell

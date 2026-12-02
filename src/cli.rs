@@ -210,8 +210,8 @@ pub enum Command {
     /// which T3 reports done when its turn ends, cannot sleep: `--long` waits up
     /// to 115 minutes there, and long work belongs in a child thread.
     Wait(wait::WaitArgs),
-    /// Prune the output of finished tasks, jobs, and idle CI slot clones now,
-    /// as the daemon does on `retention.interval`
+    /// Prune the output of finished tasks, jobs, service runs, and idle CI
+    /// slot clones now, as the daemon does on `retention.interval`
     Gc(gc::GcArgs),
     /// Replace this binary from GitHub and restart the daemon and dashboard
     Update(update::UpdateArgs),

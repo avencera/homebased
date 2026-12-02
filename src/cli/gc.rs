@@ -13,12 +13,15 @@ use crate::retention::{GcReport, OutputKind};
 /// Largest pruned entries a human report lists
 const LISTED: usize = 15;
 
-/// Prune the output of finished tasks, jobs, and idle CI slot clones now
+/// Prune the output of finished tasks, jobs, service runs, and idle CI slot
+/// clones now
 ///
-/// The daemon also does this on `retention.interval`. Only output whose task or
-/// job has ended, whose events are settled, and that no waiting task, job,
-/// chain, or sleeping thread still needs is pruned. A pruned task keeps its
-/// row, events, and reports, and `task log` says when its output went
+/// The daemon also does this on `retention.interval`. Only output whose task,
+/// job, or service run has ended, whose events are settled, and that no
+/// waiting task, job, chain, or sleeping thread still needs is pruned. A
+/// pruned task keeps its row, events, and reports, and `task log` says when
+/// its output went. A pruned service run loses its row and log together, and
+/// each standing service keeps its newest 32 runs
 #[derive(Debug, Args)]
 #[command(after_help = crate::cli::AFTER_HELP)]
 pub struct GcArgs {
@@ -130,6 +133,7 @@ const fn kind_label(kind: OutputKind) -> &'static str {
     match kind {
         OutputKind::Task => "tasks",
         OutputKind::Job => "jobs",
+        OutputKind::Service => "services",
         OutputKind::Checkout => "ci",
     }
 }

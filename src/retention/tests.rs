@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -9,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     Entry, EntryState, KeepReason, Limits, LiveReason, OutputKind, Owner, PassMode, PruneReason,
-    RetentionConfig, Verdict, plan, run_pass,
+    RetentionConfig, Sibling, Verdict, plan, run_pass,
 };
 use crate::domain::ThreadId;
 use crate::home::Home;
@@ -98,12 +99,68 @@ impl Fixture {
         id
     }
 
+    /// A service row created at `created`, ended at `ended` unless live, with
+    /// a 4 KiB `output.log` in its directory when `with_dir`
+    fn service(&self, run: ServiceRun<'_>) -> Uuid {
+        let id = Uuid::now_v7();
+        let ended = run.ended.map(stamp);
+        self.conn
+            .execute(
+                "INSERT INTO services (id, owner_thread, standing, service_json, created_at,
+                     ended_at, ending_json, event_due)
+                 VALUES (?1, ?2, ?3, '{}', ?4, ?5, CASE WHEN ?5 IS NOT NULL THEN '{}' END, ?6)",
+                params![
+                    id.to_string(),
+                    run.owner.map(|owner| owner.to_string()),
+                    run.standing,
+                    stamp(run.created),
+                    ended,
+                    run.unsettled_event,
+                ],
+            )
+            .unwrap();
+        if run.with_dir {
+            let at = run.ended.unwrap_or(run.created);
+            write_dated(&self.service_dir(id).join("output.log"), 4096, at);
+        }
+        id
+    }
+
+    fn service_dir(&self, id: Uuid) -> PathBuf {
+        self.home.services_dir().join(id.to_string())
+    }
+
     fn task_dir(&self, id: Uuid) -> PathBuf {
         self.home.tasks_dir().join(id.to_string())
     }
 
     fn pass(&self, config: &RetentionConfig, mode: PassMode) -> super::GcReport {
         run_pass(&self.home, &self.checkouts(), config, mode, &|| false).unwrap()
+    }
+}
+
+/// One service run for [`Fixture::service`]
+#[derive(Clone, Copy)]
+struct ServiceRun<'a> {
+    owner: Option<Uuid>,
+    standing: Option<&'a str>,
+    created: DateTime<Utc>,
+    ended: Option<DateTime<Utc>>,
+    unsettled_event: bool,
+    with_dir: bool,
+}
+
+impl ServiceRun<'_> {
+    /// An owned run that ended an hour after it started, with its directory
+    fn owned(owner: Uuid, created: DateTime<Utc>) -> Self {
+        Self {
+            owner: Some(owner),
+            standing: None,
+            created,
+            ended: Some(created + chrono::Duration::hours(1)),
+            unsettled_event: false,
+            with_dir: true,
+        }
     }
 }
 
@@ -121,7 +178,7 @@ fn write_dated(path: &Path, bytes: usize, at: DateTime<Utc>) {
     let mut dir = path.parent();
     while let Some(current) = dir {
         if current.file_name().is_some_and(|name| {
-            ["tasks", "jobs", "checkouts"].contains(&name.to_string_lossy().as_ref())
+            ["tasks", "jobs", "services", "checkouts"].contains(&name.to_string_lossy().as_ref())
         }) {
             break;
         }
@@ -484,7 +541,10 @@ fn ended(kind: OutputKind, thread: u128, days: u32, bytes: u64) -> Entry {
         bytes,
         state: EntryState::Ended {
             at: days_ago(days),
-            thread: Some(ThreadId(Uuid::from_u128(thread))),
+            thread: Some(Sibling {
+                thread: ThreadId(Uuid::from_u128(thread)),
+                ended: days_ago(days),
+            }),
         },
     }
 }
@@ -533,4 +593,329 @@ fn a_size_limit_prunes_the_oldest_young_output_but_never_inside_min_age_or_keep_
             }),
         ]
     );
+}
+
+#[test]
+fn a_pass_prunes_ended_service_runs_with_their_rows_but_keeps_standing_history() {
+    let fixture = Fixture::new();
+    let config = RetentionConfig::default();
+    let old = days_ago(20);
+    let hour = |hours: i64| old + chrono::Duration::hours(hours);
+
+    // one thread's six old runs: keep_last 3 keeps the newest three, a held
+    // runner lock keeps another, and the oldest never got a directory
+    let thread = Uuid::now_v7();
+    let no_dir = fixture.service(ServiceRun {
+        with_dir: false,
+        ..ServiceRun::owned(thread, hour(0))
+    });
+    let locked = fixture.service(ServiceRun::owned(thread, hour(1)));
+    let lock_path = fixture.service_dir(locked).join("runner.lock");
+    write_dated(&lock_path, 0, hour(2));
+    let lock = nix::fcntl::Flock::lock(
+        File::open(&lock_path).unwrap(),
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+    let aged = fixture.service(ServiceRun::owned(thread, hour(2)));
+    let recent: Vec<Uuid> = (3..6)
+        .map(|offset| fixture.service(ServiceRun::owned(thread, hour(offset))))
+        .collect();
+
+    // old runs something still needs, each on a thread of its own
+    let live = fixture.service(ServiceRun {
+        ended: None,
+        ..ServiceRun::owned(Uuid::now_v7(), old)
+    });
+    let unsettled = fixture.service(ServiceRun {
+        unsettled_event: true,
+        ..ServiceRun::owned(Uuid::now_v7(), old)
+    });
+    let young = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(5)));
+
+    // a crash-looping standing service: 40 old ended runs and a live newest
+    // one, so its newest 32 are the live run and 31 ended ones
+    let standing = |name, created, ended| ServiceRun {
+        owner: None,
+        standing: Some(name),
+        created,
+        ended,
+        unsettled_event: false,
+        with_dir: true,
+    };
+    let looping: Vec<Uuid> = (0..40)
+        .map(|offset| {
+            let created = hour(offset);
+            fixture.service(standing(
+                "web",
+                created,
+                Some(created + chrono::Duration::minutes(1)),
+            ))
+        })
+        .collect();
+    let looping_live = fixture.service(standing("web", hour(40), None));
+    // a quiet standing service's two old runs stay in its history
+    let quiet: Vec<Uuid> = (0..2)
+        .map(|offset| fixture.service(standing("api", hour(offset), Some(hour(offset + 1)))))
+        .collect();
+
+    // a directory no row names, from a pass interrupted after its delete, and
+    // one whose worker still holds its lock
+    let orphan = fixture.service_dir(Uuid::now_v7());
+    write_dated(&orphan.join("output.log"), 4096, old);
+    let orphan_locked = fixture.service_dir(Uuid::now_v7());
+    write_dated(&orphan_locked.join("runner.lock"), 0, old);
+    let orphan_lock = nix::fcntl::Flock::lock(
+        File::open(orphan_locked.join("runner.lock")).unwrap(),
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+
+    let rows = service_rows;
+    let dirs = |fixture: &Fixture| -> BTreeSet<PathBuf> {
+        fs::read_dir(fixture.home.services_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let rows_before = rows(&fixture);
+    let dirs_before = dirs(&fixture);
+
+    let dry = fixture.pass(&config, PassMode::DryRun);
+    let dry_kind = &dry.kinds[2];
+    assert_eq!(dry_kind.kind, OutputKind::Service);
+    assert_eq!(dry_kind.pruned, 2 + 9 + 1);
+    assert_eq!(rows(&fixture), rows_before, "a dry run deletes no row");
+    assert_eq!(
+        dirs(&fixture),
+        dirs_before,
+        "a dry run removes no directory"
+    );
+
+    let report = fixture.pass(&config, PassMode::Apply);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+
+    let mut kept_rows: BTreeSet<Uuid> = recent.iter().copied().collect();
+    kept_rows.extend([locked, live, unsettled, young, looping_live]);
+    kept_rows.extend(&looping[9..]);
+    kept_rows.extend(&quiet);
+    assert_eq!(rows(&fixture), kept_rows);
+    assert_eq!(looping[9..].len() + 1, crate::service::standing::HISTORY);
+
+    // every kept row keeps its directory, and only the locked orphan stays
+    let mut kept_dirs: BTreeSet<PathBuf> = kept_rows
+        .iter()
+        .map(|id| fixture.service_dir(*id))
+        .collect();
+    kept_dirs.insert(orphan_locked.clone());
+    assert_eq!(dirs(&fixture), kept_dirs);
+    for gone in [no_dir, aged].iter().chain(&looping[..9]) {
+        assert!(!fixture.service_dir(*gone).exists());
+    }
+    assert!(!orphan.exists());
+
+    let kind = &report.kinds[2];
+    assert_eq!(kind.kind, OutputKind::Service);
+    assert_eq!(kind.pruned, 2 + 9 + 1, "{:?}", report.pruned);
+    // the thread's newest three and the young run, its thread's only one
+    assert_eq!(kind.kept_recent, 3 + 1);
+    // the locked run and orphan, the live and unsettled runs, and the
+    // standing history of 32 plus 2
+    assert_eq!(kind.kept_live, 2 + 2 + 32 + 2);
+    assert_eq!(kind.kept_young, 0);
+
+    let again = fixture.pass(&config, PassMode::Apply);
+    assert!(again.pruned.is_empty(), "{:?}", again.pruned);
+    drop((lock, orphan_lock));
+}
+
+#[test]
+fn keep_last_ranks_service_runs_by_their_end_not_a_late_event_settling() {
+    let fixture = Fixture::new();
+    let mut config = RetentionConfig::default();
+    config.services.keep_last = 1;
+    let thread = Uuid::now_v7();
+
+    // run a ended before run b, but its event settled after b ended
+    let a = fixture.service(ServiceRun {
+        ended: Some(days_ago(32)),
+        ..ServiceRun::owned(thread, days_ago(33))
+    });
+    fixture
+        .conn
+        .execute(
+            "UPDATE services SET event_due = 1, event_settled_at = ?2, event_delivery = 'delivered'
+             WHERE id = ?1",
+            params![a.to_string(), stamp(days_ago(29))],
+        )
+        .unwrap();
+    let b = fixture.service(ServiceRun {
+        ended: Some(days_ago(30)),
+        ..ServiceRun::owned(thread, days_ago(31))
+    });
+
+    let report = fixture.pass(&config, PassMode::Apply);
+
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(service_rows(&fixture), BTreeSet::from([b]));
+    assert!(!fixture.service_dir(a).exists());
+    assert!(fixture.service_dir(b).exists());
+}
+
+#[test]
+fn a_service_run_whose_directory_cannot_move_keeps_its_row_until_a_later_pass() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // root ignores directory permissions, so nothing would fail to move
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    // with the trash already there the move fails; without it, making the
+    // trash fails, which must not stop the pass removing the task it
+    // tombstoned in the same batch
+    for trash_exists in [true, false] {
+        let fixture = Fixture::new();
+        let mut config = RetentionConfig::default();
+        config.services.keep_last = 0;
+        config.tasks.keep_last = 0;
+        let run = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+        let other = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+        let task = fixture.ended_task(Uuid::now_v7(), days_ago(20));
+
+        // a read-only `services/` lets nothing move out of it
+        let services = fixture.home.services_dir();
+        let trash = fixture.home.retired_services_dir();
+        if trash_exists {
+            fs::create_dir_all(&trash).unwrap();
+        }
+        fs::set_permissions(&services, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = fixture.pass(&config, PassMode::Apply);
+        fs::set_permissions(&services, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let failed: BTreeSet<PathBuf> = blocked
+            .failures
+            .iter()
+            .map(|failure| failure.path.clone())
+            .collect();
+        assert!(failed.contains(&fixture.service_dir(run)), "{failed:?}");
+        let pruned: Vec<&Path> = blocked.pruned.iter().map(|e| e.path.as_path()).collect();
+        assert_eq!(pruned, [fixture.task_dir(task).as_path()]);
+        assert!(!fixture.task_dir(task).exists());
+        assert_eq!(service_rows(&fixture), BTreeSet::from([run, other]));
+        assert!(fixture.service_dir(run).join("output.log").exists());
+
+        let next = fixture.pass(&config, PassMode::Apply);
+        assert!(next.failures.is_empty(), "{:?}", next.failures);
+        assert_eq!(next.pruned.len(), 2);
+        assert!(service_rows(&fixture).is_empty());
+        assert!(!fixture.service_dir(run).exists());
+        assert!(!trash.exists());
+    }
+}
+
+#[test]
+fn a_pass_returns_a_retired_directory_whose_row_survived_and_empties_the_rest() {
+    let fixture = Fixture::new();
+    let config = RetentionConfig::default();
+    // a rollback after the move left this young run's row and its
+    // directory in the trash
+    let kept = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(5)));
+    let trash = fixture.home.retired_services_dir();
+    fs::create_dir_all(&trash).unwrap();
+    fs::rename(fixture.service_dir(kept), trash.join(kept.to_string())).unwrap();
+    // and a directory whose row did go
+    let gone = trash.join(Uuid::now_v7().to_string());
+    write_dated(&gone.join("output.log"), 4096, days_ago(20));
+
+    let paths = fixture
+        .home
+        .service_paths(crate::service::ServiceId::from_uuid(kept));
+    let read = paths.read_output(None).unwrap().unwrap();
+    assert_eq!(
+        read.text.len(),
+        4096,
+        "the log reads from the trash meanwhile"
+    );
+
+    let report = fixture.pass(&config, PassMode::Apply);
+
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(service_rows(&fixture), BTreeSet::from([kept]));
+    assert!(fixture.service_dir(kept).join("output.log").exists());
+    assert!(!trash.exists());
+}
+
+fn service_rows(fixture: &Fixture) -> BTreeSet<Uuid> {
+    let mut statement = fixture.conn.prepare("SELECT id FROM services").unwrap();
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|id| Uuid::parse_str(&id.unwrap()).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_rolled_back_run_whose_directory_cannot_return_keeps_its_row() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut config = RetentionConfig::default();
+    config.services.keep_last = 0;
+    // an old run that a rollback left with its directory in the trash
+    let run = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+    let trash = fixture.home.retired_services_dir();
+    fs::create_dir_all(&trash).unwrap();
+    fs::rename(fixture.service_dir(run), trash.join(run.to_string())).unwrap();
+
+    // a read-only `services/` keeps the restore from putting it back
+    let services = fixture.home.services_dir();
+    fs::set_permissions(&services, fs::Permissions::from_mode(0o555)).unwrap();
+    let blocked = fixture.pass(&config, PassMode::Apply);
+    fs::set_permissions(&services, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(blocked.pruned.is_empty(), "{:?}", blocked.pruned);
+    assert_eq!(service_rows(&fixture), BTreeSet::from([run]));
+    assert!(trash.join(run.to_string()).join("output.log").exists());
+
+    // once it can go back, the next pass restores it and prunes it whole
+    let next = fixture.pass(&config, PassMode::Apply);
+    assert!(next.failures.is_empty(), "{:?}", next.failures);
+    assert_eq!(next.pruned.len(), 1);
+    assert!(service_rows(&fixture).is_empty());
+    assert!(!trash.exists());
+}
+
+#[test]
+fn an_unreadable_service_trash_stops_only_service_runs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut config = RetentionConfig::default();
+    config.tasks.keep_last = 0;
+    config.services.keep_last = 0;
+    let task = fixture.ended_task(Uuid::now_v7(), days_ago(20));
+    let run = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+    // a trash holding a directory it cannot sort out, so it stays in place
+    let trash = fixture.home.retired_services_dir();
+    write_dated(
+        &trash.join(Uuid::now_v7().to_string()).join("output.log"),
+        16,
+        days_ago(20),
+    );
+    fs::set_permissions(&trash, fs::Permissions::from_mode(0o000)).unwrap();
+    let report = fixture.pass(&config, PassMode::Apply);
+    fs::set_permissions(&trash, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pruned: Vec<&Path> = report.pruned.iter().map(|e| e.path.as_path()).collect();
+    assert_eq!(pruned, [fixture.task_dir(task).as_path()]);
+    assert!(!fixture.task_dir(task).exists());
+    assert_eq!(service_rows(&fixture), BTreeSet::from([run]));
+    assert!(fixture.service_dir(run).join("output.log").exists());
+    assert!(!report.failures.is_empty());
 }

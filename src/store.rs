@@ -44,7 +44,9 @@ pub use lifecycle::CancelResult;
 pub use memory::PeakChange;
 pub use pool::{PoolInsert, StoredActivity};
 pub use presentation::{TaskMemory, TaskOwners, TaskPresentation};
-pub(crate) use retention::{RecordFact, RetentionFacts, Standing, Tombstone};
+pub(crate) use retention::{
+    RecordFact, RetentionFacts, ServiceFact, ServiceState, Standing, Tombstone,
+};
 pub use task::{NewTask, new_queued_task};
 pub use thread_watch::{WatchRecord, WatchUpdate, WorkerThread};
 

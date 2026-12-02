@@ -304,6 +304,11 @@ impl Timing {
 /// Runs in a row before an alert that a standing service keeps failing
 pub const FAILING_RUNS: u32 = 3;
 
+/// Runs of one standing service the reconciler reads per pass; enough for
+/// the longest backoff and the failure count, so retention keeps at least
+/// these
+pub const HISTORY: usize = 32;
+
 /// What a standing service's ended runs say about its next start
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Streak {

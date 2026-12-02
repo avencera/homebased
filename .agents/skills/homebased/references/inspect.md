@@ -49,7 +49,7 @@ homebased --json task log <id>       # {"id", "log", "truncated"}
 
 Fetches `output.log` from the execution machine (over Fleet if remote). `--tail` caps at 5000 lines and 1 MiB (`truncated: true` if anything was dropped). Returns `task_unavailable` if executor is offline or log missing, `task_not_started` for unstarted/held tasks, and `output_pruned` if pruned by retention.
 
-Retention prunes finished task/job dirs older than `max_age` (default 14d; CI clones 7d) once events settle and nothing references them, keeping each thread's newest few (3 tasks, 1 job). Size caps (`max_size_gib`, off by default) can prune sooner, never before `retention.min_age` (min 3d). Copy needed files out of `evidence` promptly. `homebased gc --dry-run` previews pruning; `homebased gc [--vacuum]` prunes now.
+Retention prunes finished task/job dirs older than `max_age` (default 14d; CI clones 7d) once events settle and nothing references them, keeping each thread's newest few (3 tasks, 1 job). Ended service runs older than 14d lose their row and `services/<id>` log too (`service_not_found` afterward), keeping 3 per owner thread and each standing service's newest 32 runs. Size caps (`max_size_gib`, off by default) can prune sooner, never before `retention.min_age` (min 3d). Copy needed files out of `evidence` promptly. `homebased gc --dry-run` previews pruning; `homebased gc [--vacuum]` prunes now.
 
 ## Wait
 

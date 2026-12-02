@@ -1,5 +1,6 @@
 //! One retention pass: read the facts, plan, then tombstone and remove
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use super::{
     PruneFailure, PruneReason, PrunedEntry, RetentionConfig, Verdict, plan,
 };
 use crate::error::AppError;
-use crate::home::Home;
+use crate::home::{Home, RUNNER_LOCK_FILE};
 use crate::store::{Store, Tombstone};
 
 /// Whether a pass removes what it plans to prune
@@ -46,21 +47,26 @@ pub fn run_pass(
 ) -> Result<GcReport, AppError> {
     let started_at = Utc::now();
     let store = Store::open_with_busy_timeout(&home.db_path(), BUSY_TIMEOUT)?;
-    let trash = disk::trash_dir(checkout_root);
+    let trash = Trash {
+        clones: disk::trash_dir(checkout_root),
+        services: home.retired_services_dir(),
+    };
     let mut failures = Vec::new();
-    if mode == PassMode::Apply
-        && let Err(error) = disk::empty_trash(&trash)
-    {
-        failures.push(PruneFailure {
-            path: trash.clone(),
-            error: error.to_string(),
-        });
+    if mode == PassMode::Apply {
+        if let Err(error) = disk::empty_trash(&trash.clones) {
+            failures.push(PruneFailure {
+                path: trash.clones.clone(),
+                error: error.to_string(),
+            });
+        }
+        restore_retired(&store, &home.services_dir(), &trash.services, &mut failures)?;
     }
 
     let facts = store.retention_facts(checkout_root)?;
     let roots = Roots {
         tasks: home.tasks_dir(),
         jobs: home.jobs_dir(),
+        services: home.services_dir(),
         checkouts: checkout_root.to_path_buf(),
     };
     let entries = inventory::entries(&roots, &facts, stop)?;
@@ -90,12 +96,21 @@ pub fn run_pass(
     ))
 }
 
+/// Where removed directories are moved before they are deleted, each on the
+/// filesystem of what it receives so the move is a rename
+struct Trash {
+    /// Slot clones, under the checkout root
+    clones: PathBuf,
+    /// Service run directories, under `services/`
+    services: PathBuf,
+}
+
 /// Prune every entry with a prune verdict; returns which entries are gone
 fn apply(
     store: &Store,
     started_at: chrono::DateTime<Utc>,
     decided: &[(&Entry, Verdict)],
-    trash: &Path,
+    trash: &Trash,
     failures: &mut Vec<PruneFailure>,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<bool>, AppError> {
@@ -116,13 +131,49 @@ fn apply(
             .filter_map(|&index| tombstone(decided[index].0, decided[index].1))
             .collect();
         let needed = store.save_tombstones(Utc::now(), started_at, &ids, &tombstones)?;
+        let runs: Vec<(Uuid, PathBuf)> = batch
+            .iter()
+            .filter_map(|&index| match decided[index].0.owner {
+                Owner::Service { id } => Some((id, decided[index].0.path.clone())),
+                _ => None,
+            })
+            .collect();
+        let lock_held = |dir: &Path| disk::lock_held(&dir.join(RUNNER_LOCK_FILE));
+        let retirement = store.retire_service_runs(&runs, &trash.services, &lock_held)?;
+        failures.extend(
+            retirement
+                .unmoved
+                .into_iter()
+                .map(|(path, error)| PruneFailure { path, error }),
+        );
+        let retired: HashMap<Uuid, Option<PathBuf>> = retirement
+            .retired
+            .into_iter()
+            .map(|run| (run.id, run.moved))
+            .collect();
 
         for &index in batch {
             let entry = decided[index].0;
             if entry_id(entry).is_some_and(|id| needed.contains(&id)) {
                 continue;
             }
-            match remove(store, entry, trash) {
+            if let Owner::Service { id } = entry.owner {
+                // a run kept by the recheck, or whose directory would not
+                // move, keeps its row and directory
+                let Some(moved) = retired.get(&id) else {
+                    continue;
+                };
+                match moved.as_deref().map(disk::remove).transpose() {
+                    Ok(_) => done[index] = true,
+                    // the row is gone, and the next pass empties the trash
+                    Err(error) => failures.push(PruneFailure {
+                        path: entry.path.clone(),
+                        error: error.to_string(),
+                    }),
+                }
+                continue;
+            }
+            match remove(store, entry, &trash.clones) {
                 Ok(removed) => done[index] = removed,
                 Err(error) => failures.push(PruneFailure {
                     path: entry.path.clone(),
@@ -132,14 +183,59 @@ fn apply(
         }
     }
 
+    // the service trash sits among the run directories, so it goes once
+    // empty; anything left in it is the next pass's to sort out
+    let _ = std::fs::remove_dir(&trash.services);
     Ok(done)
 }
 
-/// The task or job id an entry's directory is named by; slot clones have none
+/// Sort out what an earlier pass left in the service trash: a directory
+/// whose row is gone is removed, and one whose row a rollback kept goes back
+/// to `services/`, so no live row loses its log
+fn restore_retired(
+    store: &Store,
+    services: &Path,
+    trash: &Path,
+    failures: &mut Vec<PruneFailure>,
+) -> Result<(), AppError> {
+    // an unreadable trash only stops service runs, which then cannot move
+    // into it, not the rest of the pass
+    let left = match disk::uuid_dirs(trash) {
+        Ok(left) => left,
+        Err(error) => {
+            failures.push(PruneFailure {
+                path: trash.to_path_buf(),
+                error: error.to_string(),
+            });
+            return Ok(());
+        }
+    };
+    let ids: Vec<Uuid> = left.iter().map(|(id, _)| *id).collect();
+    let kept = store.existing_services(&ids)?;
+    for (id, path) in left {
+        let result = if kept.contains(&id) {
+            std::fs::rename(&path, services.join(id.to_string()))
+        } else {
+            disk::remove(&path)
+        };
+        if let Err(error) = result {
+            failures.push(PruneFailure {
+                path,
+                error: error.to_string(),
+            });
+        }
+    }
+    let _ = std::fs::remove_dir(trash);
+    Ok(())
+}
+
+/// The task or job id an entry's directory is named by; service runs are
+/// rechecked by [`Store::retire_service_runs`] instead, and slot clones have
+/// none
 const fn entry_id(entry: &Entry) -> Option<Uuid> {
     match entry.owner {
         Owner::Record { id } | Owner::Delivery { id } => Some(id),
-        Owner::Unreferenced | Owner::Slot { .. } => None,
+        Owner::Service { .. } | Owner::Unreferenced | Owner::Slot { .. } => None,
     }
 }
 
@@ -160,7 +256,8 @@ fn tombstone(entry: &Entry, verdict: Verdict) -> Option<Tombstone> {
     })
 }
 
-/// Remove one entry; returns `false` for a slot clone a run took meanwhile
+/// Remove one task, job, or unreferenced directory, or a slot clone; returns
+/// `false` for a slot clone a run took meanwhile
 fn remove(store: &Store, entry: &Entry, trash: &Path) -> Result<bool, AppError> {
     let Owner::Slot { lane } = &entry.owner else {
         disk::remove(&entry.path)?;

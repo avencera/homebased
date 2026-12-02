@@ -644,6 +644,8 @@ struct RawRetention {
     #[serde(default)]
     jobs: RawRecordRule,
     #[serde(default)]
+    services: RawRecordRule,
+    #[serde(default)]
     ci: RawLimits,
 }
 
@@ -687,10 +689,19 @@ impl RawRetention {
         }
         self.tasks.apply("retention.tasks", &mut config.tasks)?;
         self.jobs.apply("retention.jobs", &mut config.jobs)?;
+        // a section added after a config set min_age above its default
+        // max_age must not turn that config invalid, so an unset max_age
+        // follows min_age up
+        if self.services.max_age.is_none() {
+            config.services.limits.max_age = config.services.limits.max_age.max(config.min_age);
+        }
+        self.services
+            .apply("retention.services", &mut config.services)?;
         self.ci.apply("retention.ci", &mut config.ci)?;
         for (name, limits) in [
             ("tasks", config.tasks.limits),
             ("jobs", config.jobs.limits),
+            ("services", config.services.limits),
             ("ci", config.ci),
         ] {
             // min_age is the floor under every limit, so a lower max_age
@@ -1417,6 +1428,7 @@ mod tests {
         let config = Config::parse(
             "[retention]\nenabled = false\nmin_age = \"4d\"\n\
              [retention.tasks]\nmax_age = \"30d\"\nkeep_last = 0\n\
+             [retention.services]\nmax_age = \"5d\"\nkeep_last = 1\n\
              [retention.ci]\nmax_size_gib = 5\n",
         )
         .unwrap();
@@ -1432,10 +1444,30 @@ mod tests {
             retention.jobs,
             crate::retention::RetentionConfig::default().jobs
         );
+        assert_eq!(
+            retention.services.limits.max_age,
+            Duration::from_secs(5 * 86_400)
+        );
+        assert_eq!(retention.services.keep_last, 1);
         assert_eq!(retention.ci.max_size, Some(5 * 1024 * 1024 * 1024));
+
+        // a config valid before services had retention stays valid: the
+        // unset services max_age follows min_age up
+        let raised = Config::parse(
+            "[retention]\nmin_age = \"30d\"\n\
+             [retention.tasks]\nmax_age = \"60d\"\n\
+             [retention.jobs]\nmax_age = \"60d\"\n\
+             [retention.ci]\nmax_age = \"60d\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            raised.retention.services.limits.max_age,
+            Duration::from_secs(30 * 86_400)
+        );
 
         for text in [
             "[retention.jobs]\nmax_age = \"2d\"\n",
+            "[retention.services]\nmax_age = \"2d\"\n",
             "[retention]\nmin_age = \"1d\"\n",
             "[retention.ci]\nmax_size_gib = 0\n",
             "[retention.tasks]\nmax_age = \"0s\"\n",
