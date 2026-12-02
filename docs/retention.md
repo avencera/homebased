@@ -29,7 +29,8 @@ runs, live or ended, because its restart backoff and failure alerts read them;
 older ones age out like any other run, so a crash loop restarting every 10
 minutes (about 144 runs a day) stays bounded. Pruning a run deletes its row
 together with its directory, so `service list --ended` no longer lists it and
-`service log <id>` fails with `service_not_found`.
+`service log <id>` fails with `service_not_found`. A directory the pass cannot
+move keeps its row, so its log stays readable, and the next pass tries again.
 
 These protections read this machine's database only. Work that ran here for
 another machine is kept until its events are delivered there, but a task or
@@ -64,7 +65,10 @@ max_age = "7d"       # slot clones; the next CI job on the slot clones again
 ```
 
 Each `max_size_gib` is a ceiling on that kind's total size on disk. While a
-kind is over it, its oldest ended output at least `min_age` old is pruned too.
+kind is over it, its oldest ended output at least `min_age` old is pruned too;
+a service row with no directory frees nothing, so a size limit never prunes it.
+An unset `retention.services.max_age` is raised to `min_age` when `min_age` is
+longer than its 14-day default.
 `min_age` must be at least 3 days, the longest an event waits for its thread,
 so a late final event never names output that is gone, and every `max_age` must
 be at least `min_age`.

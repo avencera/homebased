@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     Entry, EntryState, KeepReason, Limits, LiveReason, OutputKind, Owner, PassMode, PruneReason,
-    RetentionConfig, Verdict, plan, run_pass,
+    RetentionConfig, Sibling, Verdict, plan, run_pass,
 };
 use crate::domain::ThreadId;
 use crate::home::Home;
@@ -541,7 +541,10 @@ fn ended(kind: OutputKind, thread: u128, days: u32, bytes: u64) -> Entry {
         bytes,
         state: EntryState::Ended {
             at: days_ago(days),
-            thread: Some(ThreadId(Uuid::from_u128(thread))),
+            thread: Some(Sibling {
+                thread: ThreadId(Uuid::from_u128(thread)),
+                ended: days_ago(days),
+            }),
         },
     }
 }
@@ -668,14 +671,7 @@ fn a_pass_prunes_ended_service_runs_with_their_rows_but_keeps_standing_history()
     )
     .unwrap();
 
-    let rows = |fixture: &Fixture| -> BTreeSet<Uuid> {
-        let mut statement = fixture.conn.prepare("SELECT id FROM services").unwrap();
-        statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .map(|id| Uuid::parse_str(&id.unwrap()).unwrap())
-            .collect()
-    };
+    let rows = service_rows;
     let dirs = |fixture: &Fixture| -> BTreeSet<PathBuf> {
         fs::read_dir(fixture.home.services_dir())
             .unwrap()
@@ -731,4 +727,85 @@ fn a_pass_prunes_ended_service_runs_with_their_rows_but_keeps_standing_history()
     let again = fixture.pass(&config, PassMode::Apply);
     assert!(again.pruned.is_empty(), "{:?}", again.pruned);
     drop((lock, orphan_lock));
+}
+
+#[test]
+fn keep_last_ranks_service_runs_by_their_end_not_a_late_event_settling() {
+    let fixture = Fixture::new();
+    let mut config = RetentionConfig::default();
+    config.services.keep_last = 1;
+    let thread = Uuid::now_v7();
+
+    // run a ended before run b, but its event settled after b ended
+    let a = fixture.service(ServiceRun {
+        ended: Some(days_ago(32)),
+        ..ServiceRun::owned(thread, days_ago(33))
+    });
+    fixture
+        .conn
+        .execute(
+            "UPDATE services SET event_due = 1, event_settled_at = ?2, event_delivery = 'delivered'
+             WHERE id = ?1",
+            params![a.to_string(), stamp(days_ago(29))],
+        )
+        .unwrap();
+    let b = fixture.service(ServiceRun {
+        ended: Some(days_ago(30)),
+        ..ServiceRun::owned(thread, days_ago(31))
+    });
+
+    let report = fixture.pass(&config, PassMode::Apply);
+
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(service_rows(&fixture), BTreeSet::from([b]));
+    assert!(!fixture.service_dir(a).exists());
+    assert!(fixture.service_dir(b).exists());
+}
+
+#[test]
+fn a_service_run_whose_directory_cannot_move_keeps_its_row_until_a_later_pass() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // root ignores directory permissions, so nothing would fail to move
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut config = RetentionConfig::default();
+    config.services.keep_last = 0;
+    let run = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+    let other = fixture.service(ServiceRun::owned(Uuid::now_v7(), days_ago(20)));
+
+    // a read-only `services/` lets nothing move out of it
+    let services = fixture.home.services_dir();
+    fs::create_dir_all(services.join(".homebased-gc")).unwrap();
+    fs::set_permissions(&services, fs::Permissions::from_mode(0o555)).unwrap();
+    let blocked = fixture.pass(&config, PassMode::Apply);
+    fs::set_permissions(&services, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let failed: BTreeSet<PathBuf> = blocked
+        .failures
+        .iter()
+        .map(|failure| failure.path.clone())
+        .collect();
+    assert!(failed.contains(&fixture.service_dir(run)), "{failed:?}");
+    assert!(blocked.pruned.is_empty(), "{:?}", blocked.pruned);
+    assert_eq!(service_rows(&fixture), BTreeSet::from([run, other]));
+    assert!(fixture.service_dir(run).join("output.log").exists());
+
+    let next = fixture.pass(&config, PassMode::Apply);
+    assert!(next.failures.is_empty(), "{:?}", next.failures);
+    assert_eq!(next.pruned.len(), 2);
+    assert!(service_rows(&fixture).is_empty());
+    assert!(!fixture.service_dir(run).exists());
+    assert!(!services.join(".homebased-gc").exists());
+}
+
+fn service_rows(fixture: &Fixture) -> BTreeSet<Uuid> {
+    let mut statement = fixture.conn.prepare("SELECT id FROM services").unwrap();
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|id| Uuid::parse_str(&id.unwrap()).unwrap())
+        .collect()
 }

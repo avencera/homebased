@@ -215,9 +215,14 @@ async fn log(
         .map_err(|error| AppError::Internal {
             message: format!("read service log join: {error}"),
         })??;
-    let (log, truncated) = output.map_or((String::new(), false), |output| {
-        (output.text, output.truncated)
-    });
+    let (log, truncated) = match output {
+        Some(output) => (output.text, output.truncated),
+        // retention may have pruned the run between the check and the read
+        None => {
+            require(&state, id).await?;
+            (String::new(), false)
+        }
+    };
     Ok(Json(json!({
         "api_version": API_VERSION,
         "id": id,

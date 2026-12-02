@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use super::disk::{self, Usage};
-use super::{Entry, EntryState, LiveReason, OutputKind, Owner};
+use super::{Entry, EntryState, LiveReason, OutputKind, Owner, Sibling};
 use crate::error::AppError;
 use crate::home::RUNNER_LOCK_FILE;
-use crate::store::{RecordFact, RetentionFacts, ServiceFact, Standing};
+use crate::store::{RecordFact, RetentionFacts, ServiceFact, ServiceState, Standing};
 
 /// Where a pass looks
 #[derive(Debug, Clone)]
@@ -158,11 +158,11 @@ fn service_entry(facts: &RetentionFacts, id: Uuid, path: PathBuf) -> Option<Entr
 }
 
 fn service_state(fact: &ServiceFact) -> EntryState {
-    match fact.standing {
-        Standing::Live(reason) => EntryState::Live { reason },
-        Standing::Ended(at) => EntryState::Ended {
-            at,
-            thread: fact.owner,
+    match fact.state {
+        ServiceState::Live(reason) => EntryState::Live { reason },
+        ServiceState::Ended { ended, aged_from } => EntryState::Ended {
+            at: aged_from,
+            thread: fact.owner.map(|thread| Sibling { thread, ended }),
         },
     }
 }
@@ -182,7 +182,10 @@ fn record_state(
         }
         (Standing::Ended(at), None) => EntryState::Ended {
             at,
-            thread: Some(record.thread),
+            thread: Some(Sibling {
+                thread: record.thread,
+                ended: at,
+            }),
         },
     }
 }

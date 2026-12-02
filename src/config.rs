@@ -689,6 +689,12 @@ impl RawRetention {
         }
         self.tasks.apply("retention.tasks", &mut config.tasks)?;
         self.jobs.apply("retention.jobs", &mut config.jobs)?;
+        // a section added after a config set min_age above its default
+        // max_age must not turn that config invalid, so an unset max_age
+        // follows min_age up
+        if self.services.max_age.is_none() {
+            config.services.limits.max_age = config.services.limits.max_age.max(config.min_age);
+        }
         self.services
             .apply("retention.services", &mut config.services)?;
         self.ci.apply("retention.ci", &mut config.ci)?;
@@ -1444,6 +1450,20 @@ mod tests {
         );
         assert_eq!(retention.services.keep_last, 1);
         assert_eq!(retention.ci.max_size, Some(5 * 1024 * 1024 * 1024));
+
+        // a config valid before services had retention stays valid: the
+        // unset services max_age follows min_age up
+        let raised = Config::parse(
+            "[retention]\nmin_age = \"30d\"\n\
+             [retention.tasks]\nmax_age = \"60d\"\n\
+             [retention.jobs]\nmax_age = \"60d\"\n\
+             [retention.ci]\nmax_age = \"60d\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            raised.retention.services.limits.max_age,
+            Duration::from_secs(30 * 86_400)
+        );
 
         for text in [
             "[retention.jobs]\nmax_age = \"2d\"\n",

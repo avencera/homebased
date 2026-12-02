@@ -254,14 +254,26 @@ pub enum EntryState {
     },
     /// Its owner ended, and nothing named here still needs it
     Ended {
-        /// When it ended or was last used
+        /// When it ended or was last used, which its age counts from
         at: DateTime<Utc>,
-        /// The thread its owner reported to, when known
-        thread: Option<ThreadId>,
+        /// Its place among its thread's ended entries, when its thread is
+        /// known
+        thread: Option<Sibling>,
     },
     /// A tombstone says it was pruned, but files remain from a pass that was
     /// interrupted or failed to remove them
     Tombstoned,
+}
+
+/// An ended entry's place among its thread's, for `keep_last`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Sibling {
+    /// The thread its owner reported to
+    pub thread: ThreadId,
+    /// When its owner ended, which ranks it among the thread's entries; a
+    /// service run's age also waits for its event to settle, and a late
+    /// settle must not make an older run outrank a newer one
+    pub ended: DateTime<Utc>,
 }
 
 /// One directory a pass may prune
@@ -334,8 +346,8 @@ pub enum Verdict {
 /// Per kind: the newest `keep_last` ended entries of each thread are kept,
 /// tombstoned leftovers are pruned, other ended entries older than `max_age`
 /// are pruned, and while the kind's total bytes stay above `max_size` the
-/// oldest remaining ended entries at least `min_age` old are pruned as well.
-/// A live entry is always kept
+/// oldest remaining ended entries at least `min_age` old that hold bytes are
+/// pruned as well. A live entry is always kept
 #[must_use]
 pub fn plan(config: &RetentionConfig, now: DateTime<Utc>, entries: &[Entry]) -> Vec<Verdict> {
     let mut verdicts: Vec<Option<Verdict>> = vec![None; entries.len()];
@@ -375,7 +387,9 @@ fn plan_kind(
                 Verdict::Prune(PruneReason::Age)
             }
             EntryState::Ended { at, .. } => {
-                if age(now, *at) >= config.min_age {
+                // pruning an entry that holds nothing on disk, such as a
+                // service row without a directory, cannot bring the size down
+                if age(now, *at) >= config.min_age && entry.bytes > 0 {
                     size_candidates.push((*at, index));
                 }
                 Verdict::Keep(KeepReason::Young)
@@ -409,11 +423,14 @@ fn recent_per_thread(entries: &[Entry], indices: &[usize], keep_last: u32) -> Ha
     let mut by_thread: HashMap<ThreadId, Vec<(DateTime<Utc>, usize)>> = HashMap::new();
     for &index in indices {
         if let EntryState::Ended {
-            at,
-            thread: Some(thread),
+            thread: Some(sibling),
+            ..
         } = entries[index].state
         {
-            by_thread.entry(thread).or_default().push((at, index));
+            by_thread
+                .entry(sibling.thread)
+                .or_default()
+                .push((sibling.ended, index));
         }
     }
 

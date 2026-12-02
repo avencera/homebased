@@ -42,7 +42,41 @@ pub(crate) struct ServiceFact {
     /// Thread that started it; a standing service has none
     pub(crate) owner: Option<ThreadId>,
     /// Whether it may be pruned
-    pub(crate) standing: Standing,
+    pub(crate) state: ServiceState,
+}
+
+/// Where a service run stands for retention
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceState {
+    /// It may still be read or written
+    Live(LiveReason),
+    /// It ended
+    Ended {
+        /// When it ended, which ranks it among its owner's runs
+        ended: DateTime<Utc>,
+        /// The later of its end and its event settling, which its age counts
+        /// from
+        aged_from: DateTime<Utc>,
+    },
+}
+
+/// What [`Store::retire_service_runs`] did with a batch of runs
+#[derive(Debug, Default)]
+pub(crate) struct Retirement {
+    /// Runs whose rows it deleted
+    pub(crate) retired: Vec<RetiredRun>,
+    /// Run directories it could not move, whose rows it kept
+    pub(crate) unmoved: Vec<(PathBuf, std::io::Error)>,
+}
+
+/// A service run the pass moved out of `services/` and whose row it deleted
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetiredRun {
+    /// Service id
+    pub(crate) id: Uuid,
+    /// Where its directory went, to be removed outside the transaction;
+    /// `None` when it had none
+    pub(crate) moved: Option<PathBuf>,
 }
 
 /// A CI slot lane on this machine
@@ -123,12 +157,24 @@ const TERMINAL_TASK: &str = "status NOT IN ('queued', 'running')";
 /// Service rows with whether each has ended, owes an unsettled event, or is
 /// among its standing service's newest [`HISTORY`] runs, ranked the way
 /// [`Store::standing_runs`] reads them
-const SERVICE_STANDINGS: &str = "SELECT id, owner_thread, ended_at IS NOT NULL,
+const SERVICE_STANDINGS: &str = "SELECT id, owner_thread,
          event_due = 1 AND event_settled_at IS NULL,
          standing IS NOT NULL AND ROW_NUMBER() OVER (
              PARTITION BY standing ORDER BY created_at DESC, id DESC) <= ?1,
-         MAX(COALESCE(ended_at, ''), COALESCE(event_settled_at, ''))
+         ended_at, MAX(COALESCE(ended_at, ''), COALESCE(event_settled_at, ''))
      FROM services";
+
+/// Whether service run `?1` may still be pruned: it ended, owes no unsettled
+/// event, and is not among its standing service's newest `?2` runs. Runs of a
+/// standing service are counted through `services_standing`, so a recheck
+/// costs one index range per run rather than a pass over the table
+const SERVICE_PRUNABLE: &str = "SELECT EXISTS (SELECT 1 FROM services s
+     WHERE s.id = ?1 AND s.ended_at IS NOT NULL
+       AND NOT (s.event_due = 1 AND s.event_settled_at IS NULL)
+       AND (s.standing IS NULL OR (SELECT COUNT(*) FROM services n
+           WHERE n.standing = s.standing
+             AND (n.created_at > s.created_at
+                  OR (n.created_at = s.created_at AND n.id > s.id))) >= ?2))";
 
 /// Whether task or job `?1` has an unsettled event, or changed or had an
 /// event settle after `?2`
@@ -208,32 +254,50 @@ impl Store {
         })
     }
 
-    /// Delete the rows of ended service runs the pass is about to prune, in
-    /// one write transaction; returns the ids it deleted
+    /// Move the directories of ended service runs the pass is about to
+    /// prune into `trash` and delete their rows, in one write transaction
     ///
-    /// Each row is rechecked under the write lock, so a row that came to be
-    /// needed after the pass read its facts stays. An ended row never runs
-    /// again and newer runs only push a standing service's older ones out of
-    /// its history, so this only matters for a row the plan misjudged. The
-    /// row goes before its directory, so a crash between the two leaves a
-    /// directory no row names, which a later pass removes once it is old
-    pub(crate) fn delete_service_runs(&self, ids: &[Uuid]) -> Result<HashSet<Uuid>, AppError> {
-        if ids.is_empty() {
-            return Ok(HashSet::new());
+    /// Each run is rechecked under the write lock, so a run that came to be
+    /// needed after the pass read its facts stays. The row and the directory
+    /// go together: a directory that cannot be moved keeps its row, so its
+    /// log stays readable and the next pass tries again, and a crash leaves
+    /// either both or a trash directory the next pass empties. A run whose
+    /// worker still holds its runner lock stays too
+    pub(crate) fn retire_service_runs(
+        &self,
+        runs: &[(Uuid, PathBuf)],
+        trash: &Path,
+        lock_held: &dyn Fn(&Path) -> bool,
+    ) -> Result<Retirement, AppError> {
+        if runs.is_empty() {
+            return Ok(Retirement::default());
         }
         self.immediate(|| {
-            let prunable: HashSet<Uuid> = service_facts(&self.conn)?
-                .into_iter()
-                .filter(|(_, fact)| matches!(fact.standing, Standing::Ended(_)))
-                .map(|(id, _)| id)
-                .collect();
+            std::fs::create_dir_all(trash)?;
+            let mut prunable = self.conn.prepare(SERVICE_PRUNABLE)?;
             let mut delete = self.conn.prepare("DELETE FROM services WHERE id = ?1")?;
-            let mut deleted = HashSet::new();
-            for &id in ids.iter().filter(|id| prunable.contains(id)) {
+            let history = i64::try_from(HISTORY).unwrap_or(i64::MAX);
+            let mut done = Retirement::default();
+            for (id, dir) in runs {
+                let still: bool =
+                    prunable.query_row(params![id.to_string(), history], |row| row.get(0))?;
+                if !still || lock_held(dir) {
+                    continue;
+                }
+                let moved = trash.join(id.to_string());
+                let moved = match std::fs::rename(dir, &moved) {
+                    Ok(()) => Some(moved),
+                    // a run whose worker never started has no directory
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        done.unmoved.push((dir.clone(), error));
+                        continue;
+                    }
+                };
                 delete.execute([id.to_string()])?;
-                deleted.insert(id);
+                done.retired.push(RetiredRun { id: *id, moved });
             }
-            Ok(deleted)
+            Ok(done)
         })
     }
 
@@ -671,24 +735,27 @@ fn service_facts(conn: &Connection) -> Result<HashMap<Uuid, ServiceFact>, AppErr
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, bool>(2)?,
                 row.get::<_, bool>(3)?,
-                row.get::<_, bool>(4)?,
+                row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     rows.into_iter()
-        .map(|(id, owner, ended, unsettled, recent, at)| {
-            let standing = match (ended, unsettled, recent) {
-                (false, _, _) => Standing::Live(LiveReason::Running),
-                (true, true, _) => Standing::Live(LiveReason::UnsettledEvents),
-                (true, false, true) => Standing::Live(LiveReason::StandingHistory),
-                // dated by the later of its end and its event settling, like
-                // a task
-                (true, false, false) => Standing::Ended(parse_time(&at)?),
+        .map(|(id, owner, unsettled, recent, ended_at, at)| {
+            let state = match (ended_at, unsettled, recent) {
+                (None, _, _) => ServiceState::Live(LiveReason::Running),
+                (Some(_), true, _) => ServiceState::Live(LiveReason::UnsettledEvents),
+                (Some(_), false, true) => ServiceState::Live(LiveReason::StandingHistory),
+                // aged from the later of its end and its event settling, like
+                // a task, but ranked by its end
+                (Some(ended), false, false) => ServiceState::Ended {
+                    ended: parse_time(&ended)?,
+                    aged_from: parse_time(&at)?,
+                },
             };
             let owner = owner.as_deref().map(uuid).transpose()?.map(ThreadId);
-            Ok((uuid(&id)?, ServiceFact { owner, standing }))
+            Ok((uuid(&id)?, ServiceFact { owner, state }))
         })
         .collect()
 }
