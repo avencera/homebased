@@ -90,17 +90,6 @@ const GUESSES: &[(&str, &[Pointer])] = &[
     ("show", &[TASK_SHOW, JOB_SHOW]),
     ("info", &[TASK_SHOW, JOB_SHOW]),
     (
-        "cancel",
-        &[
-            to("homebased task cancel <task>", "cancel a task"),
-            to(
-                "homebased resource job cancel <job>",
-                "cancel a GPU queue or CI job",
-            ),
-            to("homebased service stop <service>", "stop a service"),
-        ],
-    ),
-    (
         "run",
         &[
             to(

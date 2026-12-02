@@ -1,5 +1,6 @@
 //! Clap tree, `--json`/`--quiet` output, error shape
 
+pub mod cancel;
 pub mod ci;
 pub mod config;
 pub mod daemon;
@@ -128,6 +129,14 @@ pub enum Command {
     },
     /// Show the GPU queue in serving order, the same as `resource jobs`
     Queue(resource::MachineArgs),
+    /// Cancel a task or a GPU queue or CI job, or stop a service, by its id
+    ///
+    /// The same as `task cancel`, `resource job cancel`, or `service stop`,
+    /// whichever kind the id names
+    Cancel {
+        /// Full task, job, or service UUID
+        id: uuid::Uuid,
+    },
     /// Run long-lived processes, such as dev servers and emulators, that this thread starts and does not wait on
     ///
     /// A service runs under the daemon, detached from the caller's shell, in the
@@ -396,6 +405,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
         Command::Queue(machine) => {
             resource::run(&ctx, resource::ResourceCommand::Jobs(machine)).await
         }
+        Command::Cancel { id } => cancel::run(&ctx, id).await,
         Command::Ci { command } => ci::run(&ctx, command).await,
         Command::Service { command } => service::run(&ctx, command).await,
         Command::T3 { command } => t3::run(&ctx, command).await,

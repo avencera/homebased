@@ -418,3 +418,68 @@ fn services_stop_without_an_event_once_the_owners_t3_thread_is_archived_or_settl
     assert!(h.service_events(&archived).is_empty());
     assert!(h.service_events(&settled).is_empty());
 }
+
+#[test]
+fn cancel_takes_a_service_job_or_task_id_alone() {
+    let h = Harness::new();
+    let cancel = |id: &str| {
+        let out = h.cmd().args(["--json", "cancel", id]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let out = h
+        .service_cmd(Some(THREAD))
+        .args(["start", "--name", "idle", "--", "sleep", "60"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let view: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let service = view["id"].as_str().unwrap();
+    cancel(service);
+    assert_eq!(h.service_end(service).as_deref(), Some("stopped"));
+
+    let mut jobs = super::resource_jobs::Jobs::new(&h);
+    let job = jobs
+        .submit(&super::resource_jobs::spec(
+            &h, "medium", "restart", "sleep 30",
+        ))
+        .to_string();
+    cancel(&job);
+    let state = || {
+        let out = h
+            .cmd()
+            .args(["--json", "resource", "job", "show", &job])
+            .output()
+            .unwrap();
+        let show: Value = serde_json::from_slice(&out.stdout).unwrap();
+        show["job"]["state"]["state"].clone()
+    };
+    assert!(
+        wait_until(Duration::from_secs(30), || state() == "cancelled"),
+        "{}",
+        state()
+    );
+
+    let task = h.submit(&h.gated_target("never", 0));
+    cancel(&task);
+    h.wait_status(&task, "cancelled");
+
+    // an id no kind knows is refused as an unknown task
+    let unknown = uuid::Uuid::now_v7().to_string();
+    let out = h
+        .cmd()
+        .args(["--json", "cancel", &unknown])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "task_not_found", "{error}");
+}

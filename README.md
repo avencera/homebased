@@ -68,7 +68,7 @@ Check on tasks:
 ```sh
 homebased task list
 homebased task log <id> --tail 200
-homebased task cancel <id>
+homebased cancel <id>   # a task, GPU or CI job, or service
 ```
 
 Start one task after another succeeds:

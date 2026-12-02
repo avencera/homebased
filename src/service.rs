@@ -56,6 +56,12 @@ impl ServiceId {
     pub fn new() -> Self {
         Self(Uuid::now_v7())
     }
+
+    /// The service a known UUID names
+    #[must_use]
+    pub const fn from_uuid(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
 }
 
 impl Default for ServiceId {
