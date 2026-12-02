@@ -559,36 +559,6 @@ fn a_priority_without_a_memory_peak_is_refused() {
     assert!(stderr.contains("needs mem_peak"), "{stderr}");
 }
 
-#[test]
-fn require_peak_refuses_command_tasks_without_one() {
-    let mut h = Harness::new();
-    let cgroup = FakeCgroup::new(&h);
-    with_memory_config(&mut h, &cgroup, "require_peak = true\n", &[]);
-    let run = |flags: &[&str]| {
-        h.cmd()
-            .env("CODEX_THREAD_ID", THREAD)
-            .args(["--json", "task", "run"])
-            .args(flags)
-            .args(["--", "true"])
-            .output()
-            .unwrap()
-    };
-
-    let refused = run(&[]);
-    assert!(!refused.status.success());
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("requires mem_peak"), "{stderr}");
-
-    let declared = run(&["--mem-peak", "0.1"]);
-    assert!(
-        declared.status.success(),
-        "{}",
-        String::from_utf8_lossy(&declared.stderr)
-    );
-    let declared: Value = serde_json::from_slice(&declared.stdout).unwrap();
-    h.wait_status(declared["id"].as_str().unwrap(), "succeeded");
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn a_task_child_runs_with_a_higher_oom_score_than_the_daemon() {
@@ -643,41 +613,6 @@ fn a_task_retry_keeps_its_route_after_its_priority_changes() {
     assert_eq!(run(&[]), id);
     assert_eq!(run(&["--priority", "low"]), id);
     assert_eq!(task(&h, id_text)["priority"], "high");
-}
-
-#[test]
-fn a_retry_accepted_before_require_peak_still_resolves_to_its_task() {
-    let mut h = Harness::new();
-    let cgroup = FakeCgroup::new(&h);
-    with_memory_gate(&mut h, &cgroup, &[]);
-    let gate = h.submit(&h.gated_target("gate", 0));
-    let request = uuid::Uuid::now_v7().to_string();
-    let run = |h: &Harness| {
-        h.cmd()
-            .env("CODEX_THREAD_ID", THREAD)
-            .args(["--json", "task", "run", "--request-id", &request])
-            .args(["--after", &gate, "--", "true"])
-            .output()
-            .unwrap()
-    };
-    let first = run(&h);
-    assert!(
-        first.status.success(),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
-    );
-    let first: Value = serde_json::from_slice(&first.stdout).unwrap();
-
-    with_memory_config(&mut h, &cgroup, "require_peak = true\n", &[]);
-    let retry = run(&h);
-    assert!(
-        retry.status.success(),
-        "{}",
-        String::from_utf8_lossy(&retry.stderr)
-    );
-    let retry: Value = serde_json::from_slice(&retry.stdout).unwrap();
-    assert_eq!(retry["id"], first["id"], "{retry}");
-    h.release_gate("gate");
 }
 
 #[test]
@@ -777,4 +712,100 @@ fn a_running_task_whose_unused_peak_alone_keeps_a_task_waiting_gets_one_memory_r
     h.wait_status(&waiter, "running");
     h.release_gate("waiter");
     h.wait_status(&waiter, "succeeded");
+}
+
+#[test]
+fn a_lowered_peak_lets_waiting_work_in_while_the_task_keeps_running() {
+    let mut h = Harness::new();
+    let cgroup = FakeCgroup::new(&h);
+    with_memory_gate(&mut h, &cgroup, &[]);
+    let peak = |args: &[&str]| {
+        h.cmd()
+            .args(["--json", "task", "peak"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let refused = |args: &[&str]| {
+        let out = peak(args);
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    // the holder declares 8 GiB through a retryable submit, so 4 GiB waits
+    let request = uuid::Uuid::now_v7().to_string();
+    let gate = h.record.join("holder");
+    let script = format!("while [ ! -f '{}' ]; do sleep 0.1; done", gate.display());
+    let run_holder = |h: &Harness| {
+        let out = h
+            .cmd()
+            .env("CODEX_THREAD_ID", THREAD)
+            .args(["--json", "task", "run", "--request-id", &request])
+            .args(["--mem-peak", "8", "--", "/bin/sh", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let holder = run_holder(&h);
+    h.wait_status(&holder, "running");
+    let waiter = h.submit(&peak_task(&h, "waiter", 4.0));
+    eventually("the waiter never reported its memory wait", || {
+        task(&h, &waiter)["memory_wait"]["reason"] == "room"
+    });
+
+    // a peak only goes down
+    let stderr = refused(&[&holder, "9"]);
+    assert!(stderr.contains("only goes down"), "{stderr}");
+
+    // lowered in place: the holder keeps running and the waiter gets its room
+    let lowered = cli(&h, &["task", "peak", &holder, "5"]);
+    assert_eq!(lowered["mem_peak"], 5.0, "{lowered}");
+    h.wait_status(&waiter, "running");
+    let listed = task(&h, &holder);
+    assert_eq!(listed["status"], "running", "{listed}");
+    assert_eq!(listed["mem_peak"], 5.0, "{listed}");
+    let stderr = refused(&[&holder, "6"]);
+    assert!(stderr.contains("has a 5.0G peak"), "{stderr}");
+    // the same peak again is no change, and is not refused
+    assert_eq!(cli(&h, &["task", "peak", &holder, "5"])["mem_peak"], 5.0);
+
+    // the submit retry still names the 8 GiB it was sent with, and resolves
+    // to the same task
+    assert_eq!(run_holder(&h), holder);
+
+    // a held task can be lowered before it starts: 6 GiB does not fit the
+    // 1 GiB left, 1 GiB does
+    let held = h.submit(&peak_task(&h, "held", 6.0));
+    eventually("the held task never reported its memory wait", || {
+        task(&h, &held)["memory_wait"]["reason"] == "room"
+    });
+    cli(&h, &["task", "peak", &held, "1"]);
+    h.wait_status(&held, "running");
+    // launch keeps the lowered peak, so the started task claims 1 GiB, not 6
+    assert_eq!(task(&h, &held)["mem_peak"], 1.0);
+
+    // an ended task and a task without a peak hold no room
+    for gate in ["holder", "waiter", "held"] {
+        h.release_gate(gate);
+    }
+    h.wait_status(&holder, "succeeded");
+    // above or below its 5 GiB peak, an ended task says it has ended
+    for peak in ["1", "6"] {
+        let stderr = refused(&[&holder, peak]);
+        assert!(stderr.contains("has ended"), "{stderr}");
+    }
+    let plain = h.submit(&Harness::task_spec(&["true"]));
+    h.wait_status(&plain, "succeeded");
+    let stderr = refused(&[&plain, "1"]);
+    assert!(stderr.contains("without mem_peak"), "{stderr}");
+    h.wait_status(&waiter, "succeeded");
+    h.wait_status(&held, "succeeded");
 }

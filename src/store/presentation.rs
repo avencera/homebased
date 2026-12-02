@@ -85,7 +85,7 @@ impl Store {
                 .join(",");
             let sql = format!(
                 "SELECT t.id, t.project_root, e.identity_json, t.worker_thread,
-                        r.mem_peak_mib, r.priority
+                        COALESCE(r.lowered_peak_mib, r.mem_peak_mib), r.priority
                  FROM tasks t LEFT JOIN executor_identities e ON e.task_id=t.id
                  LEFT JOIN origin_routes r ON r.task_id=t.id
                  WHERE t.id IN ({placeholders})"

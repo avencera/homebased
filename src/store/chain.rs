@@ -292,9 +292,11 @@ pub(super) fn park_on(
     // like the first one did
     conn.execute(
         "INSERT INTO origin_routes
-             (request_id, task_id, route_json, after_json, after_rule, mem_peak_mib, priority)
+             (request_id, task_id, route_json, after_json, after_rule, mem_peak_mib,
+              lowered_peak_mib, priority)
          VALUES (?1, ?2, ?3, ?4, ?5,
                  (SELECT mem_peak_mib FROM origin_routes WHERE task_id = ?6),
+                 (SELECT lowered_peak_mib FROM origin_routes WHERE task_id = ?6),
                  COALESCE((SELECT priority FROM origin_routes WHERE task_id = ?6), ?7))",
         params![
             held.request.0.to_string(),

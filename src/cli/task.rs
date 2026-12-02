@@ -193,6 +193,18 @@ pub enum TaskCommand {
         /// high, medium or low
         level: Priority,
     },
+    /// Lower the memory peak of a task that waits for memory or runs.
+    ///
+    /// The task keeps running; the room above the new peak goes back to
+    /// waiting work at once, so a peak only goes down. Answer a
+    /// `TASK_MEMORY_REVIEW` with it when no later phase needs the room. Run
+    /// it on the machine that accepted the submit
+    Peak {
+        /// Full task UUID.
+        id: TaskId,
+        /// The new peak in GiB, such as 4 or 0.5
+        peak: MemPeak,
+    },
     /// Append a worker report. Writes SQLite directly.
     Report {
         /// Task id. Defaults to `HOMEBASED_TASK_ID`.
@@ -306,6 +318,7 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> Result<ExitCode, AppError> 
         TaskCommand::Usage { since, thread, by } => usage::usage(ctx, since, thread, by).await,
         TaskCommand::Cancel { id } => cancel(ctx, id).await,
         TaskCommand::Priority { id, level } => set_priority(ctx, id, level).await,
+        TaskCommand::Peak { id, peak } => lower_peak(ctx, id, peak).await,
         TaskCommand::Report {
             id,
             outcome,
@@ -1125,6 +1138,22 @@ async fn set_priority(ctx: &Ctx, id: TaskId, level: Priority) -> Result<ExitCode
         )
         .await?;
     ctx.print_id(&id.to_string(), &format!("{id} waits at {level}"), value)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn lower_peak(ctx: &Ctx, id: TaskId, peak: MemPeak) -> Result<ExitCode, AppError> {
+    let client = Client::new(ctx.home.sock_path());
+    let value = client
+        .post(
+            &format!("/v1/tasks/{id}/peak"),
+            &json!({ "mem_peak": peak }),
+        )
+        .await?;
+    ctx.print_id(
+        &id.to_string(),
+        &format!("{id} now has a {peak} peak"),
+        value,
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 

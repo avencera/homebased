@@ -205,8 +205,8 @@ const UNLAUNCHED: &str = "json_extract(route_json, '$.submission.type') IN ('hel
 /// The holdable routes that also match `filter`, in submit order
 pub(super) fn dependent_routes_sql(filter: &str) -> String {
     format!(
-        "SELECT task_id,route_json,after_json,after_rule,wait_for_machine,mem_peak_mib,
-                priority
+        "SELECT task_id,route_json,after_json,after_rule,wait_for_machine,
+                COALESCE(lowered_peak_mib, mem_peak_mib),priority
          FROM origin_routes
          WHERE (after_json IS NOT NULL OR wait_for_machine = 1 OR mem_peak_mib IS NOT NULL)
            AND json_valid(route_json) AND {filter}

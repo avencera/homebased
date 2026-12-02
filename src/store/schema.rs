@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// Schema version this binary writes, stored in SQLite's `user_version`
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// One step that moves a database from version `N` to `N + 1`
 ///
@@ -19,7 +19,7 @@ pub const SCHEMA_VERSION: i64 = 28;
 type Migration = fn(&Connection) -> Result<(), rusqlite::Error>;
 
 /// Steps from version 1 up to [`SCHEMA_VERSION`]; add the next one at the end
-const MIGRATIONS: [Migration; 27] = [
+const MIGRATIONS: [Migration; 28] = [
     add_waiting_handoff,
     add_job_route_created_at,
     add_task_usage,
@@ -47,6 +47,7 @@ const MIGRATIONS: [Migration; 27] = [
     add_pools,
     add_standing_services,
     add_poll_indexes,
+    add_lowered_peaks,
 ];
 
 /// Version 2: waiting reports, the continuation release rule, and run chains
@@ -279,6 +280,25 @@ fn add_standing_services(conn: &Connection) -> Result<(), rusqlite::Error> {
 /// Version 28: indexes on the rows the daemon's poll loops read
 fn add_poll_indexes(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(&poll_indexes())
+}
+
+/// Version 29: the lower peak a task's owner set after submit
+///
+/// Skipped when the column is there already, as in a database a test built at
+/// the current schema and then marked older
+fn add_lowered_peaks(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('origin_routes')
+                        WHERE name = 'lowered_peak_mib')",
+        [],
+        |row| row.get(0),
+    )?;
+    if present {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE origin_routes ADD COLUMN {ROUTE_LOWERED_PEAK};"
+    ))
 }
 
 /// A route the release loop polls each second: held, and waiting for its
@@ -532,6 +552,12 @@ CREATE INDEX thread_reports_open ON thread_reports (stage)
 /// held until the memory gate admits it, and its task is a claim while it runs
 const ROUTE_MEM_PEAK: &str =
     "mem_peak_mib INTEGER CHECK (mem_peak_mib IS NULL OR mem_peak_mib > 0)";
+
+/// The peak, in MiB, a task's owner lowered `mem_peak_mib` to with `task
+/// peak`; admission and the task's claim use it in place of the submitted
+/// peak, which stays for comparing submit retries. Only ever lower
+const ROUTE_LOWERED_PEAK: &str = "lowered_peak_mib INTEGER CHECK (lowered_peak_mib IS NULL \
+     OR (lowered_peak_mib > 0 AND lowered_peak_mib < mem_peak_mib))";
 
 /// Memory admission level of a task with `mem_peak`, as `Priority::rank`:
 /// higher levels are admitted first, then submit order. Routes saved before
@@ -830,6 +856,7 @@ fn schema() -> String {
         .replace("{ROUTE_COALESCE_KEY}", ROUTE_COALESCE_KEY)
         .replace("{ROUTE_MEM_PEAK}", ROUTE_MEM_PEAK)
         .replace("{ROUTE_PRIORITY}", ROUTE_PRIORITY)
+        .replace("{ROUTE_LOWERED_PEAK}", ROUTE_LOWERED_PEAK)
         .replace("{TASK_MEMORY_REVIEW}", TASK_MEMORY_REVIEW)
         .replace("{ROUTE_COALESCE_INDEX}", ROUTE_COALESCE_INDEX)
         .replace("{CHAIN_TABLES}", CHAIN_TABLES)
@@ -966,7 +993,8 @@ CREATE TABLE origin_routes (
     {ROUTE_WAIT_FOR_MACHINE},
     {ROUTE_COALESCE_KEY},
     {ROUTE_MEM_PEAK},
-    {ROUTE_PRIORITY}
+    {ROUTE_PRIORITY},
+    {ROUTE_LOWERED_PEAK}
 );
 {ROUTE_COALESCE_INDEX}
 
@@ -1317,6 +1345,7 @@ mod tests {
         let v1 = schema()
             .replace(&super::poll_indexes(), "")
             .replace(&format!(",\n    {}", super::ROUTE_MEM_PEAK), "")
+            .replace(&format!(",\n    {}", super::ROUTE_LOWERED_PEAK), "")
             .replace(&format!(",\n    {}", super::ROUTE_PRIORITY), "")
             .replace(&format!(",\n    {}", super::TASK_MEMORY_REVIEW), "")
             .replace(&format!(",\n    {}", super::REPORT_WAITING_ON), "")
@@ -1444,6 +1473,7 @@ mod tests {
              ALTER TABLE executor_event_receipts DROP COLUMN acknowledged_at;
              ALTER TABLE origin_event_receipts DROP COLUMN settled_at;
              DROP TABLE thread_reports; DROP TABLE thread_lineage;
+             ALTER TABLE origin_routes DROP COLUMN lowered_peak_mib;
              ALTER TABLE origin_routes DROP COLUMN priority;
              ALTER TABLE origin_routes DROP COLUMN mem_peak_mib;
              DROP TABLE sleep_holds;

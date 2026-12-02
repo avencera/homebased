@@ -330,7 +330,7 @@ and `SERVICE_EXITED`.
 | --- | --- |
 | `TASK_REPORTED` | Worker sent an interim report. The process is still running. |
 | `TASK_CHECK_DUE` | No output for the full inactivity timeout. The child is still live. |
-| `TASK_MEMORY_REVIEW` | For ten minutes, the part of this running task's `mem_peak` it has not allocated alone kept the first task waiting for memory from starting. Sent once per task. The child is still live and keeps its peak. |
+| `TASK_MEMORY_REVIEW` | For ten minutes, the part of this running task's `mem_peak` it has not allocated alone kept the first task waiting for memory from starting. Sent once per task. The child is still live and keeps its peak until its owner lowers it with `task peak`. |
 | `TASK_WAITING` | An agent worker submitted long tasks or GPU queue jobs, reported `waiting` on them, and exited. Homebased continues the work in a new run, `continuation`, once every task and job in `waiting_on` ends. |
 | `TASK_SUCCEEDED` | Exit 0 and last report was `succeeded`, or exit 0 with no report from a task, a container, or an agent without the report trailer. |
 | `TASK_BLOCKED` | Last report was `blocked`. The process has exited. Answer and submit a new spec. There is no resume. |

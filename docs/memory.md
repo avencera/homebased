@@ -1,6 +1,14 @@
 # Wait for host memory
 
-Set `mem_peak` to the most host memory, in GiB, that a task will hold, or pass
+Waiting for memory is opt-in. Work without a peak starts at once, and on a
+machine that runs out of memory the kernel kills a task (see the end of this
+page), which costs that task's progress. Most work, such as builds, tests,
+watchers, and short commands, is cheap to rerun, so it takes that risk rather
+than wait.
+
+Opt in when an out-of-memory kill would waste a lot of time, such as a
+long ML or indexing run, or two large jobs that must not run together: set
+`mem_peak` to the most host memory, in GiB, that the task will hold, or pass
 `task run --mem-peak 17`. The daemon holds the task until memory in use plus
 this peak fits under the machine's memory bar, 40 GiB by default. GPU queue
 jobs take the same field and `resource job submit --mem-peak`.
@@ -31,8 +39,7 @@ the job, and `--json` gives it under `memory_holds` by job id, with `peak` in Gi
 and `held` in bytes. When the job ahead frees the whole peak, it prints `holds its 28.0G peak from tasks once the
 job ahead of it ends`. A job ahead of it without `mem_peak` frees an unknown amount,
 so the whole peak is held. Work without `mem_peak` starts as before and is
-counted only through memory in use; set `require_peak` (below) on a machine
-whose GPU jobs must not lose memory to undeclared tasks.
+counted only through memory in use.
 
 A task's `priority` is `high`, `medium` (the default), or `low`, set with
 `task run --priority` or `priority` in the spec, and needs `mem_peak`. Change
@@ -45,29 +52,48 @@ homebased --json task priority <task-id> high
 A task that already started keeps the room it was granted; priority only
 orders tasks that still wait, and never puts a task ahead of a GPU job.
 
-A consumer that needs a large peak only once its producer has output should
-not hold that room while the producer waits for memory itself. Submit a small
-gate task, such as `--mem-peak 0.1`, that waits for the producer's first output,
-and submit the consumer `--after` the gate:
+## Lower a peak
+
+The owner of a task that waits for memory or runs can lower its peak in place,
+on the machine that accepted the submit:
 
 ```sh
-gate="$(homebased --quiet task run --mem-peak 0.1 -- ./wait-for-first-output.sh)"
+homebased --json task peak <task-id> 4
+```
+
+The task keeps running, and its claim drops at once to the new peak, or to
+what it already holds if that is more; waiting work gets the difference. A peak only goes down: the room it gave back may already be granted,
+so raising it again could overcommit the bar. The same peak again is no change.
+`task show` and `task list` give the lowered peak as `mem_peak`. The submitted
+peak stays part of the request identity, so a submit retry still sends it.
+Lower a peak only when no later phase, such as a join or a final write, needs
+the room; a task that then outgrows it is not stopped, and the bar no longer
+covers it.
+
+## Producers and consumers
+
+A consumer that needs a large peak only once its producer has output should
+not hold that room while the producer waits for memory itself. Submit a gate
+task without a peak, which starts at once and holds no room, that waits for
+the producer's first output, and submit the consumer `--after` the gate:
+
+```sh
+gate="$(homebased --quiet task run -- ./wait-for-first-output.sh)"
 homebased task run --mem-peak 33 --after "$gate" -- ./consume.sh
 ```
 
-The gate's room counts against the producer's, so leave room for both peaks,
-and submit the gate after the producer at no higher a level: a GPU queue job is
-admitted before any task, and a task producer then goes first in submit order.
 The producer keeps its claim while the consumer runs, so their peaks must fit
 under the bar together. When they cannot, submit the consumer `--after` the
-producer, so it starts once the producer ends.
+producer, so it starts once the producer succeeds.
 
 Declare the most the work will hold, measured from a comparable run and
 including every child process and the largest phase, plus about 10%. A memory
 cap the command enforces on itself is an upper bound, not a peak: a task that
 caps itself at 28G but holds 3.5G still keeps the other 24.5G from every task
 behind it for as long as it runs. A started task keeps its whole peak until it
-ends, since a later phase, such as a join after a light load, may need it.
+ends or its owner lowers it, since a later phase, such as a join after a light
+load, may need it. With no comparable run, declare your best estimate, and
+lower it with `task peak` once the run shows its high water.
 
 When the part of one running task's peak that it has not allocated is, alone,
 what keeps the first task waiting for memory from starting, and that lasts ten
@@ -75,10 +101,9 @@ minutes, the running task's thread gets one `TASK_MEMORY_REVIEW`. Its
 `memory_review` gives the task's `mem_peak`, the bytes its process tree held
 (`held_bytes`), the waiting task and its peak, and how long the wait has lasted
 (`blocked_secs`). It is an alert, so it wakes a thread sleeping with `wait
---long`, and it changes nothing: the owner keeps the task when a later phase
-needs the room, or cancels it and resubmits with a smaller peak. Cancelling it
-also cancels work submitted `--after` it, and the replacement has a new id, so
-resubmit that work `--after` the replacement. GPU queue job
+--long`, and it changes nothing by itself: the owner keeps the peak when a
+later phase needs the room, or lowers it with `task peak`, which keeps the task
+running. GPU queue job
 runs, and tasks submitted from another machine, are not reviewed.
 
 `task show` and `task list --json` give the `mem_peak` and `priority` of every
@@ -99,16 +124,10 @@ the cgroup to read, in the daemon's config:
 [memory]
 bar_gib = 40
 # cgroup = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/homebased.service"
-# require_peak = true
 ```
 
-With `require_peak = true`, submit refuses a command task submitted here to run
-here without `mem_peak`, with `invalid_spec` at `/mem_peak`. Agent and
-container tasks are exempt, and a task submitted with `--machine` or from
-another machine is not checked, so the rule keeps local scripts honest rather
-than closing every path. Give a task that only waits `--mem-peak 0.1
---priority high`: a waiting task keeps its room, so at medium a watcher would
-queue behind any larger task waiting ahead of it.
+The `require_peak` setting is gone, since waiting for memory is opt-in. A
+config that still sets it fails to load, so delete the line before updating.
 
 Each task's command runs with an OOM score 300 above the daemon's, up to the
 kernel's maximum, so when the cgroup reaches its cap the kernel prefers to kill

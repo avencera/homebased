@@ -840,6 +840,12 @@ pub(crate) enum StoreMsg {
         priority: crate::queue::Priority,
         reply: RpcReplyPort<Result<crate::store::PriorityChange, AppError>>,
     },
+    /// Lower the peak a held or started task waits for or holds
+    LowerPeak {
+        task: TaskId,
+        peak: crate::memory::MemPeak,
+        reply: RpcReplyPort<Result<crate::store::PeakChange, AppError>>,
+    },
     /// Read local tasks submitted with dependencies whose rows still wait for a worker
     UnstartedDependentTasks {
         reply: RpcReplyPort<Result<Vec<TaskId>, AppError>>,
@@ -1618,6 +1624,9 @@ impl Actor for StoreActor {
                 priority,
                 reply,
             } => send_reply(reply, state.set_held_priority(task, priority)),
+            StoreMsg::LowerPeak { task, peak, reply } => {
+                send_reply(reply, state.lower_peak(task, peak));
+            }
             StoreMsg::UnstartedDependentTasks { reply } => {
                 send_reply(reply, state.unstarted_dependent_tasks());
             }

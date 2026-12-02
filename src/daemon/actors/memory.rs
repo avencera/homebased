@@ -36,7 +36,6 @@ use crate::memory::{
     Claim, ClaimOwner, Gauge, Gib, MemPeak, MemoryHold, MemoryReview, MemoryWait, Residence, Room,
 };
 use crate::queue::JobId;
-use crate::spec::{NormalizedSpec, NormalizedWorkload};
 
 pub(crate) const MEMORY_NAME: &str = "homebased.memory";
 
@@ -56,14 +55,12 @@ const REVIEW_AFTER: Duration = Duration::from_secs(10 * 60);
 /// without waiting minutes
 const REVIEW_SECS_ENV: &str = "HOMEBASED_TEST_MEMORY_REVIEW_SECS";
 
-/// The bar, the gauge, whether command tasks must declare a peak, and how
-/// long a running task may keep the first waiting task out before its owner
+/// The bar, the gauge, and how long a running task may keep the first waiting task out before its owner
 /// reviews its peak, fixed for the daemon's life
 #[derive(Debug, Clone)]
 pub(crate) struct MemoryLimits {
     bar: u64,
     gauge: Gauge,
-    require_peak: bool,
     review_after: Duration,
 }
 
@@ -73,35 +70,11 @@ impl MemoryLimits {
         Self {
             bar: config.bar,
             gauge: Gauge::new(config.cgroup.clone()),
-            require_peak: config.require_peak,
             review_after: std::env::var(REVIEW_SECS_ENV)
                 .ok()
                 .and_then(|seconds| seconds.trim().parse().ok())
                 .map_or(REVIEW_AFTER, Duration::from_secs),
         }
-    }
-
-    /// Refuse a command task that would run here without a peak, when this
-    /// machine requires one
-    ///
-    /// A task with `machine` cannot carry a peak, since this gate measures
-    /// only this machine, so it is not checked; agents and containers are
-    /// exempt, as `memory.require_peak` explains
-    pub(crate) fn check_undeclared(&self, spec: &NormalizedSpec) -> Result<(), AppError> {
-        if !self.require_peak
-            || spec.machine.is_some()
-            || !matches!(spec.workload, NormalizedWorkload::Task(_))
-        {
-            return Ok(());
-        }
-        Err(AppError::InvalidSpec {
-            pointer: "/mem_peak".into(),
-            value: serde_json::Value::Null,
-            message: "this machine requires mem_peak on command tasks ([memory] require_peak): \
-                      pass --mem-peak <GiB> with the task's peak host memory plus about 10%, \
-                      or 0.1 with --priority high for a task that only waits"
-                .into(),
-        })
     }
 
     /// Refuse a peak this machine can never admit
@@ -624,7 +597,6 @@ mod tests {
                 limits: MemoryLimits {
                     bar: 10 * GIB,
                     gauge: Gauge::new(Some(cgroup)),
-                    require_peak: false,
                     review_after: REVIEW_AFTER,
                 },
                 store,

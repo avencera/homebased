@@ -35,7 +35,7 @@ use crate::files::{
 use crate::invocation::{ManagedEnvironmentPreview, StdinPolicy, invocation_from_normalized};
 use crate::machine_wait::MachineWait;
 use crate::spec::{self, GpuAccess, NormalizedSpec, NormalizedWorkload};
-use crate::store::{CancelResult, PriorityChange};
+use crate::store::{CancelResult, PeakChange, PriorityChange};
 use crate::submission::{ExecutorIdentity, ReleaseTerms, RequestId};
 
 impl IntoResponse for AppError {
@@ -82,6 +82,7 @@ pub fn write_routes() -> Router<AppState> {
         .route("/v1/tasks", post(submit))
         .route("/v1/tasks/dry-run", post(dry_run))
         .route("/v1/tasks/{id}/priority", post(set_priority))
+        .route("/v1/tasks/{id}/peak", post(lower_peak))
 }
 
 /// Task controls that only stop work. The dashboard serves them behind its
@@ -431,11 +432,8 @@ async fn dry_run(
     })
     .await?
     .is_some();
-    if !accepted {
-        match body.mem_peak {
-            Some(peak) => state.memory_limits.check_peak(peak)?,
-            None => state.memory_limits.check_undeclared(&body.spec)?,
-        }
+    if !accepted && let Some(peak) = body.mem_peak {
+        state.memory_limits.check_peak(peak)?;
     }
     let spec = body.spec;
     let mut response = if spec.machine.is_some() {
@@ -784,6 +782,50 @@ async fn set_priority(
         }),
         PriorityChange::NotWaiting => Err(AppError::Usage {
             message: format!("task {id} no longer waits for memory, so its priority cannot change"),
+        }),
+    }
+}
+
+/// Body of `POST /v1/tasks/{id}/peak`
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeakBody {
+    mem_peak: crate::memory::MemPeak,
+}
+
+/// Lower the peak a held or running task waits for or holds
+///
+/// The memory actor reads claims on each pass, so the room it gives back
+/// reaches waiting work without waking anything
+async fn lower_peak(
+    State(state): State<AppState>,
+    Path(id): Path<TaskId>,
+    req: Request,
+) -> Result<Json<Value>, AppError> {
+    let value = json_body(req, &state).await?;
+    let body: PeakBody =
+        serde_path_to_error::deserialize(&value).map_err(|err| invalid_at(&value, "", &err))?;
+    let peak = body.mem_peak;
+    let change = call(&state.store, |reply| StoreMsg::LowerPeak {
+        task: id,
+        peak,
+        reply,
+    })
+    .await?;
+    match change {
+        PeakChange::Lowered => Ok(Json(json!({ "id": id, "mem_peak": peak }))),
+        PeakChange::NoRoute => Err(AppError::RouteNotFound { task: id }),
+        PeakChange::NoPeak => Err(AppError::Usage {
+            message: format!("task {id} was submitted without mem_peak, so it holds no room"),
+        }),
+        PeakChange::Raise { current } => Err(AppError::Usage {
+            message: format!(
+                "task {id} has a {current} peak, and a peak only goes down, since the room \
+                 it gave back may already be promised to other work"
+            ),
+        }),
+        PeakChange::Ended => Err(AppError::Usage {
+            message: format!("task {id} has ended, so it holds no room"),
         }),
     }
 }

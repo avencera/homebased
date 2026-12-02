@@ -108,7 +108,7 @@ async fn admit_or_hold(
 ) -> Result<(TaskId, TaskStatus), AppError> {
     refuse_remote_peak(body.mem_peak, &body.spec)?;
     // a retry resolves against its saved route, held or launched, before the
-    // memory limits, so a bar or `require_peak` changed since the first
+    // memory limits, so a bar changed since the first
     // submit cannot refuse a task that was already accepted
     let request = body.request;
     if call(&state.store, |reply| StoreMsg::OriginRouteByRequest {
@@ -120,9 +120,8 @@ async fn admit_or_hold(
     {
         return launch(state, body).await;
     }
-    match body.mem_peak {
-        Some(peak) => state.memory_limits.check_peak(peak)?,
-        None => state.memory_limits.check_undeclared(&body.spec)?,
+    if let Some(peak) = body.mem_peak {
+        state.memory_limits.check_peak(peak)?;
     }
     if !body.terms().may_hold() {
         return launch(state, body).await;
@@ -593,20 +592,23 @@ async fn release_by_memory(
     unreachable: &mut HashSet<MachineId>,
     mut ready: Vec<(OriginRoute, MemPeak, Priority)>,
 ) -> Result<(), AppError> {
-    // `task priority` can change a level while this pass awaits dependency
-    // checks and remote launches, so read the levels again just before the
-    // grant; a task that left the held routes meanwhile keeps the level it
-    // had. An empty pass still goes to the memory actor, which clears stale
-    // grants and waits
+    // `task priority` and `task peak` can change a level or lower a peak while
+    // this pass awaits dependency checks and remote launches, so read both
+    // again just before the grant; a task that left the held routes meanwhile
+    // keeps what it had. An empty pass still goes to the memory actor, which
+    // clears stale grants and waits
     if !ready.is_empty() {
-        let current: HashMap<TaskId, Priority> =
+        let current: HashMap<TaskId, (Option<MemPeak>, Priority)> =
             call(&state.store, |reply| StoreMsg::HeldRoutes { reply })
                 .await?
                 .into_iter()
-                .map(|held| (held.route.task, held.priority))
+                .map(|held| (held.route.task, (held.mem_peak, held.priority)))
                 .collect();
-        for (route, _, priority) in &mut ready {
-            if let Some(level) = current.get(&route.task) {
+        for (route, peak, priority) in &mut ready {
+            if let Some((saved, level)) = current.get(&route.task) {
+                if let Some(saved) = saved {
+                    *peak = *saved;
+                }
                 *priority = *level;
             }
         }
