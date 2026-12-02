@@ -208,55 +208,9 @@ fn new_job(id: JobId, machine: MachineId, spec: Value) -> NewJob {
 
 /// Check every queue invariant against the stored rows
 fn assert_invariants(store: &Store) {
-    let conn = &store.conn;
-    let mut statement = conn
-        .prepare(
-            "SELECT machine, priority, position FROM resource_jobs
-             WHERE position IS NOT NULL ORDER BY machine, priority, position",
-        )
-        .unwrap();
-    let slots: Vec<(String, i64, i64)> = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let mut expected = 0;
-    let mut level: Option<(String, i64)> = None;
-    for (machine, priority, position) in slots {
-        let key = Some((machine, priority));
-        if key != level {
-            level = key;
-            expected = 0;
-        }
-        expected += 1;
-        assert_eq!(position, expected, "slots of {level:?} are dense");
+    if let Err(message) = store.check_queue_invariants() {
+        panic!("{message}");
     }
-
-    // a job is active exactly when it owns a launching, executing, or stopping run
-    let mismatched: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM resource_jobs j
-             LEFT JOIN resources r ON r.run_job = j.id
-                AND r.run_phase IN ('launching', 'executing', 'stopping')
-             WHERE (j.state = 'active') != (r.id IS NOT NULL)
-                OR (j.state = 'active' AND j.active_resource != r.id)",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(mismatched, 0, "active jobs match their runs");
-
-    // each run's task belongs to the run's job and number
-    let foreign_runs: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM resources r JOIN tasks t ON t.id = r.run_task
-             WHERE t.resource_job_id IS NOT r.run_job OR t.run_number IS NOT r.run_number
-                OR t.step_index IS NOT r.run_step",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(foreign_runs, 0, "run tasks match their active runs");
 }
 
 #[test]
@@ -2356,9 +2310,10 @@ async fn notice_ends_during_callback_preparation() {
     });
     // the first exact-notice response is true before callback preparation starts
     check().unwrap();
-    let (store_actor, store_handle) = Actor::spawn(None, StoreActor, f._dir.path().join("db"))
-        .await
-        .unwrap();
+    let (store_actor, store_handle) =
+        Actor::spawn(None, StoreActor, f._dir.path().join("db").into())
+            .await
+            .unwrap();
     let (callback, callback_handle) = Actor::spawn(
         None,
         CallbackActor,
@@ -2545,7 +2500,7 @@ async fn sleeping_thread_wakes_for_job_alerts_and_the_final_event_only() {
         serde_json::from_value(event).unwrap()
     })
     .collect();
-    let (store, store_handle) = Actor::spawn(None, StoreActor, f._dir.path().join("db"))
+    let (store, store_handle) = Actor::spawn(None, StoreActor, f._dir.path().join("db").into())
         .await
         .unwrap();
     let waiters = WaiterRegistry::spawn(None).await.unwrap();

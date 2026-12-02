@@ -1,23 +1,19 @@
 //! One machine queue: reconcile stored runs, schedule work, and drive cleanup
 
 use std::collections::{BTreeSet, HashMap};
+use std::marker::PhantomData;
+use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use nix::unistd::Pid;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::task::AbortHandle;
 
-use crate::cleanup::{self, CleanupTiming, GroupOutcome, SweepOutcome};
+use crate::clock::Clock;
 use crate::daemon::actors::memory::{Grant, JobMemory, MemoryMsg};
-use crate::daemon::actors::supervisor::SupervisorMsg;
-use crate::daemon::actors::task::stop_run_task;
 use crate::daemon::actors::{StoreMsg, call};
 use crate::daemon::ci_gauge::{checkout_root, read_gauge};
-use crate::domain::{
-    ProcessGroupExitEvidence, ProcessStatus, TaskId, TaskRow, TaskWorkload, WorkExitEvidence,
-    Workload,
-};
+use crate::domain::{ProcessStatus, TaskId, TaskWorkload, Workload};
 use crate::envrc::EnvrcPolicy;
 use crate::error::AppError;
 use crate::home::Home;
@@ -32,6 +28,10 @@ use crate::queue::{
 };
 use crate::store::queue::JobRecord;
 use crate::store::queue::ci::CheckoutRun;
+
+mod processes;
+
+pub(crate) use processes::{RunProcesses, Supervised};
 
 /// A reserved worker has this long to claim its task before the launch is abandoned
 pub(crate) const LAUNCH_CONFIRMATION_BOUND: Duration = Duration::from_secs(10);
@@ -52,19 +52,25 @@ pub(crate) enum QueueMsg {
     },
 }
 
-/// The machine-local queue actor
-pub(crate) struct QueueActor;
+/// The machine-local queue actor, over the worker processes `P`
+pub(crate) struct QueueActor<P>(PhantomData<fn() -> P>);
+
+impl<P> QueueActor<P> {
+    pub(crate) fn new() -> Self {
+        Self(PhantomData)
+    }
+}
 
 /// Fixed actor dependencies
-pub(crate) struct QueueArgs {
+pub(crate) struct QueueArgs<P> {
     /// State directory of this daemon
     pub home: Home,
     /// Authority that owns the queue
     pub machine: MachineId,
     /// Owner of the daemon store connection
     pub store: ActorRef<StoreMsg>,
-    /// Worker launch and watch owner
-    pub supervisor: ActorRef<SupervisorMsg>,
+    /// Starts, watches, signals and sweeps run workers
+    pub processes: Arc<P>,
     /// Blocked notice settings from config.toml
     pub thresholds: NoticeThresholds,
     /// CI admission and checkout settings from config.toml
@@ -73,17 +79,19 @@ pub(crate) struct QueueArgs {
     pub commits: crate::queue::ci::CommitOrigin,
     /// Owner of host memory admission, shared with the task release loop
     pub memory: ActorRef<MemoryMsg>,
+    /// The daemon's clock; only simulation tests pass another
+    pub clock: Clock,
 }
 
 /// Only timers and cleanup handles are transient; all domain state is in the store
-pub(crate) struct QueueState {
-    args: QueueArgs,
+pub(crate) struct QueueState<P> {
+    args: QueueArgs<P>,
     timer: AbortHandle,
     notice: Option<AbortHandle>,
     cleanups: HashMap<TaskId, AbortHandle>,
 }
 
-impl Drop for QueueState {
+impl<P> Drop for QueueState<P> {
     fn drop(&mut self) {
         self.timer.abort();
         if let Some(timer) = self.notice.take() {
@@ -95,16 +103,16 @@ impl Drop for QueueState {
     }
 }
 
-impl Actor for QueueActor {
+impl<P: RunProcesses> Actor for QueueActor<P> {
     type Msg = QueueMsg;
-    type State = QueueState;
-    type Arguments = QueueArgs;
+    type State = QueueState<P>;
+    type Arguments = QueueArgs<P>;
 
     async fn pre_start(
         &self,
         myself: ActorRef<QueueMsg>,
-        args: QueueArgs,
-    ) -> Result<QueueState, ActorProcessingErr> {
+        args: QueueArgs<P>,
+    ) -> Result<QueueState<P>, ActorProcessingErr> {
         args.store.cast(StoreMsg::WatchQueue {
             queue: myself.clone(),
         })?;
@@ -123,7 +131,7 @@ impl Actor for QueueActor {
         &self,
         myself: ActorRef<QueueMsg>,
         message: QueueMsg,
-        state: &mut QueueState,
+        state: &mut QueueState<P>,
     ) -> Result<(), ActorProcessingErr> {
         state.timer.abort();
         if let QueueMsg::CleanupFinished {
@@ -158,7 +166,10 @@ impl Actor for QueueActor {
     }
 }
 
-async fn reconcile(myself: &ActorRef<QueueMsg>, state: &mut QueueState) -> Result<(), AppError> {
+async fn reconcile<P: RunProcesses>(
+    myself: &ActorRef<QueueMsg>,
+    state: &mut QueueState<P>,
+) -> Result<(), AppError> {
     let args = &state.args;
     let resources = call(&args.store, |reply| StoreMsg::QueueResources {
         machine: args.machine,
@@ -172,7 +183,7 @@ async fn reconcile(myself: &ActorRef<QueueMsg>, state: &mut QueueState) -> Resul
     let args = &state.args;
     let mut snapshot = call(&args.store, |reply| StoreMsg::QueueSnapshot {
         machine: args.machine,
-        now: Utc::now(),
+        now: args.clock.now(),
         thresholds: args.thresholds,
         reply,
     })
@@ -224,7 +235,7 @@ async fn reconcile(myself: &ActorRef<QueueMsg>, state: &mut QueueState) -> Resul
     if let Some(stop) = decisions.preemption {
         let committed = call(&args.store, |reply| StoreMsg::QueueStop {
             stop,
-            now: Utc::now(),
+            now: args.clock.now(),
             reply,
         })
         .await?;
@@ -261,12 +272,12 @@ async fn reconcile(myself: &ActorRef<QueueMsg>, state: &mut QueueState) -> Resul
                 machine: args.machine,
                 episode,
                 thresholds: args.thresholds,
-                now: Utc::now(),
+                now: args.clock.now(),
                 reply,
             })
             .await?;
         } else {
-            let wait = (head.due_at - Utc::now())
+            let wait = (head.due_at - args.clock.now())
                 .to_std()
                 .unwrap_or(Duration::ZERO);
             state.notice = Some(
@@ -292,10 +303,10 @@ async fn reconcile(myself: &ActorRef<QueueMsg>, state: &mut QueueState) -> Resul
 /// jobs. A pool starts at most its room, which a capacity cut lowers while
 /// retired slots still finish their runs. CI jobs only `wait`, so `decide`
 /// never asks to preempt one, and CI jobs have no blocked notices
-async fn schedule_ci(args: &QueueArgs) -> Result<(), AppError> {
+async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<(), AppError> {
     let expired = call(&args.store, |reply| StoreMsg::CiExpire {
         machine: args.machine,
-        now: Utc::now(),
+        now: args.clock.now(),
         reply,
     })
     .await?;
@@ -308,7 +319,7 @@ async fn schedule_ci(args: &QueueArgs) -> Result<(), AppError> {
 
     let pools = call(&args.store, |reply| StoreMsg::CiPools {
         machine: args.machine,
-        now: Utc::now(),
+        now: args.clock.now(),
         reply,
     })
     .await?;
@@ -345,9 +356,9 @@ async fn schedule_ci(args: &QueueArgs) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn reconcile_run(
+async fn reconcile_run<P: RunProcesses>(
     myself: &ActorRef<QueueMsg>,
-    state: &mut QueueState,
+    state: &mut QueueState<P>,
     run: ActiveRun,
 ) -> Result<(), AppError> {
     let args = &state.args;
@@ -361,7 +372,7 @@ async fn reconcile_run(
             .ok_or(AppError::TaskNotFound { id: run.task })?;
             if row.status() == ProcessStatus::Running {
                 observe_run(args, run.task).await?;
-            } else if (Utc::now() - reserved_at)
+            } else if (args.clock.now() - reserved_at)
                 .to_std()
                 .unwrap_or(Duration::ZERO)
                 >= LAUNCH_CONFIRMATION_BOUND
@@ -387,15 +398,15 @@ async fn reconcile_run(
     Ok(())
 }
 
-async fn observe_run(args: &QueueArgs, task: TaskId) -> Result<(), AppError> {
-    call(&args.supervisor, |reply| SupervisorMsg::ObserveQueueRun {
-        task,
-        reply,
-    })
-    .await
+async fn observe_run<P: RunProcesses>(args: &QueueArgs<P>, task: TaskId) -> Result<(), AppError> {
+    args.processes.observe(task).await
 }
 
-async fn enact_stop(args: &QueueArgs, task: TaskId, cause: StopCause) -> Result<(), AppError> {
+async fn enact_stop<P: RunProcesses>(
+    args: &QueueArgs<P>,
+    task: TaskId,
+    cause: StopCause,
+) -> Result<(), AppError> {
     if cause != StopCause::Yield {
         let row = call(&args.store, |reply| StoreMsg::GetTask { id: task, reply })
             .await?
@@ -403,7 +414,12 @@ async fn enact_stop(args: &QueueArgs, task: TaskId, cause: StopCause) -> Result<
         // the worker polls its durable marker; repeated recovery scans must not
         // send another signal or reset the stop time after the first request
         if row.cancel_requested_at.is_none() && !row.state.is_terminal() {
-            stop_run_task(&args.store, task).await?;
+            let result = call(&args.store, |reply| StoreMsg::QueueSignalStop {
+                id: task,
+                reply,
+            })
+            .await?;
+            args.processes.signal_stop(task, &result);
         }
         return Ok(());
     }
@@ -413,12 +429,16 @@ async fn enact_stop(args: &QueueArgs, task: TaskId, cause: StopCause) -> Result<
     })
     .await?
     {
-        checkpoint.request_yield(&args.home)?;
+        args.processes.request_yield(&checkpoint)?;
     }
     Ok(())
 }
 
-async fn launch_job(args: &QueueArgs, job: JobId, resource: ResourceId) -> Result<(), AppError> {
+async fn launch_job<P: RunProcesses>(
+    args: &QueueArgs<P>,
+    job: JobId,
+    resource: ResourceId,
+) -> Result<(), AppError> {
     let record = call(&args.store, |reply| StoreMsg::QueueJob { id: job, reply })
         .await?
         .ok_or_else(|| AppError::Internal {
@@ -446,7 +466,7 @@ async fn launch_job(args: &QueueArgs, job: JobId, resource: ResourceId) -> Resul
                 resource,
                 task,
                 message: error.to_string(),
-                now: Utc::now(),
+                now: args.clock.now(),
                 reply,
             })
             .await;
@@ -470,7 +490,7 @@ async fn launch_job(args: &QueueArgs, job: JobId, resource: ResourceId) -> Resul
                 resource,
                 task,
                 message: error.to_string(),
-                now: Utc::now(),
+                now: args.clock.now(),
                 reply,
             })
             .await;
@@ -484,7 +504,7 @@ async fn launch_job(args: &QueueArgs, job: JobId, resource: ResourceId) -> Resul
         task,
         binary,
         checkout,
-        now: Utc::now(),
+        now: args.clock.now(),
         reply,
     })
     .await?;
@@ -504,18 +524,13 @@ async fn launch_job(args: &QueueArgs, job: JobId, resource: ResourceId) -> Resul
         }
         Ok(prepared)
     });
-    call(&args.supervisor, |reply| SupervisorMsg::LaunchQueueRun {
-        task,
-        prepared,
-        reply,
-    })
-    .await
+    args.processes.launch(task, prepared).await
 }
 
 /// The checkout wrapper of a CI job with `git`, run from the slot's own
 /// clone, which `launch_job` creates once the run is reserved
-async fn checkout_run(
-    args: &QueueArgs,
+async fn checkout_run<P>(
+    args: &QueueArgs<P>,
     record: &JobRecord,
     step: &StepWorkload,
     resource: ResourceId,
@@ -583,9 +598,9 @@ fn resolve_workload_binary(
     }
 }
 
-async fn start_cleanup(
+async fn start_cleanup<P: RunProcesses>(
     myself: &ActorRef<QueueMsg>,
-    state: &mut QueueState,
+    state: &mut QueueState<P>,
     run: ActiveRun,
 ) -> Result<(), AppError> {
     let args = &state.args;
@@ -609,15 +624,9 @@ async fn start_cleanup(
     .await?;
     let myself = myself.clone();
     let task = run.task;
+    let processes = Arc::clone(&args.processes);
     let handle = tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || cleanup_run(&row, &protected))
-            .await
-            .unwrap_or_else(|error| {
-                Err(cleanup::CleanupFailure::EnumerationFailed {
-                    message: format!("cleanup thread: {error}"),
-                }
-                .into())
-            });
+        let result = processes.cleanup(row, protected).await;
         let _ = myself.cast(QueueMsg::CleanupFinished {
             resource: run.resource,
             task,
@@ -628,36 +637,6 @@ async fn start_cleanup(
     .abort_handle();
     state.cleanups.insert(task, handle);
     Ok(())
-}
-
-fn cleanup_run(row: &TaskRow, protected: &BTreeSet<Pid>) -> Result<(), CleanupFailure> {
-    if matches!(row.workload, Workload::Container(_)) {
-        return match row.work_exit_evidence() {
-            WorkExitEvidence::Unconfirmed => Err(CleanupFailure::ContainerUnconfirmed),
-            _ => Ok(()),
-        };
-    }
-    if row.status() == ProcessStatus::Lost {
-        let Some(child) = row.child else {
-            return Err(CleanupFailure::ProcessGroupUnconfirmed);
-        };
-        if let GroupOutcome::Incomplete(failure) =
-            cleanup::cleanup_lost_group(child, row.id, protected, CleanupTiming::STANDARD)
-        {
-            return Err(failure.into());
-        }
-    } else if row.process_group_exit_evidence == ProcessGroupExitEvidence::Unconfirmed {
-        return Err(CleanupFailure::ProcessGroupUnconfirmed);
-    }
-    match cleanup::sweep_marker(
-        row.id,
-        row.child.map(|child| child.start),
-        protected,
-        CleanupTiming::STANDARD,
-    ) {
-        SweepOutcome::Completed { .. } => Ok(()),
-        SweepOutcome::Incomplete(failure) => Err(failure.into()),
-    }
 }
 
 #[cfg(test)]

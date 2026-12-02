@@ -144,6 +144,7 @@ impl Store {
         seq: NonZeroU64,
         settlement: Settlement,
     ) -> Result<InboxEvent, EventError> {
+        let clock = self.clock;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -198,7 +199,7 @@ impl Store {
             params![
                 encode(&delivery)?,
                 settled,
-                fmt_time(Utc::now()),
+                fmt_time(clock.now()),
                 task.to_string(),
                 sql_seq(seq.get())?,
             ],
@@ -211,7 +212,7 @@ impl Store {
         };
         // the hold changes with the settlement, so a restart sees both or neither
         if settled && let Some(callback) = callback {
-            let now = Utc::now();
+            let now = clock.now();
             settle_task_hold(&tx, task, seq.get(), callback, &delivery, now)
                 .map_err(EventError::Storage)?;
         }
@@ -222,11 +223,7 @@ impl Store {
         {
             tx.execute(
                 "UPDATE reports SET notified_at=?1 WHERE task_id=?2 AND seq=?3",
-                params![
-                    chrono::Utc::now().to_rfc3339(),
-                    task.to_string(),
-                    report.seq
-                ],
+                params![clock.now().to_rfc3339(), task.to_string(), report.seq],
             )
             .map_err(storage)?;
         }
@@ -302,6 +299,7 @@ impl Store {
         event: &TaskEvent,
     ) -> Result<EventAcceptance, EventError> {
         validate(event)?;
+        let clock = self.clock;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -387,7 +385,7 @@ impl Store {
         } else {
             DeliveryState::NotRequired
         };
-        let accepted_at = fmt_time(Utc::now());
+        let accepted_at = fmt_time(clock.now());
         let settled_at = (!event.payload.notification_required()).then(|| accepted_at.clone());
         tx.execute(
             "INSERT INTO origin_inbox (task_id,seq,event_json,delivery_json,settled_at)
@@ -402,7 +400,7 @@ impl Store {
         )
         .map_err(storage)?;
         route.last_accepted_seq = event.seq.get();
-        route.last_updated_at = Utc::now();
+        route.last_updated_at = clock.now();
         if let Some(state) = event.payload.process_state() {
             route.last_execution_state = Some(state);
         }

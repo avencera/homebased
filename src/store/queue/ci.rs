@@ -116,7 +116,7 @@ impl Store {
                                 ResourceId::new().to_string(),
                                 machine.to_string(),
                                 name.as_str(),
-                                fmt_time(Utc::now()),
+                                fmt_time(self.now()),
                                 class.as_str(),
                                 slot.get(),
                             ],
@@ -253,7 +253,7 @@ impl Store {
     /// What `machine` offers per class: capacity, busy slots, and queued jobs
     pub fn ci_class_offers(&self, machine: MachineId) -> Result<Vec<ClassOffer>, AppError> {
         Ok(self
-            .ci_pools(machine, Utc::now())?
+            .ci_pools(machine, self.now())?
             .into_iter()
             .map(|pool| ClassOffer {
                 queued: count(

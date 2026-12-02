@@ -512,17 +512,8 @@ pub(crate) async fn cancel_task(
     Ok(result)
 }
 
-/// Signal the worker after the queue has committed a restart or user stop
-pub(crate) async fn stop_run_task(
-    store: &ActorRef<StoreMsg>,
-    id: TaskId,
-) -> Result<CancelResult, AppError> {
-    let result = call(store, |reply| StoreMsg::QueueSignalStop { id, reply }).await?;
-    signal_stop(id, &result);
-    Ok(result)
-}
-
-fn signal_stop(id: TaskId, result: &CancelResult) {
+/// SIGTERM the worker of a stop the store just committed, when it still runs
+pub(crate) fn signal_stop(id: TaskId, result: &CancelResult) {
     match result {
         CancelResult::AlreadyTerminal(_) => {}
         CancelResult::CancelledQueued(_) => {}
@@ -702,7 +693,7 @@ mod tests {
         let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
         home.ensure().unwrap();
 
-        let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path())
+        let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
             .await
             .unwrap();
 

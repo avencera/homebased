@@ -587,7 +587,7 @@ mod tests {
         fs::create_dir(&cgroup).unwrap();
         fs::write(cgroup.join("memory.current"), "0\n").unwrap();
         fs::write(cgroup.join("memory.stat"), "file 0\nshmem 0\n").unwrap();
-        let (store, _) = Actor::spawn(None, StoreActor, dir.path().join("homebased.db"))
+        let (store, _) = Actor::spawn(None, StoreActor, dir.path().join("homebased.db").into())
             .await
             .unwrap();
         let (memory, _) = Actor::spawn(

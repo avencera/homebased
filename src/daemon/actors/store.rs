@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+
+use crate::clock::Clock;
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 
 use crate::cancellation::{
@@ -1060,6 +1062,23 @@ pub(crate) enum StoreMsg {
 /// Owns `rusqlite::Connection` via `Store`
 pub(crate) struct StoreActor;
 
+/// Where the store actor opens its database, and the clock it reads
+pub(crate) struct StoreArgs {
+    /// SQLite file of this daemon
+    pub path: PathBuf,
+    /// The daemon's clock; only simulation tests pass another
+    pub clock: Clock,
+}
+
+impl From<PathBuf> for StoreArgs {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            clock: Clock::System,
+        }
+    }
+}
+
 /// Store connection and the local queue wakeup subscription
 pub(crate) struct StoreState {
     store: Store,
@@ -1082,15 +1101,15 @@ impl std::ops::DerefMut for StoreState {
 impl Actor for StoreActor {
     type Msg = StoreMsg;
     type State = StoreState;
-    type Arguments = PathBuf;
+    type Arguments = StoreArgs;
 
     async fn pre_start(
         &self,
         _myself: ActorRef<Self::Msg>,
-        db_path: Self::Arguments,
+        StoreArgs { path, clock }: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         Ok(StoreState {
-            store: Store::open(&db_path)?,
+            store: Store::open(&path)?.with_clock(clock),
             queue: None,
         })
     }
@@ -1230,9 +1249,9 @@ impl Actor for StoreActor {
                 task,
                 thread,
                 reply,
-            } => send_reply(reply, state.hold_task(task, thread, Utc::now())),
+            } => send_reply(reply, state.hold_task(task, thread, state.now())),
             StoreMsg::HoldJob { job, thread, reply } => {
-                send_reply(reply, state.hold_job(job, thread, Utc::now()))
+                send_reply(reply, state.hold_job(job, thread, state.now()))
             }
             StoreMsg::SleepHold { target, reply } => send_reply(reply, state.sleep_hold(target)),
             StoreMsg::ThreadSleeps { thread, reply } => {
@@ -1535,7 +1554,7 @@ impl Actor for StoreActor {
                 reply,
             } => send_reply(reply, state.watch_records(caller, ended)),
             StoreMsg::UpdateWatch { id, update, reply } => {
-                send_reply(reply, state.update_watch(id, update, Utc::now()));
+                send_reply(reply, state.update_watch(id, update, state.now()));
             }
             StoreMsg::PendingWatchEvents { reply } => {
                 send_reply(reply, state.pending_watch_events());
@@ -1547,7 +1566,7 @@ impl Actor for StoreActor {
                 reply,
             } => send_reply(
                 reply,
-                state.settle_watch_event(id, seq, &delivery, Utc::now()),
+                state.settle_watch_event(id, seq, &delivery, state.now()),
             ),
             StoreMsg::SettledWatchEvents { id, reply } => {
                 send_reply(reply, state.settled_watch_events(id));
@@ -1616,7 +1635,10 @@ impl Actor for StoreActor {
                 id,
                 delivery,
                 reply,
-            } => send_reply(reply, state.settle_service_event(id, &delivery, Utc::now())),
+            } => send_reply(
+                reply,
+                state.settle_service_event(id, &delivery, state.now()),
+            ),
             StoreMsg::WorkerThreads { reply } => send_reply(reply, state.worker_threads()),
             StoreMsg::HeldRoutes { reply } => send_reply(reply, state.held_routes()),
             StoreMsg::SetHeldPriority {

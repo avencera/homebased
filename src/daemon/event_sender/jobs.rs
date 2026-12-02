@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use futures_util::FutureExt;
 use ractor::ActorRef;
@@ -114,37 +116,64 @@ async fn schedule(
     Ok(())
 }
 
-async fn deliver_authority(state: &AppState, mut event: RoutedJobEvent) -> Result<(), AppError> {
-    let original = event.event.seq;
-    let job = event.event.job;
-    let mut requested = HashSet::new();
-    for _ in 0..32 {
-        let result = if event.origin == state.machine.identity.machine {
+async fn deliver_authority(state: &AppState, event: RoutedJobEvent) -> Result<(), AppError> {
+    deliver_authority_with(&state.store, event, &Fleet(state)).await
+}
+
+/// Carries a job event from its authority to its origin's inbox
+pub(crate) trait OfferJobEvent {
+    /// Offer `event` to its origin and return the origin's answer
+    fn offer(
+        &self,
+        event: &RoutedJobEvent,
+    ) -> impl std::future::Future<Output = Result<EventAcceptance, AppError>> + Send;
+}
+
+/// The daemon's own inbox for a local origin, and Fleet for a remote one
+struct Fleet<'a>(&'a AppState);
+
+impl OfferJobEvent for Fleet<'_> {
+    async fn offer(&self, event: &RoutedJobEvent) -> Result<EventAcceptance, AppError> {
+        let state = self.0;
+        if event.origin == state.machine.identity.machine {
             call(&state.store, |reply| StoreMsg::AcceptJobEvent {
                 event: Box::new(event.clone()),
                 reply,
             })
-            .await?
+            .await
         } else {
-            send_to_origin(state, &event).await?
-        };
-        match result {
+            send_to_origin(state, event).await
+        }
+    }
+}
+
+/// Offer a job's next unacknowledged event to its origin and acknowledge
+/// each event the origin accepted, catching up on the later ones it holds
+///
+/// `origin` carries one event to the origin's inbox and returns its answer.
+/// An origin behind the event names the sequence it expects, which is sent
+/// first; an answer for any other sequence fails the delivery for a retry
+pub(crate) async fn deliver_authority_with(
+    store: &ActorRef<StoreMsg>,
+    mut event: RoutedJobEvent,
+    origin: &impl OfferJobEvent,
+) -> Result<(), AppError> {
+    let original = event.event.seq;
+    let job = event.event.job;
+    let mut requested = HashSet::new();
+    for _ in 0..32 {
+        match origin.offer(&event).await? {
             EventAcceptance::Acknowledged { seq } if seq == event.event.seq => {
-                call(&state.store, |reply| StoreMsg::AckJobEvent {
-                    job,
-                    seq,
-                    reply,
-                })
-                .await?;
+                call(store, |reply| StoreMsg::AckJobEvent { job, seq, reply }).await?;
                 if seq == original {
                     return Ok(());
                 }
-                event.event = stored_event(state, job, seq + 1).await?;
+                event.event = stored_event(store, job, seq + 1).await?;
             }
             EventAcceptance::Expected { seq }
                 if seq > 0 && seq <= event.event.seq && requested.insert(seq) =>
             {
-                event.event = stored_event(state, job, seq).await?;
+                event.event = stored_event(store, job, seq).await?;
             }
             _ => {
                 return Err(AppError::Usage {
@@ -200,8 +229,12 @@ async fn send_to_origin(
     Ok(ack.result)
 }
 
-async fn stored_event(state: &AppState, job: JobId, seq: u64) -> Result<JobEvent, AppError> {
-    call(&state.store, |reply| StoreMsg::QueueEvents { job, reply })
+async fn stored_event(
+    store: &ActorRef<StoreMsg>,
+    job: JobId,
+    seq: u64,
+) -> Result<JobEvent, AppError> {
+    call(store, |reply| StoreMsg::QueueEvents { job, reply })
         .await?
         .into_iter()
         .find(|event| event.seq == seq)

@@ -8,6 +8,7 @@ pub mod child_thread;
 pub mod cleanup;
 pub mod cli;
 pub mod client;
+pub mod clock;
 pub mod config;
 pub mod container;
 pub(crate) mod curl;

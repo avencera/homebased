@@ -1,6 +1,5 @@
 //! Queue resources: GPU detection, manual registration, and lookup
 
-use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 
 use super::rows::{RESOURCE_SELECT, RawResource};
@@ -181,7 +180,7 @@ impl Store {
                     machine.to_string(),
                     resource.name.as_str(),
                     resource.device.map(i64::from),
-                    fmt_time(Utc::now()),
+                    fmt_time(self.now()),
                     origin.as_str()
                 ],
             )?;
@@ -224,7 +223,7 @@ impl Store {
                     machine.to_string(),
                     name.as_str(),
                     device.map(i64::from),
-                    fmt_time(Utc::now()),
+                    fmt_time(self.now()),
                     ResourceOrigin::Manual.as_str(),
                 ],
             )?;

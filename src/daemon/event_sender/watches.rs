@@ -12,7 +12,9 @@
 //! `caller_gone` reach only a connected wait, and settle as suppressed otherwise
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
