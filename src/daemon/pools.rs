@@ -45,6 +45,7 @@ use crate::pool::{
     DEFAULT_SETUP_TIMEOUT, MAX_SETUP_FAILURES, MAX_SETUP_TIMEOUT, MachineSetup, PoolSetup,
     SetupOutcome, SetupReport, SetupResult, read_setup_script, setup_failures,
 };
+use crate::queue::JobId;
 use crate::queue::ci::{CiSpec, SlotCapacity};
 use crate::queue::delivery::{HeldJobEnding, JobRoute};
 use crate::store::PoolInsert;
@@ -1254,16 +1255,9 @@ impl Pass<'_> {
         live: &[PoolMachine],
         reach: &PoolReach,
     ) -> Result<u32, AppError> {
-        let held = held_ci_routes(self.state, pool.name.class()).await?;
-        // a job only a machine the pool has can run waits for its slot; a
-        // new machine would idle out without it
-        let kills: Vec<Duration> = held
-            .ready
-            .iter()
-            .filter_map(|route| route.spec.ci.as_ref().map(|ci| ci.kill_after.get()))
-            .filter(|kill| reach.new_machine_can_run(*kill))
-            .collect();
-        if kills.is_empty() {
+        // checked first so an idle pool asks its machines nothing
+        let before = self.waiting_kills(pool, reach).await?;
+        if before.is_empty() {
             return Ok(0);
         }
         let slots = pool.settings.slots.get().max(1);
@@ -1277,6 +1271,21 @@ impl Pass<'_> {
             let ends_at = machine.state.lease().map(|lease| lease.hard_deadline_at);
             coming.push(ComingSlots { ends_at, free });
         }
+        // only jobs waiting on both sides of the slot reads count: placement
+        // marks a job placed before it sends it, so a job placed meanwhile
+        // drops out instead of counting both as waiting and as taking its
+        // slot, and a job that became ready meanwhile, perhaps as another
+        // ended and freed a slot already read as busy, waits one pass. The
+        // reads still see no single moment: a job placed into a slot read as
+        // free can leave another job counted against that slot for a pass,
+        // and a slot freed after its read can still start a machine
+        let kills: Vec<Duration> = self
+            .waiting_kills(pool, reach)
+            .await?
+            .into_iter()
+            .filter(|(job, _)| before.iter().any(|(earlier, _)| earlier == job))
+            .map(|(_, kill)| kill)
+            .collect();
         // a free slot on a machine that ends before a job's kill limit does
         // not take the job, so it must not stand in for a new machine
         let missing = reach.jobs_without_slot(kills, coming);
@@ -1285,6 +1294,26 @@ impl Pass<'_> {
             .max_machines
             .saturating_sub(u32::try_from(live.len()).unwrap_or(u32::MAX));
         Ok(missing.div_ceil(slots).min(room))
+    }
+
+    /// Ready jobs with no slot that a new machine could run to the end, with
+    /// their kill limits
+    async fn waiting_kills(
+        &self,
+        pool: &Pool,
+        reach: &PoolReach,
+    ) -> Result<Vec<(JobId, Duration)>, AppError> {
+        let held = held_ci_routes(self.state, pool.name.class()).await?;
+        // a job only a machine the pool has can run waits for its slot; a
+        // new machine would idle out without it
+        Ok(held
+            .ready
+            .iter()
+            .filter_map(|route| {
+                let kill = route.spec.ci.as_ref()?.kill_after.get();
+                reach.new_machine_can_run(kill).then_some((route.job, kill))
+            })
+            .collect())
     }
 
     /// Free slots of the pool's class a joined machine offers now; one that
