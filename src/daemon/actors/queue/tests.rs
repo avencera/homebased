@@ -24,6 +24,8 @@ use crate::queue::{
 use crate::store::Store;
 use crate::store::queue::{JobRecord, NewJob};
 
+mod sim;
+
 static QUEUE_DAEMON_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const WAIT: Duration = Duration::from_secs(25);
@@ -957,32 +959,13 @@ fn check_due_is_a_job_event_and_never_stops_the_run() {
     assert!(!h.store().produce_job_check_due(task).unwrap());
 }
 
+/// The real process half of a lost worker: its children are swept before the
+/// next job runs. The recovery logic around it, a cancel committed while the
+/// daemon is down and the lost worker's failed job, runs in paused time in
+/// `sim::a_cancel_while_down_and_a_lost_worker_recover`
 #[test]
-fn recovery_user_cancel_before_marker_and_lost_worker_children() {
+fn lost_worker_children_are_swept_before_the_next_job() {
     let mut h = Harness::new("30m");
-    let job = h.submit(
-        "low",
-        wait_mode(),
-        &script("while :; do sleep 0.02; done"),
-        None,
-    );
-    h.executing(job);
-    let task = h.task(job);
-    h.stop();
-    h.store()
-        .cancel_job(h.machine, OperationId::new(), job, Utc::now())
-        .unwrap();
-    assert!(
-        h.store()
-            .require_task(task)
-            .unwrap()
-            .cancel_requested_at
-            .is_none()
-    );
-    h.start();
-    h.ended(job, "cancelled");
-    assert_eq!(h.events(job), vec![JobEventKind::JobCancelled]);
-
     let pidfile = h.path("lost-children");
     let command = format!(
         "exec env HOMEBASED_CLEANUP_TEST_HELPER=group-leader HOMEBASED_CLEANUP_TEST_PIDFILE={} {} cleanup::tests::helper_process --exact --nocapture --test-threads=1",
