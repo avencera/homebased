@@ -992,12 +992,18 @@ fn task_cancel_during_yield_commits_user_cancel_before_signalling() {
         .join("ready")
         .exists()));
     let store = Store::open(&h.home.join(homebased::home::DB_NAME)).unwrap();
-    let checkpoint = store
-        .resources_on(machine(&h))
-        .unwrap()
-        .into_iter()
-        .find_map(|record| record.run.filter(|run| run.job == job))
-        .unwrap();
+    // the worker confirms the run after spawning the child that wrote ready,
+    // and a yield stops only a confirmed run
+    let executing = || {
+        store
+            .resources_on(machine(&h))
+            .unwrap()
+            .into_iter()
+            .find_map(|record| record.run.filter(|run| run.job == job))
+            .filter(|run| matches!(run.phase, RunPhase::Executing { .. }))
+    };
+    assert!(wait_until(Duration::from_secs(10), || executing().is_some()));
+    let checkpoint = executing().unwrap();
     store
         .commit_stop(
             checkpoint.resource,
