@@ -90,16 +90,21 @@ fn grep_src(path: &Path, needle: &str) -> Vec<String> {
     matches
 }
 
-/// Whether `file` is a child test module such as `foo/tests.rs`, `foo/tests/bar.rs`, or
-/// `foo/test_support.rs`, which production code only declares behind `#[cfg(test)]`
+/// Whether `file` is a child test module such as `foo/tests.rs`, `foo/tests/bar.rs`,
+/// `foo/tests/bar/baz.rs`, or `foo/test_support.rs`, which production code only declares
+/// behind `#[cfg(test)]`
 fn is_test_module_file(file: &Path) -> bool {
     let stem = file.file_stem().and_then(|s| s.to_str());
     if matches!(stem, Some("tests" | "test_support")) {
         return true;
     }
-    file.parent()
-        .and_then(Path::file_name)
-        .is_some_and(|dir| dir == "tests")
+    // relative, so a checkout under a directory named tests exempts nothing
+    let inside = file
+        .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+        .unwrap_or(file);
+    inside
+        .parent()
+        .is_some_and(|dir| dir.components().any(|part| part.as_os_str() == "tests"))
 }
 
 fn walkdir_files(root: &Path) -> Vec<PathBuf> {
