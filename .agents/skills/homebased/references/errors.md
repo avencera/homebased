@@ -117,8 +117,9 @@ Exit codes: `0` success, `1` error, `2` usage (including bad spec or `--json` wi
 | `pools_not_configured` | 2 | Run `pool` commands on the coordinator (the daemon with `[pools]`). Do not add a `[pools]` section without the user. |
 | `pool_deadline_too_close` | 2 | Lower `--kill-after` to the max named in the error, or ask user for a pool with a later `--deadline`. |
 | `commit_unavailable` | 2 | Push the commit, or fix remote/credentials on the coordinator. |
-| `submodules_unsupported` | 2 | Commit has `.gitmodules`; vendor submodules or run on Fleet CI instead. |
-| `bundle_too_large` | 2 | Shallow one-commit bundle exceeds 2 GiB. |
+| `submodules_not_requested` | 2 | Commit pins submodules; resubmit with `--submodules`, or vendor them. |
+| `too_many_submodules` | 2 | More than 64 submodule commits or nesting deeper than 8; vendor some. |
+| `bundle_too_large` | 2 | The job's shallow bundles, submodules included, exceed 2 GiB. |
 | `pool_not_found` | 3 | Check `homebased --json pool list` on the coordinator. |
 | `pool_exists` | 5 | Use the open pool, or release it first if misconfigured. |
 | `class_offered` | 5 | A Fleet machine already offers that CI class; pick another pool name. |

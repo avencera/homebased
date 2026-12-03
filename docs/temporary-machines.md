@@ -49,6 +49,8 @@ homebased pool release afv
 | `--env-file` | `NAME=value` lines on the coordinator that every run on the pool's machines gets |
 | `--spend-cap` | Most the pool's cloudlease run may spend, in US dollars, such as `25` or `12.50`. cloudlease's own per-run cap applies without it, and refuses a larger value |
 | `--job-retries` | Times a job whose machine was interrupted, such as by an AWS Spot interruption, runs again on another machine of the pool (default 2, at most 10). See [Interrupted machines](#interrupted-machines). Every pool job must then be safe to run again |
+| `--setup-script` | Script on the coordinator that each machine runs as root once it joins, before it takes a job, such as a toolchain install. See [Setup](#setup) |
+| `--setup-timeout` | Longest the setup script may run on a machine before the machine counts it failed (default 30m, at most 2h) |
 
 The pool's name is the CI class its jobs name. A job of an open pool's class is accepted even before any machine exists. Submit pool jobs on the coordinator: only it reaches pool machines, and it counts only its own waiting jobs when it asks for machines.
 
@@ -81,13 +83,14 @@ Each pass, about every 15 seconds, the coordinator:
 5. at the deadline, or after `pool release`, releases the run, fails the class's jobs submitted before the release that have not started with `JOB_FAILED` whose `held_ending` has code `pool_deadline` or `pool_released`, and marks the pool released once every machine is gone. A pool whose run cloudlease no longer has ends the same way with `run_not_found`. The pool is marked released only once cloudlease took the run's release.
 6. when it reads the run as `releasing` or `released` while the pool is open, cloudlease ended the run without the coordinator asking: at its spend cap, or by an operator's release. The pool ends the same way with code `run_ended` and a `cause`: `spend_cap` when a lease of the run was released with `spend_cap`, `released` otherwise (the run has no reason of its own). Its machines are already releasing, and each drops out of the Fleet once cloudlease confirms it gone; a job running on one ends with `machine_released`.
 
-A pool stops when cloudlease refuses a machine for good, or after three `create_failed` machines in a row. A stopped pool asks for no more machines, takes no new job, and fails its waiting jobs with `JOB_FAILED` whose `held_ending` carries the code; jobs already running finish on their machines, which then release themselves when idle, and the pool is released once they are gone. `pool release` releases a stopped pool at once.
+A pool stops when cloudlease refuses a machine for good, or after three `create_failed` machines, or three machines whose setup script failed, in a row. A stopped pool asks for no more machines, takes no new job, and fails its waiting jobs with `JOB_FAILED` whose `held_ending` carries the code; jobs already running finish on their machines, which then release themselves when idle, and the pool is released once they are gone. `pool release` releases a stopped pool at once.
 
 | Code | Why cloudlease refused |
 | --- | --- |
 | `run_ended` | The run takes no machines: its class was repriced or removed, or it hit its spend cap. A run cloudlease ended on its own releases the pool rather than stopping it (step 6 above) |
 | `spend_cap_reached` | The machine would take the run past its spend cap, or cloudlease past its hourly cap |
 | `create_failed` | The provider could not create three machines in a row |
+| `setup_failed` | The pool's [setup script](#setup) failed on three machines in a row; not cloudlease's refusal, but it stops the pool the same way |
 | others, such as `invalid_boot` or `unauthorized` | A request or configuration error to fix before a new pool |
 
 ## On the machine
@@ -96,11 +99,13 @@ The machine's boot data, written by the coordinator and passed through cloudleas
 
 1. reads `/etc/cloudlease/lease.json`, the lease and its lease-scoped token;
 2. makes its iroh key, dials the coordinator, and joins with the single-use join token from its boot data, which binds its endpoint id to its lease; it gets the pool's settings and the `--env-file` variables in the answer;
-3. writes those variables to a 0600 file in its state directory, which every task and job run on the machine gets, and offers the pool's class with `--slots` slots. The variables reach the run's process, not the daemon: a `PATH` among them applies inside the run, but the daemon finds a command's program on its own `PATH`, so name a program installed elsewhere by its full path or start it from a `--git` script;
-4. every 30 seconds (`[temporary] renew_interval`), and never less often than a quarter of the heartbeat window `lease.json` gives as `heartbeat_ttl_secs`, decides whether to renew its lease:
+3. runs the pool's [setup script](#setup), if it has one, and tells the coordinator how it ended;
+4. writes those variables, and the ones the setup script set, to a 0600 file in its state directory, which every task and job run on the machine gets, and offers the pool's class with `--slots` slots. The variables reach the run's process, not the daemon: a `PATH` among them applies inside the run, but the daemon finds a command's program on its own `PATH`, so name a program installed elsewhere by its full path or start it from a `--git` script or `/bin/sh -c`;
+5. every 30 seconds (`[temporary] renew_interval`), and never less often than a quarter of the heartbeat window `lease.json` gives as `heartbeat_ttl_secs`, decides whether to renew its lease:
 
 | On the machine | Decision |
 | --- | --- |
+| The [setup script](#setup) runs, quiet or not | renew |
 | A queued or running run wrote output within `--stall-after` | renew |
 | Jobs wait in its queue and no run holds a slot | renew |
 | Events it owes the coordinator are not delivered yet | renew |
@@ -114,15 +119,38 @@ A renewal that fails, such as with no answer or `401 unauthorized`, is tried aga
 
 On a provider that bills every started hour, phoenixNAP and Latitude.sh, an idle machine stays until about 10 minutes before its paid hour ends, as cloudlease names in each renew answer (`idle_hold_until`), instead of releasing at `--idle-limit`, and a job that arrives meanwhile uses time already paid for. A hold never starts a new paid hour or passes the pool's deadline, so it adds nothing to the run's spend. If `--idle-limit` ends later, the machine releases then. DigitalOcean and AWS bill by the second, so their machines release at `--idle-limit`.
 
+## Setup
+
+A fresh machine has only what its image and Homebased's boot install. `--setup-script` gives the pool one script that each machine runs once, before it offers the pool's class, so no job installs a toolchain again. The coordinator reads the file at each join, like the `--env-file`, and hands its text to the machine over the [link](#link), never through boot data or cloudlease; `pool create` refuses a path it cannot read, an empty file, or one over 64 KiB. Edit the file and machines that join after get the new script.
+
+The machine runs the script as root, in `temporary/setup/` of its state directory, with a `#!` line it names or else `/bin/sh`, its output in `temporary/setup/setup.log`. It gets the daemon's environment (`HOME=/root`), the pool's `--env-file` variables, and `HOMEBASED_SETUP_ENV`, a file it may append `NAME=value` lines to. Every later task and job run on the machine gets those variables, after the pool's, so a setup that installs rustup can write `PATH=/root/.cargo/bin:$PATH` there. Names may not start with `HOMEBASED_`.
+
+```sh
+#!/bin/sh
+set -eu
+apt-get update -q && apt-get install -yq build-essential clang
+curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+mkdir -p /var/cache/ci/cargo /var/cache/ci/sccache
+echo "PATH=/root/.cargo/bin:$PATH" >> "$HOMEBASED_SETUP_ENV"
+echo "CARGO_HOME=/var/cache/ci/cargo" >> "$HOMEBASED_SETUP_ENV"
+```
+
+While it runs, the machine renews its lease whether the script prints or not, since `--setup-timeout` bounds it, and the coordinator counts the machine's slots as coming for `--setup-timeout` past the join, so it does not ask for another machine meanwhile. A machine sets up once: after a script exits 0, it is not run again on that machine, even after its daemon restarts and even if the file changed since, so an edit reaches only machines that join later. A script that a restart cut short runs again from the start, so make it safe to rerun.
+
+A script that exits non-zero, runs past `--setup-timeout` (its whole process group is killed), or cannot start fails the machine's setup. The machine never offers the class, the coordinator releases it at once with reason `setup_failed`, and the pool asks for another if jobs wait. After 3 machines in a row whose setup failed, the pool stops with code `setup_failed`, and `pool show` gives the last failure's `message`, which ends with the script's last output, with each `--env-file` value of 4 characters or more replaced by `***`. `pool show` gives each joined machine's `setup` outcome too.
+
+Everything on a machine's disk lasts as long as the machine, across all its jobs: what the setup installed, a cache such as `CARGO_HOME` it pointed at, and each slot's clone with its ignored files such as `target/`. Nothing lasts past the machine. For a cache shared across machines, have the setup configure a remote one, such as sccache with a bucket, with its credentials in the `--env-file`.
+
 ## Code on the machine
 
 A pool machine holds no git credential, so it never fetches from a job's remote. A job with a commit (`ci run --git`, or `--repo` and `--commit`), including one pinned to a pool machine with `--machine`, gets it from the coordinator, public repository or private:
 
 1. At submit, the coordinator fetches the commit with `git fetch --depth=1 <remote> <commit>` into a bare mirror of the pool (`pools/<pool>/git/` in its state directory), using the coordinator daemon's own git credentials, such as its user's ssh keys or credential helper, with prompts off. The remote must give a commit by its id, as GitHub and git servers speaking protocol v2 do; unlike a Fleet machine's CI slot, the coordinator does not fall back to fetching every branch. It writes a bundle of that one commit: its tree, no history, no tags, and no other refs, to `pools/<pool>/bundles/<commit>.bundle`, with the bundle's size and sha256 beside it. Jobs on the same commit share it: since a commit id names the commit's whole content, a later job on a commit the pool already has a bundle of uses it without fetching, whatever remote it names.
-2. The submit is refused, before the job is held and before the pool asks for any machine, when the coordinator cannot get the commit (`commit_unavailable`: not pushed, wrong remote, or no credentials for it), when the commit's tree has a `.gitmodules` (`submodules_unsupported`: a machine could not fetch a private submodule), or when the bundle is over 2 GiB (`bundle_too_large`). Each exits 2.
-3. When the run starts, its checkout runs `homebased ci fetch-bundle <job>` on the machine, unless the slot's clone already has the commit. The machine's daemon downloads `GET /v1/cluster/pool/jobs/{job}/bundle` from the coordinator over the [link](#link), which serves a job's bundle only to the machine the job is placed on. The download streams to disk with no overall time limit beyond `--kill-after`; the answer must start within 60 seconds and the body must not stall for 60. The machine checks the size and sha256 and keeps one copy per commit, in `ci/bundles/` of its state directory, for all its slots.
-4. A broken, stalled, or damaged download is tried 3 times, 2 and then 4 seconds apart, each failure going to the run's log; after the third the run fails with the reason. A refusal from the coordinator, such as a bundle it no longer has, fails the run at once.
-5. The checkout records the commit as a shallow root and fetches it from the bundle, then checks it out as on any CI slot. The checkout is shallow: `git log` shows one commit and `git describe` finds no tag.
+2. With `--submodules`, it does the same for each submodule the commit pins, then theirs, as a [Fleet slot reads them](ci-queue.md#checkouts): each from its own url, a relative one resolved against the remote of the repository that pins it, into a mirror of that url, with one bundle per commit. It fetches a submodule's url under git's submodule policy, so a local path or `file://` url needs `protocol.file.allow = always` in the coordinator's git config; a url with credentials in it is refused. The job's own bundle is written last, and its sidecar names every submodule commit, which are the only other bundles the job's machine may download.
+3. The submit is refused, before the job is held and before the pool asks for any machine, when the coordinator cannot get the commit or a submodule's (`commit_unavailable`: not pushed, wrong remote, or no credentials for it), when the commit pins submodules and the job did not pass `--submodules` (`submodules_not_requested`), when it pins more than 64 submodule paths, counted at every level as a slot checks them out, or nests them more than 8 deep (`too_many_submodules`), or when its bundles together are over 2 GiB (`bundle_too_large`). Each exits 2.
+4. When the run starts, its checkout runs `homebased ci fetch-bundle <job>` on the machine, unless the slot's clone already has the commit. The machine's daemon downloads `GET /v1/cluster/pool/jobs/{job}/bundles/{commit}` from the coordinator over the [link](#link), which serves a job's bundles only to the machine the job is placed on. The download streams to disk with no overall time limit beyond `--kill-after`; the answer must start within 60 seconds and the body must not stall for 60. The machine checks the size and sha256 and keeps one copy per commit, in `ci/bundles/` of its state directory, for all its slots.
+5. A broken, stalled, or damaged download is tried 3 times, 2 and then 4 seconds apart, each failure going to the run's log; after the third the run fails with the reason. A refusal from the coordinator, such as a bundle it no longer has, fails the run at once.
+6. The checkout records the commit as a shallow root and fetches it from the bundle, then checks it out as on any CI slot. With `--submodules`, `homebased ci submodules` then checks out each submodule the same way, from its bundle, in the layout `git submodule update --init --recursive` makes. The checkout is shallow: `git log` shows one commit and `git describe` finds no tag, in the submodules too.
 
 When the pool is released, the coordinator removes its mirrors and bundles.
 
@@ -171,7 +199,7 @@ So every job on a pool with `--job-retries` above 0 must be safe to run again: w
 
 ## Secrets
 
-Boot data is readable by anything on the machine through the provider's metadata service, so it carries no secret beyond the single-use join token and the lease token, which can only renew or release its own lease. The coordinator's endpoint id and addresses in it are public. Upload tokens and other secrets go in the pool's `--env-file` on the coordinator, which reads it at each join and hands the values to the machine over the link. No git credential reaches the machine: the coordinator fetches each job's commit and sends it as a bundle (see [Code on the machine](#code-on-the-machine)).
+Boot data is readable by anything on the machine through the provider's metadata service, so it carries no secret beyond the single-use join token and the lease token, which can only renew or release its own lease. The coordinator's endpoint id and addresses in it are public. Upload tokens and other secrets go in the pool's `--env-file` on the coordinator, which reads it at each join and hands the values to the machine over the link. No git credential reaches the machine: the coordinator fetches each job's commit, and its submodules', and sends them as bundles (see [Code on the machine](#code-on-the-machine)). With `--submodules`, whatever the coordinator's credentials reach and a commit's `.gitmodules` names goes to the machine, as with `git submodule update` on any CI runner, so ask for submodules only on commits whose `.gitmodules` you trust. The setup script travels the same way as the `--env-file`, over the link at join.
 
 ## Link
 
@@ -215,8 +243,8 @@ The machine calls, with its lease token, `POST /v1/leases/{lease}/renew` and `PO
 
 ## Not covered
 
-- Prebuilt images. Each machine downloads Homebased at boot, about a minute.
-- Unpushed commits and submodules. The coordinator fetches a job's commit from its remote, so the commit must be pushed there, and a commit with submodules is refused.
+- Prebuilt images. Each machine downloads Homebased at boot, about a minute, and a [setup script](#setup) installs the rest. Images are cloudlease's class configuration.
+- Unpushed commits. The coordinator fetches a job's commit, and its submodules', from their remotes, so each must be pushed there.
 - Jobs that need git history on the machine. The checkout holds the job's commit alone.
 - Plain tasks sent to a pool machine with `task run --machine <name>` run there, and their runs keep the machine alive, but the coordinator does not end them when the machine is gone. Use pool jobs.
 - Draining a pool gently by hand. `pool release` releases every machine at once; let the jobs finish first, then release. Only a pool that cloudlease stopped lets its running jobs finish.

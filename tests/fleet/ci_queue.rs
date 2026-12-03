@@ -366,3 +366,137 @@ fn ci_git_jobs_run_the_commit_in_the_slot_clone() {
     assert_eq!(wait_final(&a, again).event, JobEventKind::JobSucceeded);
     assert_eq!(fs::read_to_string(&out).unwrap(), "first\n");
 }
+
+#[test]
+fn ci_submodules_check_out_on_a_fleet_slot_from_their_own_remotes() {
+    let a = ci_daemon("ci-submodules");
+    let thread = thread(&a);
+    capacity(&a, thread, "rust", 1, None);
+    let git = |dir: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let lib = a.user_home.join("lib");
+    fs::create_dir_all(&lib).unwrap();
+    git(&lib, &["init", "-q"]);
+    fs::write(lib.join("version"), "v1\n").unwrap();
+    git(&lib, &["add", "."]);
+    git(&lib, &["commit", "-qm", "v1"]);
+    let v1 = git(&lib, &["rev-parse", "HEAD"]);
+    fs::write(lib.join("version"), "v2\n").unwrap();
+    git(&lib, &["commit", "-qam", "v2"]);
+    let v2 = git(&lib, &["rev-parse", "HEAD"]);
+
+    // the app pins lib by a url relative to its own remote
+    let app = a.user_home.join("app");
+    fs::create_dir_all(app.join("third_party/lib")).unwrap();
+    git(&app, &["init", "-q"]);
+    fs::write(
+        app.join(".gitmodules"),
+        "[submodule \"lib\"]\n\tpath = third_party/lib\n\turl = ../lib\n",
+    )
+    .unwrap();
+    let pin = |commit: &str| {
+        let info = format!("160000,{commit},third_party/lib");
+        git(&app, &["update-index", "--add", "--cacheinfo", &info]);
+        git(&app, &["add", ".gitmodules"]);
+        git(&app, &["commit", "-qm", commit]);
+        git(&app, &["rev-parse", "HEAD"])
+    };
+    let at_v1 = pin(&v1);
+    let at_v2 = pin(&v2);
+
+    let out = a.user_home.join("out");
+    let script = format!(
+        "{{ cat third_party/lib/version; git submodule status; }} > {}",
+        out.display()
+    );
+    let url = format!("file://{}", app.display());
+    let submit = |commit: &str| {
+        run(
+            &a,
+            thread,
+            "rust",
+            &["--repo", &url, "--commit", commit, "--submodules"],
+            &script,
+        )
+    };
+
+    // a url from the repository is fetched under git's submodule policy, so
+    // a local one needs the machine's git config to allow it
+    assert_eq!(
+        wait_final(&a, submit(&at_v1)).event,
+        JobEventKind::JobFailed
+    );
+    let logs = run_logs(&a);
+    assert!(logs.contains("transport 'file' not allowed"), "{logs}");
+    // `submodule.recurse` would have the clone's own checkout look for the
+    // new pin before `ci submodules` fetched it
+    fs::write(
+        a.user_home.join(".gitconfig"),
+        "[protocol \"file\"]\n\tallow = always\n[submodule]\n\trecurse = true\n",
+    )
+    .unwrap();
+    for (commit, version, pinned) in [(&at_v1, "v1", &v1), (&at_v2, "v2", &v2)] {
+        assert_eq!(
+            wait_final(&a, submit(commit)).event,
+            JobEventKind::JobSucceeded,
+            "{}",
+            run_logs(&a)
+        );
+        let text = fs::read_to_string(&out).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(version), "{text}");
+        let status = lines.next().unwrap();
+        assert!(
+            status.starts_with(&format!(" {pinned} third_party/lib")),
+            "{text}"
+        );
+    }
+
+    // a run in the same clone that asks for no submodules finds their
+    // directories empty, not filled at an earlier run's pin
+    let empty = format!("ls -A third_party/lib | wc -l > {}", out.display());
+    let without = run(
+        &a,
+        thread,
+        "rust",
+        &["--repo", &url, "--commit", &at_v1],
+        &empty,
+    );
+    assert_eq!(
+        wait_final(&a, without).event,
+        JobEventKind::JobSucceeded,
+        "{}",
+        run_logs(&a)
+    );
+    assert_eq!(fs::read_to_string(&out).unwrap().trim(), "0");
+}
+
+/// Every run log of `daemon`, for a failure message
+fn run_logs(daemon: &Daemon) -> String {
+    let mut text = String::new();
+    let mut dirs = vec![daemon.home.join("tasks")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|name| name == "output.log") {
+                text.push_str(&fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+    text
+}

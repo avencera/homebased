@@ -18,6 +18,7 @@ homebased wait --next "$job"
 - `--priority high|medium|low` (default `medium`) orders waiting jobs. CI jobs never preempt each other.
 - `--after <task-or-job>` holds the job until those dependencies succeed.
 - `--keep <path>` keeps an untracked path across the pre-run clean. Ignored files such as `target/` are always kept so slot clones stay warm.
+- `--submodules` (with `--git`/`--repo`) checks out every pinned submodule recursively at its pinned commit before the command; without it, Fleet slots leave submodule directories empty and pools refuse the commit.
 
 Submit fails with `class_not_offered` (exit 3) when no reachable eligible machine offers the class, unless it is an open pool's class ([pools.md](pools.md)). A stopped or releasing pool fails its class with `pool_ended` (exit 5), naming why, even if another machine offers it. `homebased ci slots` lists what each machine offers.
 

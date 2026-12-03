@@ -22,8 +22,11 @@ pub enum PoolCode {
     JoinRefused,
     /// The coordinator could not fetch a pool job's commit from its remote
     CommitUnavailable,
-    /// A pool job's commit has submodules, which no bundle carries
-    SubmodulesUnsupported,
+    /// A pool job's commit pins submodules, and the job did not ask for them
+    SubmodulesNotRequested,
+    /// A pool job's commit pins more submodules, or nests them deeper, than
+    /// a job may have
+    TooManySubmodules,
     /// A pool job's commit makes a bundle larger than a machine takes
     BundleTooLarge,
 }
@@ -41,7 +44,8 @@ impl PoolCode {
             Self::PoolDeadlineTooClose => "pool_deadline_too_close",
             Self::JoinRefused => "join_refused",
             Self::CommitUnavailable => "commit_unavailable",
-            Self::SubmodulesUnsupported => "submodules_unsupported",
+            Self::SubmodulesNotRequested => "submodules_not_requested",
+            Self::TooManySubmodules => "too_many_submodules",
             Self::BundleTooLarge => "bundle_too_large",
         }
     }
@@ -53,7 +57,8 @@ impl PoolCode {
             Self::PoolsNotConfigured
             | Self::PoolDeadlineTooClose
             | Self::CommitUnavailable
-            | Self::SubmodulesUnsupported
+            | Self::SubmodulesNotRequested
+            | Self::TooManySubmodules
             | Self::BundleTooLarge => 2,
             Self::PoolNotFound => 3,
             Self::PoolExists | Self::ClassOffered | Self::PoolEnded | Self::JoinRefused => 5,

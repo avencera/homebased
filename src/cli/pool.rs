@@ -58,6 +58,16 @@ pub enum PoolCommand {
         /// 2, at most 10); the job must be safe to run again
         #[arg(long = "job-retries")]
         job_retries: Option<u32>,
+        /// Script each machine runs as root once it joins, before it takes a
+        /// job, such as a toolchain install; read at each join. It may write
+        /// NAME=value lines that later runs get to the file
+        /// `$HOMEBASED_SETUP_ENV` names
+        #[arg(long = "setup-script")]
+        setup_script: Option<PathBuf>,
+        /// Longest the setup script may run on a machine before the machine
+        /// counts it failed (default 30m, at most 2h)
+        #[arg(long = "setup-timeout", value_parser = humantime::parse_duration, requires = "setup_script")]
+        setup_timeout: Option<Duration>,
     },
     /// List pools with their machines
     List,
@@ -90,12 +100,15 @@ pub async fn run(ctx: &Ctx, command: PoolCommand) -> Result<ExitCode, AppError> 
             env_file,
             spend_cap,
             job_retries,
+            setup_script,
+            setup_timeout,
         } => {
             let env_file = env_file.map(std::path::absolute).transpose()?;
+            let setup_script = setup_script.map(std::path::absolute).transpose()?;
             let format = |duration: Option<Duration>| {
                 duration.map(|duration| humantime::format_duration(duration).to_string())
             };
-            let body = json!({
+            let mut body = json!({
                 "api_version": API_VERSION,
                 "name": name,
                 "machine_class": machine_class,
@@ -109,6 +122,14 @@ pub async fn run(ctx: &Ctx, command: PoolCommand) -> Result<ExitCode, AppError> 
                 "min_free_disk_gib": min_free_disk,
                 "job_retries": job_retries,
             });
+            // only when given, so a daemon from an earlier release still
+            // creates pools without a setup
+            if let Some(script) = setup_script {
+                body["setup_script"] = json!(script);
+            }
+            if let Some(timeout) = format(setup_timeout) {
+                body["setup_timeout"] = json!(timeout);
+            }
             client.post("/v1/pools", &body).await?
         }
         PoolCommand::List => client.get("/v1/pools").await?,

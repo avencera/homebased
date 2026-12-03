@@ -8,7 +8,8 @@
 //! machine's daemon for one download attempt through `POST /v1/ci/bundles`
 //! and tries again on a transient failure. The daemon downloads the bundle
 //! over the Fleet link from the coordinator's member route, checks its size
-//! and sha256, and keeps one copy per commit for every slot
+//! and sha256, and keeps one copy per commit for every slot. A job with
+//! submodules downloads the bundle of each pinned commit the same way
 
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
@@ -33,20 +34,26 @@ use crate::error::AppError;
 use crate::fleet::http::{ClusterClient, DEFAULT_MAX_BODY, Download};
 use crate::pool::bundle::{BundleFile, FetchAnswer, PoolBundles, file_digest};
 use crate::pool::{PoolName, PoolState};
-use crate::queue::ci::{CiSpec, GitCheckout};
+use crate::queue::ci::{CiSpec, CommitId};
 use crate::queue::{JobId, QueueError};
 
 /// Header that carries a bundle's lowercase hex sha256
 pub const SHA256_HEADER: &str = "x-homebased-bundle-sha256";
 
-/// Path of a job's bundle on its coordinator, over the Fleet link
+/// Path of the bundle of `commit`, the job's own or one it pins as a
+/// submodule, on the job's coordinator, over the Fleet link
 #[must_use]
-pub fn member_path(job: JobId) -> String {
-    format!("/v1/cluster/pool/jobs/{job}/bundle")
+pub fn member_path(job: JobId, commit: &CommitId) -> String {
+    format!("/v1/cluster/pool/jobs/{job}/bundles/{}", commit.as_str())
 }
 
 /// Route pattern of [`member_path`]
-pub(super) const MEMBER_ROUTE: &str = "/v1/cluster/pool/jobs/{job}/bundle";
+pub(super) const MEMBER_ROUTE: &str = "/v1/cluster/pool/jobs/{job}/bundles/{commit}";
+
+/// Route of a job's own bundle that machines running an earlier release ask
+/// for; a pool's machines may run an older release than its coordinator, up
+/// to a day, or for good with `pools.homebased_version` pinned
+pub(super) const OWN_BUNDLE_ROUTE: &str = "/v1/cluster/pool/jobs/{job}/bundle";
 
 /// Time limit for the coordinator's answer to start
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -62,9 +69,33 @@ pub fn socket_routes() -> Router<AppState> {
     Router::new().route("/v1/ci/bundles", post(fetch))
 }
 
-/// The coordinator's member route that serves a job's bundle
+/// The coordinator's member route that serves a job's bundles
 pub(super) fn member_route() -> axum::routing::MethodRouter<AppState> {
-    get(serve)
+    get(serve_commit)
+}
+
+/// The coordinator's member route that serves a job's own bundle
+pub(super) fn own_bundle_route() -> axum::routing::MethodRouter<AppState> {
+    get(serve_own)
+}
+
+/// `GET /v1/cluster/pool/jobs/{job}/bundles/{commit}` over the Fleet link
+async fn serve_commit(
+    State(state): State<AppState>,
+    Extension(peer): Extension<LinkPeer>,
+    Path((job, commit)): Path<(JobId, String)>,
+) -> Result<Response, AppError> {
+    let commit = CommitId::parse(&commit)?;
+    serve(&state, &peer, job, Some(commit)).await
+}
+
+/// `GET /v1/cluster/pool/jobs/{job}/bundle` over the Fleet link
+async fn serve_own(
+    State(state): State<AppState>,
+    Extension(peer): Extension<LinkPeer>,
+    Path(job): Path<JobId>,
+) -> Result<Response, AppError> {
+    serve(&state, &peer, job, None).await
 }
 
 /// Make the bundle of a pool job's commit at submit, so the job is refused
@@ -107,12 +138,14 @@ pub(super) async fn remove_if_released(state: &AppState, name: &PoolName) -> Res
     Ok(())
 }
 
-/// `GET /v1/cluster/pool/jobs/{job}/bundle` over the Fleet link: the bundle
-/// of a job this coordinator placed on the asking machine, and no other
+/// The bundle of `commit`, the job's own when `None`, of a job this
+/// coordinator placed on the asking machine, or of a submodule commit that
+/// job asked for, and no other
 async fn serve(
-    State(state): State<AppState>,
-    Extension(peer): Extension<LinkPeer>,
-    Path(job): Path<JobId>,
+    state: &AppState,
+    peer: &LinkPeer,
+    job: JobId,
+    commit: Option<CommitId>,
 ) -> Result<Response, AppError> {
     let route = call(&state.store, |reply| StoreMsg::JobRoute { job, reply })
         .await?
@@ -124,15 +157,26 @@ async fn serve(
             message: format!("job {job} checks out no commit"),
         });
     };
+    let commit = commit.unwrap_or_else(|| git.commit.clone());
     let pool = PoolName::from_class(ci.class.clone());
-    let file = PoolBundles::new(&state.home, &pool)
-        .bundle(&git.commit)?
-        .ok_or_else(|| AppError::FileNotFound {
-            message: format!(
-                "the coordinator has no bundle of commit {} for job {job}",
-                git.commit.as_str()
-            ),
-        })?;
+    let bundles = PoolBundles::new(&state.home, &pool);
+    let missing = |commit: &CommitId| AppError::FileNotFound {
+        message: format!(
+            "the coordinator has no bundle of commit {} for job {job}",
+            commit.as_str()
+        ),
+    };
+    if commit != git.commit {
+        let own = bundles
+            .bundle(&git.commit)?
+            .ok_or_else(|| missing(&git.commit))?;
+        if !git.submodules || !own.pins.commits.contains(&commit) {
+            return Err(AppError::Permission {
+                message: format!("job {job} pins no submodule at commit {}", commit.as_str()),
+            });
+        }
+    }
+    let file = bundles.bundle(&commit)?.ok_or_else(|| missing(&commit))?;
     let reader = tokio::fs::File::open(&file.path).await?;
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -146,7 +190,7 @@ async fn serve(
             message: format!("bundle digest header: {error}"),
         })?,
     );
-    info!(%job, commit = git.commit.as_str(), bytes = file.len, "serving pool job bundle");
+    info!(%job, commit = commit.as_str(), bytes = file.len, "serving pool job bundle");
     Ok((StatusCode::OK, headers, Body::from_stream(chunks(reader))).into_response())
 }
 
@@ -172,6 +216,9 @@ fn chunks(
 #[serde(deny_unknown_fields)]
 struct FetchBody {
     job: JobId,
+    /// A submodule commit the job pins; the job's own commit when absent
+    #[serde(default)]
+    commit: Option<CommitId>,
 }
 
 /// One download attempt of a job's bundle on a temporary machine
@@ -197,16 +244,17 @@ async fn fetch(
             message: format!("job {job} checks out no commit"),
         });
     };
-    let path = cache_path(state.home.root(), git);
+    let commit = body.commit.unwrap_or_else(|| git.commit.clone());
+    let path = cache_path(state.home.root(), &commit);
     // slots that start jobs on one commit download it once
-    let _guard = state.locks.bundle_fetches.lock(git.commit.clone()).await;
+    let _guard = state.locks.bundle_fetches.lock(commit.clone()).await;
     if tokio::fs::try_exists(&path).await? {
         return Ok(Json(FetchAnswer::Ready {
             api_version: API_VERSION,
             path,
         }));
     }
-    let answer = match download(&state, record.origin, job, &path).await {
+    let answer = match download(&state, record.origin, job, &commit, &path).await {
         Ok(()) => FetchAnswer::Ready {
             api_version: API_VERSION,
             path,
@@ -220,11 +268,11 @@ async fn fetch(
     Ok(Json(answer))
 }
 
-/// Where a machine keeps the bundle of `git`'s commit
-fn cache_path(home: &FsPath, git: &GitCheckout) -> PathBuf {
+/// Where a machine keeps the bundle of `commit`
+fn cache_path(home: &FsPath, commit: &CommitId) -> PathBuf {
     home.join("ci")
         .join("bundles")
-        .join(format!("{}.bundle", git.commit.as_str()))
+        .join(format!("{}.bundle", commit.as_str()))
 }
 
 /// Why a download attempt failed
@@ -247,12 +295,14 @@ impl From<std::io::Error> for Fault {
     }
 }
 
-/// Download job `job`'s bundle from `coordinator` to `path`, through a
-/// partial file that becomes `path` only once its size and sha256 match
+/// Download job `job`'s bundle of `commit` from `coordinator` to `path`,
+/// through a partial file that becomes `path` only once its size and sha256
+/// match
 async fn download(
     state: &AppState,
     coordinator: crate::machine::MachineId,
     job: JobId,
+    commit: &CommitId,
     path: &FsPath,
 ) -> Result<(), Fault> {
     let fleet = state.fleet.handle().ok_or_else(|| AppError::Usage {
@@ -270,7 +320,7 @@ async fn download(
     let downloaded = ClusterClient::new(HEAD_TIMEOUT, DEFAULT_MAX_BODY)
         .download(
             &destination.address,
-            &member_path(job),
+            &member_path(job, commit),
             IDLE_TIMEOUT,
             &mut file,
         )

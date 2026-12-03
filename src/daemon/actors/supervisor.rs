@@ -157,7 +157,10 @@ impl SupervisorArgs {
             machine_name: "this machine".into(),
             thresholds: crate::queue::schedule::NoticeThresholds::default(),
             ci: crate::queue::ci::CiConfig::default(),
-            commits: crate::queue::ci::CommitOrigin::Remote,
+            commits: crate::queue::ci::CommitOrigin {
+                from: crate::queue::ci::CommitFrom::Remote,
+                program: std::path::PathBuf::from("homebased"),
+            },
             memory: MemoryLimits::new(&crate::config::MemoryConfig::default()),
         }
     }

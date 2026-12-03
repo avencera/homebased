@@ -14,7 +14,6 @@ use crate::client::Client;
 use crate::dependency::DependencyId;
 use crate::error::AppError;
 use crate::machine::MachineId;
-use crate::pool::bundle::FetchAnswer;
 use crate::queue::ci::{
     ClassStats, CommitId, GitRemote, JobClass, KillAfter, SlotCapacity, Spread, format_bytes,
 };
@@ -66,6 +65,26 @@ pub enum CiCommand {
         /// The job whose commit to download
         job: JobId,
     },
+    /// Hidden step of a `--submodules` checkout: check out every submodule
+    /// the current directory's commit pins
+    #[command(hide = true)]
+    Submodules(SubmodulesArgs),
+}
+
+/// `ci submodules`
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("from").args(["remote", "job", "clear"]).required(true)))]
+pub struct SubmodulesArgs {
+    /// Fetch each submodule from its remote, a relative url resolved against
+    /// this one
+    #[arg(long)]
+    remote: Option<String>,
+    /// Get each submodule from this pool job's bundles, on a temporary machine
+    #[arg(long)]
+    job: Option<JobId>,
+    /// Empty every submodule directory instead, for a run that asked for none
+    #[arg(long)]
+    clear: bool,
 }
 
 /// Optional machine selector
@@ -114,6 +133,10 @@ pub struct RunArgs {
     /// such as `target/`, are always kept. Repeat for more
     #[arg(long, value_name = "PATH")]
     keep: Vec<PathBuf>,
+    /// Check out the submodules the commit pins too, recursively, each at its
+    /// pinned commit; on a pool, the coordinator fetches and bundles them
+    #[arg(long, requires = "source")]
+    submodules: bool,
     /// Task or job that must succeed first; repeat for more
     #[arg(long = "after", value_name = "TASK_OR_JOB")]
     after: Vec<DependencyId>,
@@ -217,7 +240,28 @@ pub async fn run(ctx: &Ctx, command: CiCommand) -> Result<ExitCode, AppError> {
             ctx.print_id(&args.job.to_string(), &format!("moved {}", args.job), value)?;
         }
         CiCommand::Stats(args) => stats(ctx, &client, args).await?,
-        CiCommand::FetchBundle { job } => fetch_bundle(&client, job).await?,
+        CiCommand::FetchBundle { job } => {
+            let path = crate::pool::bundle::download(&client, job, None).await?;
+            println!("{}", path.display());
+        }
+        CiCommand::Submodules(args) => {
+            let top = std::env::current_dir()?;
+            let fetch = match (args.remote, args.job) {
+                (Some(remote), _) => {
+                    crate::queue::ci::submodules::Fetch::Remote(GitRemote::parse(&remote)?)
+                }
+                (None, Some(job)) => crate::queue::ci::submodules::Fetch::Coordinator {
+                    client: &client,
+                    job,
+                },
+                // the arg group requires one of the three
+                (None, None) => {
+                    crate::queue::ci::submodules::clear(&top).await?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+            };
+            crate::queue::ci::submodules::check_out(&top, &fetch).await?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -225,12 +269,20 @@ pub async fn run(ctx: &Ctx, command: CiCommand) -> Result<ExitCode, AppError> {
 async fn submit(ctx: &Ctx, client: &Client, args: RunArgs) -> Result<(), AppError> {
     let cwd = std::env::current_dir()?;
     let (git, job_cwd) = if args.git {
-        let (git, workdir) = head_checkout(&cwd, args.remote.as_deref(), &args.keep)?;
+        let (mut git, workdir) = head_checkout(&cwd, args.remote.as_deref(), &args.keep)?;
+        // only when asked, so a daemon from an earlier release still takes
+        // the jobs that do not
+        if args.submodules {
+            git["submodules"] = json!(true);
+        }
         (Some(git), workdir)
     } else if let (Some(repo), Some(commit)) = (&args.repo, &args.commit) {
         GitRemote::parse(repo)?;
         CommitId::parse(commit)?;
-        let git = json!({ "remote": repo, "commit": commit, "keep": args.keep });
+        let mut git = json!({ "remote": repo, "commit": commit, "keep": args.keep });
+        if args.submodules {
+            git["submodules"] = json!(true);
+        }
         (
             Some(git),
             args.workdir.clone().unwrap_or_else(|| PathBuf::from(".")),
@@ -263,45 +315,6 @@ async fn submit(ctx: &Ctx, client: &Client, args: RunArgs) -> Result<(), AppErro
     };
     let job = args.job_id.unwrap_or_default();
     submit_value(ctx, client, job, spec, flags, args.after).await
-}
-
-/// Download attempts of one bundle before the checkout fails
-const BUNDLE_ATTEMPTS: u32 = 3;
-
-/// Wait before the second attempt, doubled before each later one
-const BUNDLE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Ask this machine's daemon for job `job`'s bundle until it has it, and
-/// print its path; each failed attempt goes to stderr, which is the run's log
-async fn fetch_bundle(client: &Client, job: JobId) -> Result<(), AppError> {
-    let mut wait = BUNDLE_RETRY;
-    for attempt in 1..=BUNDLE_ATTEMPTS {
-        let answer: FetchAnswer = client
-            .post_json("/v1/ci/bundles", &json!({ "job": job }))
-            .await?;
-        let message = match answer {
-            FetchAnswer::Ready { path, .. } => {
-                println!("{}", path.display());
-                return Ok(());
-            }
-            FetchAnswer::Retry { message, .. } => message,
-        };
-        if attempt == BUNDLE_ATTEMPTS {
-            return Err(AppError::Internal {
-                message: format!(
-                    "the bundle of job {job} did not arrive in {BUNDLE_ATTEMPTS} attempts: {message}"
-                ),
-            });
-        }
-        eprintln!(
-            "homebased: bundle download attempt {attempt} of {BUNDLE_ATTEMPTS} failed: {message}; \
-             trying again in {}",
-            humantime::format_duration(wait)
-        );
-        tokio::time::sleep(wait).await;
-        wait *= 2;
-    }
-    Ok(())
 }
 
 /// This checkout's HEAD as a `ci.git` value, and the current directory

@@ -13,6 +13,7 @@ pub mod bundle;
 pub mod cloudlease;
 pub mod error;
 pub mod renewal;
+pub mod setup;
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -67,6 +68,19 @@ pub const MAX_JOB_RETRIES: u32 = 10;
 /// Machines in a row the provider could not create before a pool stops
 /// asking, so a broken class or region never turns into a create loop
 pub const MAX_CREATE_FAILURES: u32 = 3;
+
+/// Machines in a row whose setup script failed before a pool stops asking,
+/// so a broken script never turns into a create loop
+pub const MAX_SETUP_FAILURES: u32 = 3;
+
+/// Longest a pool's setup script runs on a machine, by default
+pub const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Longest a pool's setup script may be given to run
+pub const MAX_SETUP_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Largest setup script a pool takes, which travels in each join answer
+pub const MAX_SETUP_SCRIPT_BYTES: usize = 64 * 1024;
 
 /// A pool's name, which is also the CI class its machines offer
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -333,6 +347,40 @@ pub struct PoolSettings {
     /// Times a job whose machine was interrupted runs again on another
     /// machine of the pool
     pub job_retries: u32,
+    /// What each machine runs once it joins, before it takes a job
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<PoolSetup>,
+}
+
+/// A script each machine of a pool runs once it joins, before it offers the
+/// pool's class
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolSetup {
+    /// File on the coordinator, read again at each join like the env file
+    pub script: PathBuf,
+    /// Longest it may run before the machine counts it failed
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
+}
+
+/// Read a setup script: an absolute path to a non-empty UTF-8 file of at
+/// most [`MAX_SETUP_SCRIPT_BYTES`]
+pub fn read_setup_script(path: &std::path::Path) -> Result<String, String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "--setup-script must be absolute, got {}",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    if bytes.is_empty() || bytes.len() > MAX_SETUP_SCRIPT_BYTES {
+        return Err(format!(
+            "{} must hold 1 to {MAX_SETUP_SCRIPT_BYTES} bytes, not {}",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text", path.display()))
 }
 
 /// Why cloudlease ended a pool's run that the coordinator did not release
@@ -371,6 +419,13 @@ pub enum PoolEnd {
         /// Why, as far as the run's leases tell
         cause: RunEndCause,
     },
+    /// The setup script failed on this many machines in a row
+    SetupFailed {
+        /// Failed setups in a row
+        failures: u32,
+        /// How the last one failed
+        message: String,
+    },
 }
 
 impl PoolEnd {
@@ -383,6 +438,7 @@ impl PoolEnd {
             Self::Refused { code, .. } => code,
             Self::CreateFailed { .. } => "create_failed",
             Self::RunEnded { .. } => "run_ended",
+            Self::SetupFailed { .. } => "setup_failed",
         }
     }
 
@@ -407,6 +463,9 @@ impl PoolEnd {
                 cause: RunEndCause::Released,
             } => format!(
                 "cloudlease ended pool {pool}'s run before its deadline, without its coordinator asking"
+            ),
+            Self::SetupFailed { failures, message } => format!(
+                "pool {pool}'s setup script failed on {failures} machines in a row; the last: {message}"
             ),
         }
     }
@@ -563,6 +622,8 @@ pub enum ReleaseReason {
     CreateFailed,
     /// cloudlease refused to create it
     Refused,
+    /// Its pool's setup script failed on it, so it would never take a job
+    SetupFailed,
     /// The provider took it back, such as an AWS Spot interruption, or it
     /// disappeared some other way
     Interrupted,
@@ -582,7 +643,10 @@ impl ReleaseReason {
     /// Whether the machine may have been deleted under running work
     #[must_use]
     pub fn may_lose_output(&self) -> bool {
-        !matches!(self, Self::Idle | Self::Done | Self::Refused)
+        !matches!(
+            self,
+            Self::Idle | Self::Done | Self::Refused | Self::SetupFailed
+        )
     }
 
     /// Whether a job that lost its machine for this reason runs again on
@@ -643,6 +707,54 @@ pub struct JoinedMachine {
     pub address: MachineAddress,
     /// When it joined
     pub joined_at: DateTime<Utc>,
+    /// How its pool's setup script ended, once it said; a machine of a pool
+    /// with no setup never says
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<SetupResult>,
+}
+
+/// How a machine's setup script ended, as the machine reported it
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupResult {
+    /// How
+    #[serde(flatten)]
+    pub outcome: SetupOutcome,
+    /// When the coordinator heard
+    pub at: DateTime<Utc>,
+}
+
+/// How a machine's setup script ended
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SetupOutcome {
+    /// It exited 0; the machine offers the pool's class
+    Succeeded,
+    /// It failed, timed out, or could not start; the machine takes no job
+    Failed {
+        /// Why, with the end of its output
+        message: String,
+    },
+}
+
+/// Failed setups in a row among `machines`, by when each was reported, and
+/// how the last failed; `None` when the latest setup succeeded or none ended
+#[must_use]
+pub fn setup_failures(machines: &[PoolMachine]) -> Option<(u32, String)> {
+    let mut results: Vec<&SetupResult> = machines
+        .iter()
+        .filter_map(|machine| machine.state.joined()?.setup.as_ref())
+        .collect();
+    results.sort_by_key(|result| result.at);
+    let mut failures = 0;
+    let mut last = None;
+    for result in results.iter().rev() {
+        let SetupOutcome::Failed { message } = &result.outcome else {
+            break;
+        };
+        failures += 1;
+        last.get_or_insert_with(|| message.clone());
+    }
+    last.map(|message| (failures, message))
 }
 
 /// Where one machine of a pool is in its life, as its coordinator sees it
@@ -1085,6 +1197,33 @@ pub struct JoinAnswer {
     /// Variables every run on the machine gets, such as tokens for uploads
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    /// Script the machine runs before it offers the pool's class
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<MachineSetup>,
+}
+
+/// The setup script a joining machine runs, as its coordinator read it
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineSetup {
+    /// The script's text
+    pub script: String,
+    /// Longest it may run
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
+}
+
+/// Body of `POST /v1/cluster/pool/setup`, sent by a temporary machine once
+/// its setup script ended
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupReport {
+    /// Always 1
+    pub api_version: u32,
+    /// The machine's slot
+    pub slot: SlotId,
+    /// How the script ended
+    pub outcome: SetupOutcome,
 }
 
 /// Read `NAME=value` lines: blank lines and `#` comments are skipped, and a
@@ -1171,6 +1310,7 @@ mod tests {
                 env_file: None,
                 spend_cap_cents: None,
                 job_retries: DEFAULT_JOB_RETRIES,
+                setup: None,
             },
             run_request: Uuid::now_v7(),
             run: None,

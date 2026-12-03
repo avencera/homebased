@@ -158,10 +158,13 @@ pub(crate) struct DaemonLocks {
 /// credentials, so it gets them from its coordinator's bundles through this
 /// executable
 fn commit_origin(temporary: bool) -> Result<crate::queue::ci::CommitOrigin, AppError> {
-    if !temporary {
-        return Ok(crate::queue::ci::CommitOrigin::Remote);
-    }
-    Ok(crate::queue::ci::CommitOrigin::Coordinator {
+    let from = if temporary {
+        crate::queue::ci::CommitFrom::Coordinator
+    } else {
+        crate::queue::ci::CommitFrom::Remote
+    };
+    Ok(crate::queue::ci::CommitOrigin {
+        from,
         program: std::env::current_exe()?,
     })
 }

@@ -5,23 +5,33 @@
 //! shallow mirror of the pool, and writes a bundle of that one commit with
 //! no history and no other refs. The machine the job is placed on downloads
 //! the bundle over the Fleet link when the run starts and checks the commit
-//! out from it. Jobs on the same commit share one bundle. See
-//! `docs/temporary-machines.md`
+//! out from it. Jobs on the same commit share one bundle. A job that asks
+//! for submodules gets one bundle per pinned commit, each fetched from its
+//! own remote. See `docs/temporary-machines.md`
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::pin::Pin;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{PoolCode, PoolError, PoolName};
+use crate::client::Client;
 use crate::error::AppError;
 use crate::home::Home;
-use crate::queue::ci::{CommitId, GitCheckout};
+use crate::queue::JobId;
+use crate::queue::ci::submodules::{
+    self, GitRun, MAX_DEPTH, MAX_SUBMODULES, SUBMODULE_FETCH_ENV, resolve_url,
+};
+use crate::queue::ci::{CommitId, GitCheckout, GitRemote};
 
-/// Largest bundle a pool job may have; a bigger one is refused at submit
+/// Largest bundle, or bundles together with a job's submodules, a pool job
+/// may have; more is refused at submit
 pub const MAX_BUNDLE_BYTES: u64 = 2 << 30;
 
 /// Time limit for the coordinator's fetch of one commit
@@ -33,9 +43,6 @@ const BUNDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Time limit for a git command that only reads or writes a ref
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Most bytes of git's error output a refusal quotes
-const STDERR_TAIL: usize = 600;
-
 /// A bundle ready to serve, with what its download is checked against
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleFile {
@@ -46,6 +53,30 @@ pub struct BundleFile {
     pub len: u64,
     /// Lowercase hex sha256 of its bytes
     pub sha256: String,
+    /// The submodules its commit pins, at every level
+    #[serde(flatten)]
+    pub pins: Pins,
+}
+
+/// The submodules a bundle's commit pins, at every level, counted as a
+/// slot's checkout counts them, so the limits refuse at submit exactly what
+/// would fail on the machine
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pins {
+    /// Every submodule commit, each with a bundle of its own
+    #[serde(default, rename = "submodules", skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<CommitId>,
+    /// Submodules a slot checks out: one per pinned path, at every level,
+    /// though paths may share a commit
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub checkouts: usize,
+    /// Levels of submodules below the commit
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub depth: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// The bundles of one pool's jobs on its coordinator and the mirrors they
@@ -84,43 +115,130 @@ impl PoolBundles {
         Ok(Some(file))
     }
 
-    /// The bundle of `git`'s commit, fetched and written now if this pool has none
+    /// The bundle of `git`'s commit, fetched and written now if this pool has
+    /// none, and with `git.submodules` the bundles of every commit it pins
     ///
-    /// Refuses with `commit_unavailable` when the remote does not give the
-    /// commit, `submodules_unsupported` when its tree has a `.gitmodules`,
-    /// and `bundle_too_large` past [`MAX_BUNDLE_BYTES`]. The caller holds
-    /// the pool's bundle lock, since one mirror takes one fetch at a time
+    /// Refuses with `commit_unavailable` when a remote does not give a
+    /// commit, `submodules_not_requested` when the commit pins submodules the
+    /// job did not ask for, `too_many_submodules` past [`MAX_SUBMODULES`] or
+    /// [`MAX_DEPTH`], and `bundle_too_large` when its bundles together pass
+    /// [`MAX_BUNDLE_BYTES`]. The caller holds the pool's bundle lock, since
+    /// one mirror takes one fetch at a time
     pub async fn prepare(&self, git: &GitCheckout) -> Result<BundleFile, AppError> {
-        if let Some(file) = self.bundle(&git.commit)? {
-            return Ok(file);
+        let file = self
+            .prepare_commit(&git.remote, &git.commit, git.submodules, 0)
+            .await?;
+        let mut total = file.len;
+        for commit in &file.pins.commits {
+            let pinned = self.bundle(commit)?.ok_or_else(|| AppError::Internal {
+                message: format!("the bundle of submodule commit {} is gone", commit.as_str()),
+            })?;
+            total = total.saturating_add(pinned.len);
         }
-        let commit = git.commit.as_str();
-        let mirror = self.mirror(git).await?;
-        if !has_commit(&mirror, commit).await? {
-            fetch(&mirror, git).await?;
-        }
-        if !has_commit(&mirror, commit).await? {
+        if total > MAX_BUNDLE_BYTES {
             return Err(PoolError::new(
-                PoolCode::CommitUnavailable,
-                format!("{commit} from {} is not a commit", git.remote.as_str()),
-            )
-            .into());
-        }
-        let gitmodules = format!("{commit}:.gitmodules");
-        if run_git(&mirror, &["cat-file", "-e", &gitmodules], QUERY_TIMEOUT)
-            .await?
-            .success
-        {
-            return Err(PoolError::new(
-                PoolCode::SubmodulesUnsupported,
+                PoolCode::BundleTooLarge,
                 format!(
-                    "commit {commit} has submodules, which pool machines cannot fetch \
-                     without git credentials; vendor them or run the job on the Fleet"
+                    "the bundles of commit {} and its submodules are {total} bytes, more than \
+                     the {MAX_BUNDLE_BYTES} a pool machine takes",
+                    git.commit.as_str(),
                 ),
             )
             .into());
         }
-        self.write_bundle(&mirror, &git.commit).await
+        Ok(file)
+    }
+
+    /// The bundle of `commit` from `remote`, after the bundles of the
+    /// submodules it pins when `submodules`, so its sidecar, written last,
+    /// names only bundles that exist
+    fn prepare_commit<'a>(
+        &'a self,
+        remote: &'a GitRemote,
+        commit: &'a CommitId,
+        submodules: bool,
+        depth: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<BundleFile, AppError>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(file) = self.bundle(commit)? {
+                if !submodules && !file.pins.commits.is_empty() {
+                    return Err(not_requested(commit, &[]));
+                }
+                // a subtree that fit on its own may not fit this deep
+                if file.pins.depth > MAX_DEPTH - depth {
+                    return Err(too_deep(commit));
+                }
+                return Ok(file);
+            }
+            let mirror = self.mirror(remote, commit).await?;
+            let id = commit.as_str();
+            if !has_commit(&mirror, id).await? {
+                // a submodule's url comes from the repository, not the user,
+                // so it is fetched under git's submodule protocol policy
+                let env = if depth == 0 {
+                    &[][..]
+                } else {
+                    SUBMODULE_FETCH_ENV
+                };
+                fetch(&mirror, remote, commit, env).await?;
+            }
+            if !has_commit(&mirror, id).await? {
+                return Err(PoolError::new(
+                    PoolCode::CommitUnavailable,
+                    format!("{id} from {} is not a commit", remote.as_str()),
+                )
+                .into());
+            }
+            let pinned = submodules::pinned(&mirror, commit)
+                .await
+                .map_err(|error| PoolError::new(PoolCode::CommitUnavailable, error.to_string()))?;
+            if pinned.is_empty() {
+                return self.write_bundle(&mirror, commit, Pins::default()).await;
+            }
+            if !submodules {
+                let paths: Vec<String> = pinned
+                    .iter()
+                    .map(|submodule| submodule.path.as_path().display().to_string())
+                    .collect();
+                return Err(not_requested(commit, &paths));
+            }
+            if depth >= MAX_DEPTH {
+                return Err(too_deep(commit));
+            }
+            let mut closure = BTreeSet::new();
+            let mut checkouts = 0;
+            let mut below = 0;
+            for submodule in &pinned {
+                let path = submodule.path.as_path().display();
+                let url = resolve_url(remote.as_str(), &submodule.url).map_err(|message| {
+                    PoolError::new(
+                        PoolCode::CommitUnavailable,
+                        format!("submodule {path} of commit {id}: {message}"),
+                    )
+                })?;
+                let file = self
+                    .prepare_commit(&url, &submodule.commit, true, depth + 1)
+                    .await
+                    .map_err(|error| in_submodule(error, &path.to_string()))?;
+                closure.insert(submodule.commit.clone());
+                closure.extend(file.pins.commits);
+                checkouts += 1 + file.pins.checkouts;
+                below = below.max(file.pins.depth);
+                if checkouts > MAX_SUBMODULES {
+                    return Err(PoolError::new(
+                        PoolCode::TooManySubmodules,
+                        format!("commit {id} pins more than {MAX_SUBMODULES} submodules"),
+                    )
+                    .into());
+                }
+            }
+            let pins = Pins {
+                commits: closure.into_iter().collect(),
+                checkouts,
+                depth: below + 1,
+            };
+            self.write_bundle(&mirror, commit, pins).await
+        })
     }
 
     /// Remove every bundle and mirror of the pool
@@ -143,22 +261,22 @@ impl PoolBundles {
             .join(format!("{}.json", commit.as_str()))
     }
 
-    /// The pool's bare mirror of `git`'s remote, created empty on first use
+    /// The pool's bare mirror of `remote`, created empty on first use
     ///
     /// It only ever gets commits fetched at depth 1, so every commit in it is
     /// a shallow root and a bundle of one holds that commit alone
-    async fn mirror(&self, git: &GitCheckout) -> Result<PathBuf, AppError> {
+    async fn mirror(&self, remote: &GitRemote, commit: &CommitId) -> Result<PathBuf, AppError> {
         // a commit id's length names its object format, and a mirror has one,
         // so a wrong-length id for a remote never spoils the mirror its real
         // commits use
-        let format = match git.commit.as_str().len() {
+        let format = match commit.as_str().len() {
             64 => "sha256",
             _ => "sha1",
         };
         let mirror = self
             .root
             .join("git")
-            .join(format!("{}-{format}.git", git.remote.clone_key()));
+            .join(format!("{}-{format}.git", remote.clone_key()));
         if mirror.join("HEAD").is_file() {
             return Ok(mirror);
         }
@@ -174,7 +292,12 @@ impl PoolBundles {
     }
 
     /// Write the bundle of `commit` from `mirror`, then its sidecar
-    async fn write_bundle(&self, mirror: &Path, commit: &CommitId) -> Result<BundleFile, AppError> {
+    async fn write_bundle(
+        &self,
+        mirror: &Path,
+        commit: &CommitId,
+        pins: Pins,
+    ) -> Result<BundleFile, AppError> {
         let path = self.bundle_path(commit);
         let dir = path.parent().unwrap_or(&self.root).to_path_buf();
         std::fs::create_dir_all(&dir)?;
@@ -230,11 +353,16 @@ impl PoolBundles {
             .into());
         }
         std::fs::rename(&partial, &path)?;
+        let digest = BundleFile {
+            path,
+            pins,
+            ..digest
+        };
         let sidecar = self.sidecar_path(commit);
         let sidecar_partial = sidecar.with_extension("json.part");
         std::fs::write(&sidecar_partial, serde_json::to_vec(&digest)?)?;
         std::fs::rename(&sidecar_partial, &sidecar)?;
-        Ok(BundleFile { path, ..digest })
+        Ok(digest)
     }
 }
 
@@ -282,7 +410,88 @@ pub fn file_digest(path: &Path) -> io::Result<BundleFile> {
         path: path.to_path_buf(),
         len,
         sha256,
+        pins: Pins::default(),
     })
+}
+
+/// Download attempts of one bundle before the checkout fails
+const DOWNLOAD_ATTEMPTS: u32 = 3;
+
+/// Wait before the second attempt, doubled before each later one
+const DOWNLOAD_RETRY: Duration = Duration::from_secs(2);
+
+/// On a temporary machine, ask its daemon for job `job`'s bundle of
+/// `commit`, the job's own commit when `None`, until it has it, and return
+/// where it is; each failed attempt goes to stderr, which is the run's log
+pub async fn download(
+    client: &Client,
+    job: JobId,
+    commit: Option<&CommitId>,
+) -> Result<PathBuf, AppError> {
+    let mut wait = DOWNLOAD_RETRY;
+    let mut attempt = 1;
+    loop {
+        let answer: FetchAnswer = client
+            .post_json("/v1/ci/bundles", &json!({ "job": job, "commit": commit }))
+            .await?;
+        let message = match answer {
+            FetchAnswer::Ready { path, .. } => return Ok(path),
+            FetchAnswer::Retry { message, .. } => message,
+        };
+        if attempt == DOWNLOAD_ATTEMPTS {
+            return Err(AppError::Internal {
+                message: format!(
+                    "the bundle of job {job} did not arrive in {DOWNLOAD_ATTEMPTS} attempts: {message}"
+                ),
+            });
+        }
+        eprintln!(
+            "homebased: bundle download attempt {attempt} of {DOWNLOAD_ATTEMPTS} failed: {message}; \
+             trying again in {}",
+            humantime::format_duration(wait)
+        );
+        tokio::time::sleep(wait).await;
+        wait *= 2;
+        attempt += 1;
+    }
+}
+
+fn not_requested(commit: &CommitId, paths: &[String]) -> AppError {
+    let at = if paths.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", paths.join(", "))
+    };
+    PoolError::new(
+        PoolCode::SubmodulesNotRequested,
+        format!(
+            "commit {} pins submodules{at}; pass --submodules to check them out on the \
+             pool machine, or vendor them",
+            commit.as_str()
+        ),
+    )
+    .into()
+}
+
+fn too_deep(commit: &CommitId) -> AppError {
+    PoolError::new(
+        PoolCode::TooManySubmodules,
+        format!(
+            "commit {}'s submodules nest deeper than {MAX_DEPTH} levels",
+            commit.as_str()
+        ),
+    )
+    .into()
+}
+
+/// `error` from a submodule's commit, with the submodule's path
+fn in_submodule(error: AppError, path: &str) -> AppError {
+    match error {
+        AppError::Pool(error) => {
+            PoolError::new(error.code, format!("submodule {path}: {}", error.message)).into()
+        }
+        other => other,
+    }
 }
 
 async fn has_commit(mirror: &Path, commit: &str) -> Result<bool, AppError> {
@@ -292,19 +501,26 @@ async fn has_commit(mirror: &Path, commit: &str) -> Result<bool, AppError> {
         .success)
 }
 
-/// Fetch only `git`'s commit, with no history and no tags
-async fn fetch(mirror: &Path, git: &GitCheckout) -> Result<(), AppError> {
-    let fetched = run_git(
+/// Fetch only `commit` from `remote`, with no history and no tags
+async fn fetch(
+    mirror: &Path,
+    remote: &GitRemote,
+    commit: &CommitId,
+    env: &[(&str, &str)],
+) -> Result<(), AppError> {
+    let fetched = submodules::run_git(
         mirror,
         &[
             "fetch",
             "-q",
             "--no-tags",
+            "--no-recurse-submodules",
             "--no-write-fetch-head",
             "--depth=1",
-            git.remote.as_str(),
-            git.commit.as_str(),
+            remote.as_str(),
+            commit.as_str(),
         ],
+        env,
         FETCH_TIMEOUT,
     )
     .await;
@@ -318,58 +534,14 @@ async fn fetch(mirror: &Path, git: &GitCheckout) -> Result<(), AppError> {
         format!(
             "the coordinator could not fetch commit {} from {}: {reason}; push it, or \
              check the coordinator's git credentials for that remote",
-            git.commit.as_str(),
-            git.remote.as_str(),
+            commit.as_str(),
+            remote.as_str(),
         ),
     )
     .into())
 }
 
-/// What one git command printed
-struct GitRun {
-    success: bool,
-    stderr: String,
-}
-
-impl GitRun {
-    /// The end of git's error output, on one line
-    fn stderr_tail(&self) -> String {
-        let text = self.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
-        let start = text.len().saturating_sub(STDERR_TAIL);
-        let start = (start..text.len())
-            .find(|index| text.is_char_boundary(*index))
-            .unwrap_or(text.len());
-        text[start..].to_owned()
-    }
-}
-
 /// Run git in `dir`, never prompting, killed past `limit`
 async fn run_git(dir: &Path, args: &[&str], limit: Duration) -> Result<GitRun, AppError> {
-    let child = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        // a prompt would wait on a terminal the daemon does not have
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| AppError::Internal {
-            message: format!("run git: {error}"),
-        })?;
-    let output = tokio::time::timeout(limit, child.wait_with_output())
-        .await
-        .map_err(|_| AppError::Internal {
-            message: format!(
-                "git {} took longer than {}",
-                args.first().unwrap_or(&""),
-                humantime::format_duration(limit)
-            ),
-        })??;
-    Ok(GitRun {
-        success: output.status.success(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    submodules::run_git(dir, args, &[], limit).await
 }

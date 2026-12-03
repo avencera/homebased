@@ -41,6 +41,10 @@ use crate::pool::{
     PoolCode, PoolEnd, PoolError, PoolMachine, PoolName, PoolReach, PoolSettings, PoolState,
     PoolView, ReleaseReason, Rerun, RerunPolicy, RunEndCause, SlotId, parse_env_file,
 };
+use crate::pool::{
+    DEFAULT_SETUP_TIMEOUT, MAX_SETUP_FAILURES, MAX_SETUP_TIMEOUT, MachineSetup, PoolSetup,
+    SetupOutcome, SetupReport, SetupResult, read_setup_script, setup_failures,
+};
 use crate::queue::ci::{CiSpec, SlotCapacity};
 use crate::queue::delivery::{HeldJobEnding, JobRoute};
 use crate::store::PoolInsert;
@@ -62,6 +66,9 @@ pub fn read_routes() -> Router<AppState> {
 /// Route a temporary machine joins through, over the Fleet link
 pub const JOIN_PATH: &str = "/v1/cluster/pool/join";
 
+/// Route a joined temporary machine reports how its setup script ended on
+pub const SETUP_PATH: &str = "/v1/cluster/pool/setup";
+
 /// How long after its join a machine's slots count as coming even while it
 /// cannot yet say what it offers
 const JOIN_SETTLE: Duration = Duration::from_secs(120);
@@ -76,17 +83,22 @@ pub(super) fn enrollment_routes() -> Router<AppState> {
 }
 
 /// What a joined temporary machine may call on its coordinator: join again,
-/// the Fleet probe, event delivery for its own work, and the bundles of the
-/// jobs placed on it; nothing that starts work, sends messages, or reads
-/// other machines' tasks
+/// report its setup, the Fleet probe, event delivery for its own work, and
+/// the bundles of the jobs placed on it; nothing that starts work, sends
+/// messages, or reads other machines' tasks
 pub(super) fn member_routes(state: &AppState) -> Router<AppState> {
     let routes = enrollment_routes()
+        .route(SETUP_PATH, post(setup_report))
         .route(
             "/v1/cluster/job-events",
             post(super::queue_api::member_job_event),
         )
         .route("/v1/cluster/events", post(super::cluster::member_event))
-        .route(super::bundles::MEMBER_ROUTE, super::bundles::member_route());
+        .route(super::bundles::MEMBER_ROUTE, super::bundles::member_route())
+        .route(
+            super::bundles::OWN_BUNDLE_ROUTE,
+            super::bundles::own_bundle_route(),
+        );
     let Some(fleet) = state.fleet.handle() else {
         return routes;
     };
@@ -143,6 +155,10 @@ struct CreateBody {
     min_free_disk_gib: Option<u64>,
     #[serde(default)]
     job_retries: Option<u32>,
+    #[serde(default)]
+    setup_script: Option<std::path::PathBuf>,
+    #[serde(default, with = "humantime_serde")]
+    setup_timeout: Option<Duration>,
 }
 
 impl CreateBody {
@@ -172,6 +188,23 @@ impl CreateBody {
                 "--job-retries must be at most {MAX_JOB_RETRIES}"
             )));
         }
+        let setup = match (self.setup_script, self.setup_timeout) {
+            (None, None) => None,
+            (None, Some(_)) => {
+                return Err(usage("--setup-timeout needs --setup-script".into()));
+            }
+            (Some(script), timeout) => {
+                read_setup_script(&script).map_err(usage)?;
+                let timeout = timeout.unwrap_or(DEFAULT_SETUP_TIMEOUT);
+                if timeout.is_zero() || timeout > MAX_SETUP_TIMEOUT {
+                    return Err(usage(format!(
+                        "--setup-timeout must be more than 0 and at most {}",
+                        humantime::format_duration(MAX_SETUP_TIMEOUT)
+                    )));
+                }
+                Some(PoolSetup { script, timeout })
+            }
+        };
         let min_free_disk_gib = self.min_free_disk_gib.unwrap_or(DEFAULT_MIN_FREE_DISK_GIB);
         // the machine's config takes GiB that fit in bytes, and would not start otherwise
         if min_free_disk_gib.checked_mul(1 << 30).is_none() {
@@ -195,6 +228,7 @@ impl CreateBody {
                 env_file: self.env_file,
                 spend_cap_cents: self.spend_cap_cents,
                 job_retries,
+                setup,
             },
             run_request: uuid::Uuid::now_v7(),
             run: None,
@@ -527,6 +561,18 @@ pub(super) async fn join(
         })?,
         None => Vec::new(),
     };
+    let setup = match &pool.settings.setup {
+        Some(setup) => Some(MachineSetup {
+            script: read_setup_script(&setup.script).map_err(|error| {
+                warn!(pool = %pool.name, "pool setup script: {error}");
+                refused(format!(
+                    "the coordinator could not read the pool's setup script: {error}"
+                ))
+            })?,
+            timeout: setup.timeout,
+        }),
+        None => None,
+    };
 
     match &machine.state {
         MachineState::Booting { lease } if lease.lease == request.lease => {
@@ -542,6 +588,7 @@ pub(super) async fn join(
                 endpoint: peer.endpoint,
                 address: address.clone(),
                 joined_at: Utc::now(),
+                setup: None,
             };
             machine.state = MachineState::Joined {
                 lease: lease.clone(),
@@ -580,7 +627,72 @@ pub(super) async fn join(
         idle_limit: pool.settings.idle_limit,
         stall_after: pool.settings.stall_after,
         env,
+        setup,
     }))
+}
+
+/// `POST /v1/cluster/pool/setup` over the Fleet link: a joined machine says
+/// how its pool's setup script ended
+///
+/// The first report counts; the reconcile pass releases a machine whose
+/// setup failed and stops the pool after [`MAX_SETUP_FAILURES`] in a row
+pub(super) async fn setup_report(
+    State(state): State<AppState>,
+    Extension(peer): Extension<LinkPeer>,
+    Json(report): Json<SetupReport>,
+) -> Result<Json<Value>, AppError> {
+    configured(&state)?;
+    if report.api_version != API_VERSION {
+        return Err(AppError::Usage {
+            message: format!("api_version must be {API_VERSION}"),
+        });
+    }
+    let slot = report.slot;
+    // a reconcile pass saves machines under the same lock
+    let _guard = state.locks.pool_joins.lock(slot).await;
+    let Some(mut machine) =
+        call(&state.store, |reply| StoreMsg::PoolMachine { slot, reply }).await?
+    else {
+        return Err(
+            PoolError::new(PoolCode::JoinRefused, format!("no pool machine {slot}")).into(),
+        );
+    };
+    let name = machine.name.clone();
+    let MachineState::Joined { joined, .. } = &mut machine.state else {
+        return Err(PoolError::new(
+            PoolCode::JoinRefused,
+            format!("pool machine {slot} is {}", machine.state.as_str()),
+        )
+        .into());
+    };
+    peer.require_member(joined.machine)?;
+    // only the coordinator knows whether it handed the machine a script, so
+    // a report for a pool with none never releases a working machine
+    if read_pool(&state, &machine.pool)
+        .await?
+        .settings
+        .setup
+        .is_none()
+    {
+        return Err(AppError::Usage {
+            message: format!("pool {} has no setup script", machine.pool),
+        });
+    }
+    if joined.endpoint != peer.endpoint || joined.setup.is_some() {
+        return Ok(Json(json!({ "api_version": API_VERSION })));
+    }
+    match &report.outcome {
+        SetupOutcome::Succeeded => info!(machine = %name, "pool machine set up"),
+        SetupOutcome::Failed { message } => {
+            warn!(machine = %name, "pool machine setup failed: {message}");
+        }
+    }
+    joined.setup = Some(SetupResult {
+        outcome: report.outcome,
+        at: Utc::now(),
+    });
+    save_machine(&state, &machine).await?;
+    Ok(Json(json!({ "api_version": API_VERSION })))
 }
 
 /// Whether a joining machine's id is one this coordinator has never seen
@@ -774,6 +886,11 @@ impl Pass<'_> {
             .filter(|machine| machine.state.is_live())
             .cloned()
             .collect();
+        if let Some((failures, message)) = setup_failures(&synced)
+            && failures >= MAX_SETUP_FAILURES
+        {
+            stop(&mut pool, PoolEnd::SetupFailed { failures, message });
+        }
 
         match &pool.state {
             PoolState::Open => {
@@ -969,6 +1086,10 @@ impl Pass<'_> {
 
         if ends_with_pool(&pool.state, &machine.state) {
             self.release_lease(&mut machine, ReleaseReason::Requested)
+                .await;
+        } else if setup_failed(&machine.state) {
+            // it would never take a job, so it stops costing now
+            self.release_lease(&mut machine, ReleaseReason::SetupFailed)
                 .await;
         }
         self.sync_link(&mut machine).await?;
@@ -1174,9 +1295,22 @@ impl Pass<'_> {
         // it was asked for this pool, so count its slots rather than ask for
         // another machine in that window. Past it, a machine that cannot say
         // what it offers offers nothing, so waiting jobs get another machine
+        // a machine runs the pool's setup before it offers the class, so its
+        // slots count as coming until the setup could have timed out
+        let settle = match (&pool.settings.setup, &joined.setup) {
+            (
+                _,
+                Some(SetupResult {
+                    outcome: SetupOutcome::Failed { .. },
+                    ..
+                }),
+            ) => return 0,
+            (Some(setup), None) => JOIN_SETTLE + setup.timeout,
+            _ => JOIN_SETTLE,
+        };
         let settling = (Utc::now() - joined.joined_at)
             .to_std()
-            .is_ok_and(|age| age < JOIN_SETTLE);
+            .is_ok_and(|age| age < settle);
         let unknown = if settling {
             pool.settings.slots.into()
         } else {
@@ -1482,6 +1616,18 @@ fn never_created() -> MachineState {
         reason: ReleaseReason::Other("never_created".into()),
         gone_at: Utc::now(),
     }
+}
+
+/// Whether a joined machine reported that its setup script failed
+fn setup_failed(state: &MachineState) -> bool {
+    matches!(
+        state,
+        MachineState::Joined { joined, .. }
+            if matches!(
+                joined.setup,
+                Some(SetupResult { outcome: SetupOutcome::Failed { .. }, .. })
+            )
+    )
 }
 
 /// Stop the pool for a refusal, so its machines finish their jobs

@@ -33,6 +33,7 @@ homebased ci run --class rust --repo git@github.com:me/app.git --commit "$sha" -
 | `--git` | Run at this checkout's HEAD, in the same subdirectory as the current one, fetched from the branch's upstream remote (or `--remote`). HEAD must be on a branch of that remote as last fetched, so push first |
 | `--repo`, `--commit`, `--workdir` | Run at a full commit id fetched from this URL, in this subdirectory |
 | `--keep` | Untracked path the clean before each run keeps; repeat for more. Ignored files, such as `target/`, are always kept |
+| `--submodules` | With `--git` or `--repo`, check out the submodules the commit pins too, recursively, each at its pinned commit |
 | `--after` | Task or job that must succeed first; repeat for more |
 | `--job-id` | Stable UUID, so a retry after a lost response does not submit twice |
 
@@ -47,6 +48,8 @@ Each second, the submitting machine reads every reachable machine's offer: wheth
 ### Checkouts
 
 With `--git` or `--repo`, each slot keeps its own clone under `ci.checkout_root`, in `<root>/<repo>-<hash>/<class>-<n>`. Before the command, the run removes git lock files a killed run left behind, fetches the commit if the clone lacks it, checks it out detached, and runs `git clean -fd` with the `--keep` paths excluded. Ignored files survive, so build caches such as `target/` stay warm per slot. The command then replaces the wrapper shell, so the queue's kill reaches it.
+
+With `--submodules`, the run then checks out each submodule the commit pins: each gitlink in its tree that its `.gitmodules` names, at the gitlink's commit, then their own submodules, at most 8 levels deep and 64 submodule paths in all, counting each path at every level even when paths share a commit. A gitlink that `.gitmodules` does not name stays empty, as with `git submodule update`. Each submodule gets the layout `git submodule update --init --recursive` makes (its git directory under `.git/modules/<name>`, recorded as active), so `git submodule status` reads it, and like the clone it is checked out forced and detached and cleaned of untracked files on every run. A url that starts with `./` or `../` is taken relative to the remote of the repository that pins it. The slot fetches each commit it lacks from its url with the machine's git credentials, by id and, failing that, every branch, under git's own submodule policy: a local path or `file://` url needs `protocol.file.allow = always` in the machine's git config. On a [pool](temporary-machines.md#code-on-the-machine), the coordinator fetches them instead. Without `--submodules`, a Fleet slot leaves submodule directories empty, emptying any an earlier run in the clone filled, and a pool refuses a commit that pins any.
 
 ## Admission
 

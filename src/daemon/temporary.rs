@@ -2,8 +2,11 @@
 //! lease while the machine is useful, and release it once idle
 //!
 //! The daemon reads the lease cloudlease wrote at boot, joins the pool's
-//! coordinator with the single-use token from its config, stores the
-//! variables the coordinator hands over, and offers the pool's CI class.
+//! coordinator with the single-use token from its config, runs the pool's
+//! setup script if it has one, stores the variables the coordinator handed
+//! over and the setup set, and offers the pool's CI class. The setup runs
+//! beside the renewals and counts as running work, and the coordinator hears
+//! how it ended; a machine whose setup failed never offers the class.
 //! Each round it decides from what runs here whether to renew, withhold, or
 //! release; see [`crate::pool::renewal`]. Past its idle limit it keeps
 //! renewing, and offering its class, while cloudlease's last renew answer
@@ -22,7 +25,7 @@ use tracing::{info, warn};
 use super::AppState;
 use super::actors::{StoreMsg, call};
 use super::fleet_link::Grant;
-use super::pools::JOIN_PATH;
+use super::pools::{JOIN_PATH, SETUP_PATH};
 use super::queue_api::forward;
 use crate::config::TemporaryConfig;
 use crate::domain::API_VERSION;
@@ -31,7 +34,8 @@ use crate::fleet::address::MachineAddress;
 use crate::fleet::http::{ClusterClient, DEFAULT_MAX_BODY};
 use crate::pool::cloudlease::{CloudleaseError, LeaseCredential, Renewed, SelfRelease};
 use crate::pool::renewal::{Activity, IdleClock, IdleHold, Limits, Renewal};
-use crate::pool::{JoinAnswer, JoinRequest};
+use crate::pool::setup::SetupDir;
+use crate::pool::{JoinAnswer, JoinRequest, SetupOutcome, SetupReport};
 use crate::queue::ci::SlotCapacity;
 use crate::store::queue::interface::QueueRequest;
 
@@ -84,7 +88,11 @@ pub(super) async fn run(state: AppState, config: TemporaryConfig) {
     let coordinator = start_link(&state, &config).await;
     let answer = join_until_accepted(&state, &config, &coordinator, &lease).await;
     info!(pool = %answer.pool, "temporary machine joined its pool");
-    let mut offered = setup(&state, &coordinator, &answer).await;
+    let mut setup = Setup::start(&state, &answer);
+    let mut offered = match setup.run_env() {
+        Some(env) => apply_join(&state, &coordinator, &answer, env).await,
+        None => false,
+    };
 
     let limits = Limits {
         idle_limit: answer.idle_limit,
@@ -101,18 +109,26 @@ pub(super) async fn run(state: AppState, config: TemporaryConfig) {
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
+        setup.poll(&config, &coordinator).await;
         let activity = match activity(&state).await {
-            Ok(activity) => activity,
+            Ok(mut activity) => {
+                setup.add_run(&mut activity);
+                activity
+            }
             Err(error) => {
                 warn!("temporary machine activity: {error}");
                 continue;
             }
         };
         let decision = clock.observe(&activity, Utc::now(), limits, hold);
-        // a setup or a reopen that failed is tried again each round the
-        // machine is not releasing; until then it takes no CI job
-        if !offered && !matches!(decision, Renewal::Release { .. }) {
-            offered = setup(&state, &coordinator, &answer).await;
+        // applying the join or a reopen that failed is tried again each round
+        // the machine is not releasing; until then, and until its setup
+        // succeeded, it takes no CI job
+        if !offered
+            && !matches!(decision, Renewal::Release { .. })
+            && let Some(env) = setup.run_env()
+        {
+            offered = apply_join(&state, &coordinator, &answer, env).await;
         }
         match decision {
             Renewal::Renew | Renewal::Hold { .. } => {
@@ -240,9 +256,149 @@ async fn join(
     Ok(serde_json::from_slice(&response.body)?)
 }
 
-/// Apply the join answer; whether the machine now offers the pool's class
-async fn setup(state: &AppState, coordinator: &MachineAddress, answer: &JoinAnswer) -> bool {
-    match apply(state, coordinator, answer).await {
+/// Where the pool's setup script is on this machine
+enum Stage {
+    /// It runs, and keeps the machine until its own timeout
+    Running {
+        task: tokio::task::JoinHandle<Result<Vec<(String, String)>, String>>,
+    },
+    /// It succeeded, or the pool has none: runs get these variables
+    Ready { env: Vec<(String, String)> },
+    /// It failed: the machine takes no job, and its coordinator releases it
+    Failed { message: String },
+}
+
+/// The pool's setup script on this machine, and whether its coordinator
+/// heard how it ended
+struct Setup {
+    stage: Stage,
+    pool_env: Vec<(String, String)>,
+    reported: bool,
+}
+
+impl Setup {
+    /// Start the join answer's setup script, if it has one
+    fn start(state: &AppState, answer: &JoinAnswer) -> Self {
+        let Some(script) = answer.setup.clone() else {
+            return Self {
+                stage: Stage::Ready {
+                    env: answer.env.clone(),
+                },
+                pool_env: answer.env.clone(),
+                reported: true,
+            };
+        };
+        info!("running the pool's setup script");
+        let dir = SetupDir::new(&state.home);
+        let pool_env = answer.env.clone();
+        let env = pool_env.clone();
+        let task = tokio::spawn(async move { dir.run(&script, &env).await });
+        Self {
+            stage: Stage::Running { task },
+            pool_env,
+            reported: false,
+        }
+    }
+
+    /// Variables for runs, once the machine may offer the class
+    fn run_env(&self) -> Option<&[(String, String)]> {
+        match &self.stage {
+            Stage::Ready { env } => Some(env),
+            Stage::Running { .. } | Stage::Failed { .. } => None,
+        }
+    }
+
+    /// Count a running setup as a run with fresh output, whatever it
+    /// printed: the stall rule never ends a silent install, which its own
+    /// timeout bounds, so a failed setup always reaches the coordinator
+    fn add_run(&self, activity: &mut Activity) {
+        if let Stage::Running { .. } = &self.stage {
+            activity.runs.push(Utc::now());
+        }
+    }
+
+    /// Take the script's end once it ended, and tell the coordinator until
+    /// it heard
+    async fn poll(&mut self, config: &TemporaryConfig, coordinator: &MachineAddress) {
+        if let Stage::Running { task, .. } = &mut self.stage
+            && task.is_finished()
+        {
+            let ended = task
+                .await
+                .unwrap_or_else(|error| Err(format!("setup task: {error}")));
+            self.stage = match ended {
+                Ok(vars) => {
+                    info!("the pool's setup script succeeded");
+                    Stage::Ready {
+                        env: merge_env(&self.pool_env, vars),
+                    }
+                }
+                Err(message) => {
+                    warn!("the pool's setup script failed: {message}");
+                    Stage::Failed { message }
+                }
+            };
+        }
+        if self.reported {
+            return;
+        }
+        let outcome = match &self.stage {
+            Stage::Running { .. } => return,
+            Stage::Ready { .. } => SetupOutcome::Succeeded,
+            Stage::Failed { message } => SetupOutcome::Failed {
+                message: message.clone(),
+            },
+        };
+        let report = SetupReport {
+            api_version: API_VERSION,
+            slot: config.slot,
+            outcome,
+        };
+        match post(coordinator, SETUP_PATH, &report).await {
+            Ok(()) => self.reported = true,
+            Err(error) => warn!("report the setup to the coordinator: {error}"),
+        }
+    }
+}
+
+/// The pool's variables with the setup's, which win on a shared name
+fn merge_env(pool: &[(String, String)], setup: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = pool
+        .iter()
+        .filter(|(name, _)| !setup.iter().any(|(set, _)| set == name))
+        .cloned()
+        .collect();
+    env.extend(setup);
+    env
+}
+
+/// Send `body` to the coordinator's `path` over the link
+async fn post<T: serde::Serialize>(
+    coordinator: &MachineAddress,
+    path: &str,
+    body: &T,
+) -> Result<(), AppError> {
+    let response = ClusterClient::new(JOIN_TIMEOUT, DEFAULT_MAX_BODY)
+        .post_json(coordinator, path, body)
+        .await
+        .map_err(|error| AppError::Internal {
+            message: error.to_string(),
+        })?;
+    if !response.status.is_success() {
+        return Err(crate::client::map_error(response.status, &response.body));
+    }
+    Ok(())
+}
+
+/// Apply the join answer with the variables runs get; whether the machine
+/// now offers the pool's class
+async fn apply_join(
+    state: &AppState,
+    coordinator: &MachineAddress,
+    answer: &JoinAnswer,
+    env: &[(String, String)],
+) -> bool {
+    match apply(state, coordinator, answer, env).await {
         Ok(()) => true,
         Err(error) => {
             warn!("temporary machine setup: {error}");
@@ -251,12 +407,13 @@ async fn setup(state: &AppState, coordinator: &MachineAddress, answer: &JoinAnsw
     }
 }
 
-/// Know the coordinator as a peer, store the pool's variables for runs, and
-/// offer the pool's class
+/// Know the coordinator as a peer, store the variables for runs, and offer
+/// the pool's class
 async fn apply(
     state: &AppState,
     coordinator: &MachineAddress,
     answer: &JoinAnswer,
+    env: &[(String, String)],
 ) -> Result<(), AppError> {
     // job events go back to the coordinator through this machine's Fleet
     // directory, which discovery alone may not fill on a fresh machine
@@ -267,8 +424,7 @@ async fn apply(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text: String = answer
-        .env
+    let text: String = env
         .iter()
         .map(|(name, value)| format!("{name}={value}\n"))
         .collect();

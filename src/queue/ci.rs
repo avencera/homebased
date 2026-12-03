@@ -8,6 +8,8 @@
 //! sends it there. This module holds the types and pure rules; the store
 //! keeps slots, drains, timeouts, and timings, and the actors carry them out
 
+pub mod submodules;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -395,7 +397,7 @@ impl GitRemote {
 }
 
 /// Full commit id: 40 or 64 lowercase hex digits
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitId(String);
 
 impl CommitId {
@@ -480,6 +482,13 @@ impl Serialize for CommitId {
     }
 }
 
+impl<'de> Deserialize<'de> for CommitId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Serialize for InnerPath {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(serializer)
@@ -497,6 +506,10 @@ pub struct GitCheckout {
     /// are always kept
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keep: Vec<InnerPath>,
+    /// Check out the submodules the commit pins too, recursively, each at
+    /// its pinned commit
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub submodules: bool,
 }
 
 impl GitCheckout {
@@ -511,9 +524,10 @@ impl GitCheckout {
     ///
     /// The wrapper creates the clone on first use, gets the commit from
     /// `source` only when the clone lacks it, checks it out detached, and
-    /// removes untracked files except ignored ones and `keep`. It then
-    /// `exec`s the command, so the command keeps the run's process group and
-    /// the queue's kill reaches it
+    /// removes untracked files except ignored ones and `keep`. With
+    /// `submodules`, it then has `source`'s program check out each pinned
+    /// submodule. It then `exec`s the command, so the command keeps the run's
+    /// process group and the queue's kill reaches it
     #[must_use]
     pub fn wrap(
         &self,
@@ -536,37 +550,58 @@ impl GitCheckout {
             64 => " --object-format=sha256",
             _ => "",
         };
-        let fetch = match source {
-            CommitSource::Remote => format!(
-                "remote={remote}\n\
-                 \x20 git fetch -q --no-tags \"$remote\" \"$commit\" \
-                 || git fetch -q --no-tags \"$remote\" '+refs/heads/*:refs/remotes/homebased-ci/*'\n",
-                remote = shell_quote(self.remote.as_str()),
-            ),
+        let program = shell_quote(&source.program.display().to_string());
+        let home = shell_quote(&source.home.display().to_string());
+        let job = source.job;
+        // a fetch never recurses into submodules: a checked-out one has no
+        // remote of its own, and `ci submodules` gets their commits
+        let fetch = match source.from {
+            CommitFrom::Remote => "\x20 git fetch -q --no-tags --no-recurse-submodules \"$remote\" \"$commit\" \
+                 || git fetch -q --no-tags --no-recurse-submodules \"$remote\" '+refs/heads/*:refs/remotes/homebased-ci/*'\n"
+                .to_owned(),
             // the bundle holds the commit without its parents, so the clone
             // records it as a shallow root first; git then takes the bundle as
             // complete instead of looking for history it never had
-            CommitSource::Bundle { program, home, job } => format!(
+            CommitFrom::Coordinator => format!(
                 "\x20 bundle=$({program} --home {home} ci fetch-bundle {job})\n\
                  \x20 grep -qxF \"$commit\" .git/shallow 2>/dev/null \
                  || printf '%s\\n' \"$commit\" >> .git/shallow\n\
-                 \x20 git fetch -q --no-tags \"$bundle\" \"$commit\"\n",
-                program = shell_quote(&program.display().to_string()),
-                home = shell_quote(&home.display().to_string()),
+                 \x20 git fetch -q --no-tags --no-recurse-submodules \"$bundle\" \"$commit\"\n"
             ),
+        };
+        // a temporary machine never names the remote, which it could not reach
+        let remote = match source.from {
+            CommitFrom::Remote => format!("remote={}\n", shell_quote(self.remote.as_str())),
+            CommitFrom::Coordinator => String::new(),
+        };
+        // a run that asked for no submodules finds their directories empty,
+        // even in a clone an earlier run filled; checking out the commit
+        // leaves a filled one at its old commit
+        let submodules = match (self.submodules, source.from) {
+            (false, _) => {
+                format!("[ ! -d .git/modules ] || {program} --home {home} ci submodules --clear\n")
+            }
+            (true, CommitFrom::Remote) => {
+                format!("{program} --home {home} ci submodules --remote \"$remote\"\n")
+            }
+            (true, CommitFrom::Coordinator) => {
+                format!("{program} --home {home} ci submodules --job {job}\n")
+            }
         };
         let script = format!(
             "set -eu\n\
              dir={dir}\n\
              commit={commit}\n\
+             {remote}\
              if [ ! -d \"$dir/.git\" ]; then mkdir -p \"$dir\" && git init -q{format} \"$dir\"; fi\n\
              cd \"$dir\"\n\
              find .git -name '*.lock' -type f -delete\n\
              if ! git cat-file -e \"$commit^{{commit}}\" 2>/dev/null; then\n\
              {fetch}\
              fi\n\
-             git -c advice.detachedHead=false checkout -q --detach -f \"$commit\"\n\
+             git -c advice.detachedHead=false -c submodule.recurse=false checkout -q --detach -f \"$commit\"\n\
              git clean -ffdq{excludes}\n\
+             {submodules}\
              cd {workdir}\n\
              exec \"$@\"\n",
             dir = shell_quote(&clone.display().to_string()),
@@ -585,49 +620,51 @@ impl GitCheckout {
     }
 }
 
-/// Where a slot's clone gets a commit it lacks
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommitSource {
-    /// Fetch it from the job's remote, with this machine's git credentials
+/// Where a slot's clone gets the commits it lacks
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitFrom {
+    /// Fetch them from the job's remotes, with this machine's git credentials
     Remote,
-    /// Check it out from the one-commit bundle the job's pool coordinator
-    /// made, which `program` downloads through this daemon over the Fleet
-    /// link; a temporary machine holds no git credentials
-    Bundle {
-        /// This daemon's executable
-        program: PathBuf,
-        /// This daemon's state directory
-        home: PathBuf,
-        /// The job whose bundle to download
-        job: super::JobId,
-    },
+    /// Check them out from the one-commit bundles the job's pool coordinator
+    /// made, which this daemon downloads over the Fleet link; a temporary
+    /// machine holds no git credentials
+    Coordinator,
+}
+
+/// What one job's checkout wrapper gets its commits from and calls back
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSource {
+    /// Where its commits come from
+    pub from: CommitFrom,
+    /// This daemon's executable, which downloads bundles and checks out
+    /// submodules
+    pub program: PathBuf,
+    /// This daemon's state directory
+    pub home: PathBuf,
+    /// The job
+    pub job: super::JobId,
 }
 
 /// Where this machine's slot clones get the commits of CI jobs
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommitOrigin {
-    /// From each job's remote
-    Remote,
-    /// From the bundles of the pool coordinator, on a temporary machine;
-    /// `program` is this daemon's executable, which downloads them
-    Coordinator {
-        /// This daemon's executable
-        program: PathBuf,
-    },
+pub struct CommitOrigin {
+    /// From each job's remotes, or from the pool coordinator's bundles on a
+    /// temporary machine
+    pub from: CommitFrom,
+    /// This daemon's executable
+    pub program: PathBuf,
 }
 
 impl CommitOrigin {
-    /// Where job `job`'s run gets its commit, for a daemon whose state
+    /// Where job `job`'s run gets its commits, for a daemon whose state
     /// directory is `home`
     #[must_use]
     pub fn source(&self, home: &Path, job: super::JobId) -> CommitSource {
-        match self {
-            Self::Remote => CommitSource::Remote,
-            Self::Coordinator { program } => CommitSource::Bundle {
-                program: program.clone(),
-                home: home.to_path_buf(),
-                job,
-            },
+        CommitSource {
+            from: self.from,
+            program: self.program.clone(),
+            home: home.to_path_buf(),
+            job,
         }
     }
 }
@@ -651,6 +688,10 @@ struct GitCheckoutWire {
     /// always kept
     #[serde(default)]
     keep: Vec<PathBuf>,
+    /// Check out the submodules the commit pins too, recursively, each at its
+    /// pinned commit
+    #[serde(default)]
+    submodules: bool,
 }
 
 impl<'de> Deserialize<'de> for GitCheckout {
@@ -666,6 +707,7 @@ impl<'de> Deserialize<'de> for GitCheckout {
             remote: GitRemote::parse(&wire.remote).map_err(serde::de::Error::custom)?,
             commit: CommitId::parse(&wire.commit).map_err(serde::de::Error::custom)?,
             keep,
+            submodules: wire.submodules,
         })
     }
 }
@@ -1319,6 +1361,7 @@ mod tests {
             remote: GitRemote::parse("https://example.com/o'brien/cove.git").unwrap(),
             commit: CommitId::parse(&"a".repeat(40)).unwrap(),
             keep: vec![InnerPath::parse("git.keep", Path::new("rust/target")).unwrap()],
+            submodules: false,
         };
         let lane = JobClass::parse("rust").unwrap().lane_name(SlotNumber(2));
         let clone = checkout.clone_dir(Path::new("/ci"), &lane);
@@ -1334,13 +1377,61 @@ mod tests {
         );
         let command =
             CommandLine::try_from_argv(vec!["cargo".into(), "test".into(), "a b".into()]).unwrap();
-        let argv = checkout.wrap(&clone, &InnerPath::top(), &command, &CommitSource::Remote);
+        let argv = checkout.wrap(&clone, &InnerPath::top(), &command, &remote_source());
         assert_eq!(argv[..2], ["sh", "-c"]);
         assert!(argv[2].contains(r"remote='https://example.com/o'\''brien/cove.git'"));
         assert!(argv[2].contains("git clean -ffdq -e 'rust/target'"));
         assert!(argv[2].contains("git init -q \"$dir\""));
         assert!(argv[2].ends_with("exec \"$@\"\n"));
+        assert!(argv[2].contains("[ ! -d .git/modules ] || '/usr/bin/homebased' --home"));
+        assert!(argv[2].contains("ci submodules --clear\n"));
         assert_eq!(argv[3..], ["homebased-ci", "cargo", "test", "a b"]);
+    }
+
+    fn remote_source() -> CommitSource {
+        CommitSource {
+            from: CommitFrom::Remote,
+            program: PathBuf::from("/usr/bin/homebased"),
+            home: PathBuf::from("/home/me/.homebased"),
+            job: crate::queue::JobId::new(),
+        }
+    }
+
+    #[test]
+    fn a_submodule_checkout_calls_back_after_the_clean_and_before_the_workdir() {
+        let mut checkout = GitCheckout {
+            remote: GitRemote::parse("https://example.com/app.git").unwrap(),
+            commit: CommitId::parse(&"d".repeat(40)).unwrap(),
+            keep: Vec::new(),
+            submodules: true,
+        };
+        let command = CommandLine::try_from_argv(vec!["true".into()]).unwrap();
+        let clone = Path::new("/ci/app/rust-1");
+        let remote = checkout.wrap(clone, &InnerPath::top(), &command, &remote_source());
+        let script = &remote[2];
+        let call = script
+            .find("'/usr/bin/homebased' --home '/home/me/.homebased' ci submodules --remote \"$remote\"\n")
+            .unwrap();
+        assert!(script.find("git clean").unwrap() < call);
+        assert!(call < script.find("cd './.'").unwrap());
+
+        let mut source = remote_source();
+        source.from = CommitFrom::Coordinator;
+        let job = source.job;
+        let bundle = checkout.wrap(clone, &InnerPath::top(), &command, &source);
+        assert!(bundle[2].contains(&format!("ci submodules --job {job}\n")));
+        assert!(!bundle[2].contains("example.com"));
+
+        checkout.submodules = false;
+        let serialized = serde_json::to_value(&checkout).unwrap();
+        assert!(serialized.get("submodules").is_none());
+        let parsed: GitCheckout = serde_json::from_value(serde_json::json!({
+            "remote": "https://example.com/app.git",
+            "commit": "d".repeat(40),
+            "submodules": true,
+        }))
+        .unwrap();
+        assert!(parsed.submodules);
     }
 
     #[test]
@@ -1349,9 +1440,11 @@ mod tests {
             remote: GitRemote::parse("git@github.com:me/private.git").unwrap(),
             commit: CommitId::parse(&"c".repeat(40)).unwrap(),
             keep: Vec::new(),
+            submodules: false,
         };
         let job = crate::queue::JobId::new();
-        let source = CommitSource::Bundle {
+        let source = CommitSource {
+            from: CommitFrom::Coordinator,
             program: PathBuf::from("/opt/home based/homebased"),
             home: PathBuf::from("/var/lib/homebased"),
             job,
@@ -1366,7 +1459,10 @@ mod tests {
         assert!(argv[2].contains(&format!(
             "bundle=$('/opt/home based/homebased' --home '/var/lib/homebased' ci fetch-bundle {job})"
         )));
-        assert!(argv[2].contains("git fetch -q --no-tags \"$bundle\" \"$commit\""));
+        assert!(
+            argv[2]
+                .contains("git fetch -q --no-tags --no-recurse-submodules \"$bundle\" \"$commit\"")
+        );
         assert!(!argv[2].contains("github.com"));
     }
 
@@ -1404,6 +1500,7 @@ mod tests {
             remote: GitRemote::parse("/srv/git/app.git").unwrap(),
             commit: CommitId::parse(&"b".repeat(64)).unwrap(),
             keep: Vec::new(),
+            submodules: false,
         };
         let command = CommandLine::try_from_argv(vec!["true".into()]).unwrap();
         let workdir = InnerPath::parse("workdir", Path::new("-")).unwrap();
@@ -1411,7 +1508,7 @@ mod tests {
             Path::new("/ci/app/rust-1"),
             &workdir,
             &command,
-            &CommitSource::Remote,
+            &remote_source(),
         );
         assert!(argv[2].contains("git init -q --object-format=sha256 \"$dir\""));
         assert!(argv[2].contains("cd './-'\n"));

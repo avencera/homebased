@@ -425,6 +425,21 @@ fn a_pool_boots_machines_for_jobs_hands_over_secrets_and_releases_idle_machines(
     // work or reads other machines' tasks
     let member = machine_key(&machines.daemons[&leases[0].lease_id]);
     assert_eq!(link_request(&leases[0], member.clone(), &probe), Some(200));
+    // a pool without a setup script takes no setup report, so a machine
+    // cannot have itself released, or the pool stopped, for a failed setup
+    let report = json!({
+        "api_version": 1,
+        "slot": temporary["slot"].as_str().unwrap(),
+        "outcome": { "outcome": "failed", "message": "made up" },
+    });
+    assert!(
+        link_request(
+            &leases[0],
+            member.clone(),
+            &post("/v1/cluster/pool/setup", &report.to_string())
+        )
+        .is_some_and(|status| status >= 400)
+    );
     for forbidden in [
         post("/v1/cluster/executions", "{}"),
         post("/v1/cluster/messages", "{}"),
@@ -1693,4 +1708,189 @@ fn a_job_cancelled_before_its_machine_is_interrupted_is_not_run_again() {
         json!({ "cause": "cancelled" })
     );
     assert_eq!(lines(&starts), 1);
+}
+
+#[test]
+fn a_setup_script_runs_once_per_machine_before_its_jobs_and_sets_their_variables() {
+    let fake = FakeCloudlease::start(Duration::from_secs(4));
+    // a lease that is never renewed lapses this long after its create, well
+    // inside the silent setup
+    fake.set_boot_grace(Duration::from_secs(10));
+    let origin = coordinator(&fake);
+    let thread = thread(&origin);
+    let env_file = origin.user_home.join("pool.env");
+    fs::write(&env_file, "HF_TOKEN=s3cret\n").unwrap();
+    let setups = origin.user_home.join("setups");
+    // it installs a tool, names it on PATH for runs, and then stays silent
+    // past both `--stall-after` and the heartbeat window, so renewal must go
+    // on while it runs whatever it prints
+    let script = origin.user_home.join("setup.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nset -eu\nmkdir -p \"$PWD/bin\"\n\
+             printf '#!/bin/sh\\necho tool-ran\\n' > \"$PWD/bin/pooltool\"\n\
+             chmod +x \"$PWD/bin/pooltool\"\n\
+             echo \"PATH=$PWD/bin:$PATH\" >> \"$HOMEBASED_SETUP_ENV\"\n\
+             echo \"SEEN_TOKEN=$HF_TOKEN\" >> \"$HOMEBASED_SETUP_ENV\"\n\
+             echo ran >> {}\nsleep 15\n",
+            setups.display()
+        ),
+    )
+    .unwrap();
+    cli(
+        &origin,
+        thread,
+        &[
+            "pool",
+            "create",
+            "tools",
+            "--machine-class",
+            "do-c16",
+            "--max",
+            "1",
+            "--deadline",
+            "1h",
+            "--idle-limit",
+            "1m",
+            "--env-file",
+            &env_file.display().to_string(),
+            "--setup-script",
+            &script.display().to_string(),
+            "--setup-timeout",
+            "2m",
+            "--stall-after",
+            "2s",
+        ],
+    );
+    let outputs = origin.user_home.join("outputs");
+    fs::create_dir_all(&outputs).unwrap();
+    let job_script = format!(
+        "{{ pooltool; echo \"$SEEN_TOKEN\"; }} > {}/$HOMEBASED_JOB_ID",
+        outputs.display()
+    );
+    let jobs = [
+        run(&origin, thread, "tools", &job_script),
+        run(&origin, thread, "tools", &job_script),
+    ];
+
+    let mut machines = Machines::default();
+    assert!(
+        machines.drive(&fake, Duration::from_secs(90), || {
+            jobs.iter().all(|job| final_event(&origin, *job).is_some())
+        }),
+        "jobs never ended: {}",
+        pool(&origin, thread, "tools")
+    );
+    for job in jobs {
+        assert_eq!(
+            final_event(&origin, job).unwrap().event,
+            JobEventKind::JobSucceeded
+        );
+        let written = fs::read_to_string(outputs.join(job.to_string())).unwrap();
+        assert_eq!(written, "tool-ran\ns3cret\n");
+    }
+    // one machine, set up once, which never let its lease lapse, and whose
+    // setup the coordinator heard of; the pool waited for it instead of
+    // asking for a second machine
+    assert_eq!(fs::read_to_string(&setups).unwrap(), "ran\n");
+    let leases = fake.leases();
+    assert_eq!(leases.len(), 1, "{leases:?}");
+    assert_eq!(leases[0].state, "running");
+    let shown = pool(&origin, thread, "tools");
+    assert_eq!(
+        shown["machines"][0]["joined"]["setup"]["outcome"], "succeeded",
+        "{shown}"
+    );
+    // the script stays on the coordinator: neither boot data nor cloudlease
+    // sees it
+    assert!(!leases[0].boot.to_string().contains("pooltool"));
+}
+
+#[test]
+fn a_setup_script_that_keeps_failing_stops_the_pool_and_fails_its_jobs() {
+    let fake = FakeCloudlease::start(Duration::from_secs(4));
+    let origin = coordinator(&fake);
+    let thread = thread(&origin);
+    let script = origin.user_home.join("setup.sh");
+    fs::write(&script, "echo no compiler here\nexit 7\n").unwrap();
+    cli(
+        &origin,
+        thread,
+        &[
+            "pool",
+            "create",
+            "broken",
+            "--machine-class",
+            "do-c16",
+            "--max",
+            "1",
+            "--deadline",
+            "1h",
+            "--setup-script",
+            &script.display().to_string(),
+        ],
+    );
+    let job = run(&origin, thread, "broken", "true");
+
+    // each machine whose setup failed is released at once, and after three
+    // in a row the pool asks for no more
+    let mut machines = Machines::default();
+    assert!(
+        machines.drive(&fake, Duration::from_secs(120), || {
+            pool(&origin, thread, "broken")["state"] == "released"
+        }),
+        "the pool never stopped: {}",
+        pool(&origin, thread, "broken")
+    );
+    let shown = pool(&origin, thread, "broken");
+    assert_eq!(shown["reason"], "setup_failed", "{shown}");
+    assert_eq!(shown["failures"], 3, "{shown}");
+    assert!(
+        shown["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("exit status: 7")
+                && message.contains("no compiler here")),
+        "{shown}"
+    );
+    assert_eq!(fake.leases().len(), 3);
+    for machine in shown["machines"].as_array().unwrap() {
+        assert_eq!(machine["reason"], "setup_failed", "{shown}");
+    }
+    let event = final_event(&origin, job).unwrap();
+    assert_eq!(event.event, JobEventKind::JobFailed);
+    assert_eq!(held_code(&event), "setup_failed");
+}
+
+#[test]
+fn a_setup_script_must_be_readable_text_at_create() {
+    let fake = FakeCloudlease::start(Duration::from_secs(4));
+    let origin = coordinator(&fake);
+    let thread = thread(&origin);
+    let missing = origin.user_home.join("missing.sh");
+    let empty = origin.user_home.join("empty.sh");
+    fs::write(&empty, "").unwrap();
+    for (path, why) in [(&missing, "read"), (&empty, "1 to")] {
+        let output = cli_output(
+            &origin,
+            thread,
+            &[
+                "pool",
+                "create",
+                "nope",
+                "--machine-class",
+                "do-c16",
+                "--max",
+                "1",
+                "--deadline",
+                "1h",
+                "--setup-script",
+                &path.display().to_string(),
+            ],
+        );
+        assert!(!output.status.success());
+        let text = String::from_utf8_lossy(&output.stderr).into_owned()
+            + &String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains(why), "{text}");
+    }
 }
