@@ -161,9 +161,13 @@ fn a_standing_service_runs_until_config_toml_drops_it_and_refuses_service_stop()
     let watcher = pid(&view);
     assert!(process_is_live(watcher));
     assert_eq!(view["restarts"], 0);
+    // macOS temp dirs live under the /var -> /private/var symlink, and the
+    // script's `pwd` prints the resolved path
     let expected = format!(
         "greeting=hi cwd={} arg=--flag",
-        h.user_home.join("watch").display()
+        fs::canonicalize(h.user_home.join("watch"))
+            .unwrap()
+            .display()
     );
     assert!(
         wait_until(Duration::from_secs(5), || h.log(&id).contains(&expected)),
