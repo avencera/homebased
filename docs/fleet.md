@@ -108,6 +108,44 @@ and keep the home relay among them. The private relay runs no QAD.
 | `"off"` (default) | Stays on the relay that won the last full report, usually the private one | No relay tells the endpoint its public address and port, so NAT traversal relies on LAN and Tailscale addresses, port mapping, and the addresses peers observe on a connection |
 | `"n0"` | Moves to an n0 relay at the next report | n0's relays keep discovering the public address; the token only lets this machine reach peers homed on the private relay |
 
+#### Choosing `qad` per machine
+
+A machine behind NAT with `qad = "off"` never learns its public address, so
+it gives up direct paths to peers that are also behind NAT or a stateful
+firewall: neither end can offer the other an address that gets through, and
+the link stays on the relay. Direct paths on the LAN, and to peers with a
+public address on their own interface, still work. A relayed link through a
+private relay can still be much faster than n0's shared relays, so the choice
+is per machine:
+
+- `qad = "off"` for machines that mostly talk to each other on the LAN or to
+  peers with public addresses, so the links that do fall back to a relay use
+  the private one.
+- `qad = "n0"` for a machine that must reach peers behind NAT or a cloud
+  firewall directly, such as a pools coordinator whose machines run on AWS,
+  with `[pools] private_relay_qad = "n0"` for its pool machines. Both ends
+  need it: the override on the pool machines alone does not help when the
+  coordinator is the end behind NAT.
+
+Measured with iroh 1.5 against a Cloudflare Worker relay, a coordinator at
+home behind NAT, and n0's production relays (time from daemon start or from
+the connection appearing to the first direct path; "relayed" means it never
+went direct in the 150 s watched):
+
+| Link | `qad` on each end | Result |
+| --- | --- | --- |
+| Two Linux machines on one LAN | stock iroh (no private relay), 3 runs | direct at 3.7-3.9 s |
+| Two Linux machines on one LAN | `"off"` / `"off"`, 3 runs | both homed on the private relay; direct at 1.6-5.1 s |
+| Two Linux machines on one LAN | `"n0"` / `"n0"`, 2 runs | homed on n0; direct at 1.8-6.1 s |
+| Home machine to a DigitalOcean droplet (public IP on its interface) | `"off"` / `"off"` | direct as soon as the connection appeared |
+| Home machine to an AWS EC2 spot instance (private IP, security group) | `"off"` / `"off"` | relayed through the private relay |
+| Home machine to an AWS EC2 spot instance | `"off"` / `"n0"` (pool override only) | relayed through the private relay |
+| Home machine to an AWS EC2 spot instance | `"n0"` / `"n0"` | direct as soon as the connection appeared |
+| Same instance, plain iroh endpoints | stock / stock, 10 dials | direct at 3.1 s |
+
+Relay-only throughput in the same setup, 10 MiB each way: 2.65-3.82 MiB/s
+through the private relay, 0.11 MiB/s through n0's relays.
+
 
 The daemon reads the token file when it starts: the file holds the token on
 one line, and a missing, empty, or malformed file stops the daemon with an
