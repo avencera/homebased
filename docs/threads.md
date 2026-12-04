@@ -183,7 +183,8 @@ gone on two scans in a row (`deleted`, `session_gone`), so one bad read ends
 nothing; or its T3 thread ran no turn and stayed quiet after its delegated
 task ended or its child link closed, even while it showed `waiting`, for an
 hour with no change in tokens or activity (`finished`), which also ends a watch of the session that thread runs. A
-settle alone ends no watch: opening a settled thread to carry on unsettles it,
+child thread that reported and settled ends the watches on it at once
+(`finished`). A settle alone ends no watch: opening a settled thread to carry on unsettles it,
 and its watches must still be there then. A settled thread never fires. A watch of a session
 ends once the session's record is gone, even while T3 still names it, and a
 running task worker's session counts as live without one. A percent watch on a
