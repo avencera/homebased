@@ -1387,7 +1387,12 @@ impl Pass<'_> {
     ) -> Option<BootPayload> {
         let link = self.state.fleet_link.as_ref()?;
         let hub = link.addr().await;
-        let relays = link.member_relays();
+        let relays = match self.config.private_relay_qad {
+            Some(qad) => link
+                .member_relays()
+                .map_private(|private| private.with_qad(qad)),
+            None => link.member_relays(),
+        };
         let boot = BootPlan {
             pool: &pool.name,
             slot: machine.slot,

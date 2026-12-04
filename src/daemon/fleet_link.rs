@@ -244,7 +244,7 @@ pub struct LinkConnectionView {
     /// When this daemon started using it
     pub since: DateTime<Utc>,
     /// Its open network paths; the selected one carries its traffic
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<LinkPathView>,
 }
 
@@ -293,6 +293,8 @@ impl LinkPathView {
 pub struct PrivateRelayView {
     /// Its URL
     pub url: RelayUrl,
+    /// Which relays run QUIC address discovery
+    pub qad: crate::fleet::iroh::RelayQad,
     /// Set once the endpoint stopped using it, until the daemon restarts;
     /// absent while it is in the endpoint's relay map
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -358,10 +360,14 @@ impl FleetLink {
         let private_relay = relays
             .private()
             .map_or_else(|| "none".to_owned(), |private| private.url().to_string());
+        let qad = relays
+            .private()
+            .map_or_else(|| "n0".to_owned(), |private| private.qad().to_string());
         info!(
             endpoint = %endpoint.id(),
             relays = %relays.setting(),
             private_relay,
+            qad,
             "fleet link listening"
         );
         let link = Self(Arc::new(Shared {
@@ -466,6 +472,7 @@ impl FleetLink {
     pub fn private_relay(&self) -> Option<PrivateRelayView> {
         self.0.relays.private().map(|private| PrivateRelayView {
             url: private.relay.url().clone(),
+            qad: private.relay.qad(),
             dropped: private.dropped.get().cloned(),
         })
     }
@@ -496,8 +503,11 @@ impl FleetLink {
         self.0.endpoint.id()
     }
 
-    /// The allowlist and each id's connection, sorted by endpoint id
-    pub fn peers(&self) -> Vec<LinkPeerView> {
+    /// The allowlist and each id's connection, sorted by endpoint id; the
+    /// connections' paths only for [`LinkDetail::Full`]
+    ///
+    /// [`LinkDetail::Full`]: super::fleet_api::LinkDetail::Full
+    pub fn peers(&self, detail: super::fleet_api::LinkDetail) -> Vec<LinkPeerView> {
         let mut peers: Vec<LinkPeerView> = self
             .0
             .allowed
@@ -512,12 +522,15 @@ impl FleetLink {
                     .map(|attached| LinkConnectionView {
                         dialed_by: Dialer::of(&attached.connection),
                         since: attached.since,
-                        paths: attached
-                            .connection
-                            .paths()
-                            .iter()
-                            .map(|path| LinkPathView::of(&path))
-                            .collect(),
+                        paths: match detail {
+                            super::fleet_api::LinkDetail::Basic => Vec::new(),
+                            super::fleet_api::LinkDetail::Full => attached
+                                .connection
+                                .paths()
+                                .iter()
+                                .map(|path| LinkPathView::of(&path))
+                                .collect(),
+                        },
                     }),
             })
             .collect();
@@ -898,7 +911,7 @@ async fn bind_endpoint(
         LinkRelays::N0(None) => Endpoint::builder(presets::N0),
         // the preset's lookup stays; only its relay map gains the private relay
         LinkRelays::N0(Some(private)) => {
-            Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(private.with_n0_relays()))
+            Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(private.relay_map()))
         }
         LinkRelays::Custom(urls) => {
             Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom(urls.iter().cloned()))

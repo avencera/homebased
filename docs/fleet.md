@@ -88,15 +88,26 @@ relays = "n0"
 [fleet.iroh.private_relay]
 url = "https://relay.example.com/"
 token_file = "/home/me/.config/homebased/relay-token"   # absolute, mode 0600
+# qad = "off"   # default; or "n0", see below
 ```
 
 The URL must be `https` (plain `http` only to a loopback relay, for tests),
 so the token never travels in cleartext, and must not be one of n0's relays.
-The endpoint's relay map is then n0's relays plus this one. n0's relays keep
-address discovery and n0's DNS lookup; the private relay is used without
-QUIC address discovery, and iroh sends the token in its `Authorization:
+The endpoint's relay map is then n0's relays plus this one, and n0's DNS
+lookup stays. iroh sends the token in the private relay's `Authorization:
 Bearer` header. Without the table the endpoint is exactly the plain `"n0"`
 one. A private relay needs `relays = "n0"`.
+
+`qad` picks which relays run QUIC address discovery (QAD), which decides the
+home relay. iroh probes every relay over HTTPS only in a full network report,
+every five minutes; the reports in between measure only relays that run QAD
+and keep the home relay among them. The private relay runs no QAD.
+
+| `qad` | Home relay | Tradeoff |
+| --- | --- | --- |
+| `"off"` (default) | Stays on the relay that won the last full report, usually the private one | No relay tells the endpoint its public address and port, so NAT traversal relies on LAN and Tailscale addresses, port mapping, and the addresses peers observe on a connection |
+| `"n0"` | Moves to an n0 relay at the next report | n0's relays keep discovering the public address; the token only lets this machine reach peers homed on the private relay |
+
 
 The daemon reads the token file when it starts: the file holds the token on
 one line, and a missing, empty, or malformed file stops the daemon with an
@@ -125,10 +136,13 @@ remove the old token from the relay. A machine still holding the old token
 when the relay stops admitting it drops the relay as above and stays
 reachable through n0's relays and direct paths; restart it once its file
 holds the new token. Pool machines keep the token from their boot data for
-their whole life, so keep the old token admitted until every pool machine that
-booted before the coordinator's restart has ended, at the latest its pool's
-deadline; a pool machine whose token the relay refuses cannot reach a
-coordinator homed on that relay except on a direct path. To stop using the relay on a machine, delete its
+their whole life, and a create the coordinator retries after its restart
+sends the boot data it saved before, so keep the old token admitted until
+every pool that was open when the coordinator restarted has ended, at the
+latest its deadline; a pool machine whose token the relay refuses cannot
+reach a coordinator homed on that relay except on a direct path. For the
+same reason, let open pools end before you first give a coordinator a private
+relay. To stop using the relay on a machine, delete its
 `[fleet.iroh.private_relay]` table and restart.
 
 ### Fleet machines over the link
@@ -177,7 +191,9 @@ peer stays unreachable or closes the link at once, as a peer that has not yet
 allowed this daemon's id does. When both dial at once, both keep the connection the
 smaller endpoint id opened.
 
-`homebased --json fleet machines` shows the link: `local.iroh` has this
+`homebased --json fleet machines` shows the link (it asks the daemon for
+`GET /v1/fleet/machines?link=full`; without `?link=full`, as peers ask, only
+the endpoint id, relays, and grants appear): `local.iroh` has this
 daemon's endpoint id, relays, its private relay (`private_relay`, by URL), its
 home relays (`home_relays`: URL, whether it is connected, and its last error),
 and each allowed id with its grant and, when connected, who dialed, since

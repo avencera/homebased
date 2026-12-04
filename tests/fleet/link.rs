@@ -431,11 +431,9 @@ fn two_machines_that_dial_each_other_keep_one_connection() {
         .filter(|path| path["selected"] == true)
         .collect();
     assert_eq!(selected.len(), 1, "{paths}");
-    assert_eq!(
-        selected[0]["via"]["direct"],
-        format!("127.0.0.1:{right_port}"),
-        "{paths}"
-    );
+    // any of this host's addresses, loopback or not, on the peer's port
+    let direct = selected[0]["via"]["direct"].as_str().unwrap_or_default();
+    assert!(direct.ends_with(&format!(":{right_port}")), "{paths}");
 
     // a peer that died without closing the connection is served again well
     // before the dead connection's 12-second idle timeout
@@ -589,6 +587,20 @@ fn a_private_relay_that_refuses_the_token_is_dropped_for_n0s_relays() {
         "the relay never saw the token"
     );
     assert!(!inventory.to_string().contains(secret), "{inventory}");
+    // peers read the inventory without `?link=full` and get the v1 fields
+    // only, which daemons from before the relay fields can still parse
+    let mut stream = TcpStream::connect(("127.0.0.1", daemon.port)).unwrap();
+    stream
+        .write_all(b"GET /v1/fleet/machines HTTP/1.0\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let body: Value = serde_json::from_str(answer.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let basic = &body["local"]["iroh"];
+    assert_eq!(basic["relays"], "n0", "{body}");
+    let mut keys: Vec<&String> = basic.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["endpoint", "peers", "relays"], "{body}");
     // once dropped it is no longer a home relay. Whether n0's relays take
     // over needs the internet, which this test does not; the Fleet rollout
     // checks that
