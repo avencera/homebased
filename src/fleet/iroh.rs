@@ -166,18 +166,64 @@ impl fmt::Debug for RelayToken {
     }
 }
 
+/// Which relays run QUIC address discovery (QAD) in a relay map that has a
+/// private relay, which decides whether the private relay stays the home relay
+///
+/// iroh probes every relay over HTTPS only in a full report, every five
+/// minutes, and in the reports between keeps the home relay among the relays
+/// that answered QAD. The private relay runs no QAD, so with n0's relays
+/// running it the home moves to n0 at the next report
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayQad {
+    /// No relay runs QAD, so the home relay that won the last full report,
+    /// usually the private one, stays. The endpoint learns its public address
+    /// only from its LAN and Tailscale addresses, port mapping, and what peers
+    /// report on a connection, not from a relay
+    #[default]
+    Off,
+    /// n0's relays run QAD and become the home relay; the token only lets the
+    /// endpoint reach peers homed on the private relay
+    N0,
+}
+
+impl fmt::Display for RelayQad {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::N0 => "n0",
+        })
+    }
+}
+
 /// A relay that admits only bearers of its token, used beside n0's relays
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateRelay {
     url: RelayUrl,
     token: RelayToken,
+    qad: RelayQad,
 }
 
 impl PrivateRelay {
-    /// The relay at `url`, dialed with `token`
+    /// The relay at `url`, dialed with `token`, in a map whose QAD is `qad`
     #[must_use]
-    pub fn new(url: RelayUrl, token: RelayToken) -> Self {
-        Self { url, token }
+    pub fn new(url: RelayUrl, token: RelayToken, qad: RelayQad) -> Self {
+        Self { url, token, qad }
+    }
+
+    /// The same relay in a map whose QAD is `qad`
+    #[must_use]
+    pub fn with_qad(&self, qad: RelayQad) -> Self {
+        Self {
+            qad,
+            ..self.clone()
+        }
+    }
+
+    /// Which relays of its map run QAD
+    #[must_use]
+    pub fn qad(&self) -> RelayQad {
+        self.qad
     }
 
     /// Its URL, which is not secret
@@ -199,13 +245,21 @@ impl PrivateRelay {
         RelayConfig::new(self.url.clone(), None).with_auth_token(self.token.expose())
     }
 
-    /// n0's production relays and this one: the relay map of an endpoint
-    /// that keeps n0's relays, address discovery, and lookup, and may home
-    /// on this relay. iroh's `Debug` of the map shows the token, so it goes
-    /// straight to the endpoint
+    /// n0's production relays and this one, with QAD on n0's relays only
+    /// for [`RelayQad::N0`]: the relay map of an endpoint that keeps n0's
+    /// relays and lookup. iroh's `Debug` of the map shows the token, so it
+    /// goes straight to the endpoint
     #[must_use]
-    pub(crate) fn with_n0_relays(&self) -> RelayMap {
-        let map = iroh::defaults::prod::default_relay_map();
+    pub(crate) fn relay_map(&self) -> RelayMap {
+        let n0 = iroh::defaults::prod::default_relay_map();
+        let map = match self.qad {
+            RelayQad::N0 => n0,
+            RelayQad::Off => n0
+                .urls::<Vec<RelayUrl>>()
+                .into_iter()
+                .map(|url| RelayConfig::new(url, None))
+                .collect(),
+        };
         map.insert(self.url.clone(), self.relay_config().into());
         map
     }
@@ -227,6 +281,9 @@ pub struct PrivateRelaySource {
     pub url: RelayUrl,
     /// Absolute path of an owner-only file holding the token
     pub token_file: PathBuf,
+    /// Which relays run QAD
+    #[serde(default)]
+    pub qad: RelayQad,
 }
 
 impl PrivateRelaySource {
@@ -247,8 +304,17 @@ impl PrivateRelaySource {
                 self.url
             ));
         }
+        // hosts compare without case or a trailing dot, which name the same relay
+        let host = |url: &RelayUrl| {
+            url.host_str()
+                .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        };
         let n0 = iroh::defaults::prod::default_relay_map();
-        if n0.urls::<Vec<RelayUrl>>().contains(&self.url) {
+        if n0
+            .urls::<Vec<RelayUrl>>()
+            .iter()
+            .any(|n0_url| host(n0_url) == host(&self.url))
+        {
             return Err(format!("{} is one of n0's relays", self.url));
         }
         Ok(())
@@ -266,7 +332,7 @@ impl PrivateRelaySource {
                 "relay token file is readable by other users; chmod 600 it"
             );
         }
-        Ok(PrivateRelay::new(self.url.clone(), token))
+        Ok(PrivateRelay::new(self.url.clone(), token, self.qad))
     }
 }
 
@@ -407,19 +473,24 @@ mod tests {
     fn a_private_relay_joins_n0s_relays_without_qad_and_never_shows_its_token() {
         let secret = "s3cret-relay-token";
         let url: RelayUrl = "https://relay.example.net".parse().unwrap();
-        let private = PrivateRelay::new(url.clone(), RelayToken::parse(secret).unwrap());
-
-        let map = private.with_n0_relays();
+        let private = PrivateRelay::new(
+            url.clone(),
+            RelayToken::parse(secret).unwrap(),
+            RelayQad::Off,
+        );
         let n0 = iroh::defaults::prod::default_relay_map();
-        assert_eq!(map.len(), n0.len() + 1);
-        let entry = map.get(&url).unwrap();
-        assert_eq!(entry.quic, None);
-        assert_eq!(entry.auth_token.as_deref(), Some(secret));
-        for n0_url in n0.urls::<Vec<RelayUrl>>() {
-            let entry = map.get(&n0_url).unwrap();
-            // n0's relays keep address discovery and carry no token
-            assert!(entry.quic.is_some(), "{n0_url}");
-            assert_eq!(entry.auth_token, None, "{n0_url}");
+        for qad in [RelayQad::Off, RelayQad::N0] {
+            let map = private.with_qad(qad).relay_map();
+            assert_eq!(map.len(), n0.len() + 1, "{qad}");
+            let entry = map.get(&url).unwrap();
+            assert_eq!(entry.quic, None);
+            assert_eq!(entry.auth_token.as_deref(), Some(secret));
+            for n0_url in n0.urls::<Vec<RelayUrl>>() {
+                let entry = map.get(&n0_url).unwrap();
+                // n0's relays carry no token, and run QAD only in N0 mode
+                assert_eq!(entry.quic.is_some(), qad == RelayQad::N0, "{qad} {n0_url}");
+                assert_eq!(entry.auth_token, None, "{n0_url}");
+            }
         }
 
         let relays = LinkRelays::N0(Some(private.clone()));
@@ -473,6 +544,7 @@ mod tests {
         let source = PrivateRelaySource {
             url: "https://relay.example.net".parse().unwrap(),
             token_file: "/etc/homebased/relay-token".into(),
+            qad: RelayQad::Off,
         };
         assert_eq!(
             LinkRelays::new(Relays::N0, Some(source.clone())).unwrap(),

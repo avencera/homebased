@@ -42,7 +42,7 @@ pub async fn run(ctx: &Ctx, command: FleetCommand) -> Result<ExitCode, AppError>
     let client = Client::new(ctx.home.sock_path());
     let value = match command {
         FleetCommand::Machines => {
-            let body: MachinesBody = decode(client.get("/v1/fleet/machines").await?)?;
+            let body: MachinesBody = decode(client.get("/v1/fleet/machines?link=full").await?)?;
             serde_json::to_value(body)?
         }
         FleetCommand::Discover => {

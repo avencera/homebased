@@ -1,6 +1,6 @@
 //! Local fleet control and read-only machine inventory.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -51,7 +51,7 @@ pub struct LocalLinkView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_relay: Option<PrivateRelayView>,
     /// Its home relays, where peers reach it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home_relays: Vec<HomeRelayView>,
     /// Endpoint ids it serves, and the connection to each.
     pub peers: Vec<LinkPeerView>,
@@ -218,11 +218,32 @@ async fn origin_inbox_detail(
     }))
 }
 
-async fn machines(State(state): State<AppState>) -> Json<MachinesBody> {
-    Json(inventory(&state).await)
+/// How much of the Fleet link `GET /v1/fleet/machines` shows
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkDetail {
+    /// The v1 fields only, which daemons of every version read
+    #[default]
+    Basic,
+    /// Also the private relay, home relays, and each connection's paths,
+    /// with `?link=full`; daemons older than these fields refuse them
+    Full,
 }
 
-async fn inventory(state: &AppState) -> MachinesBody {
+#[derive(Debug, Default, Deserialize)]
+struct MachinesQuery {
+    #[serde(default)]
+    link: LinkDetail,
+}
+
+async fn machines(
+    State(state): State<AppState>,
+    Query(query): Query<MachinesQuery>,
+) -> Json<MachinesBody> {
+    Json(inventory(&state, query.link).await)
+}
+
+async fn inventory(state: &AppState, detail: LinkDetail) -> MachinesBody {
     let (advertised, identity, machines, unresolved) = match state.fleet.handle() {
         Some(fleet) => (
             fleet.advertisement().addresses.clone(),
@@ -247,9 +268,15 @@ async fn inventory(state: &AppState) -> MachinesBody {
             iroh: state.fleet_link.as_ref().map(|link| LocalLinkView {
                 endpoint: link.id(),
                 relays: link.relays(),
-                private_relay: link.private_relay(),
-                home_relays: link.home_relays(),
-                peers: link.peers(),
+                private_relay: match detail {
+                    LinkDetail::Basic => None,
+                    LinkDetail::Full => link.private_relay(),
+                },
+                home_relays: match detail {
+                    LinkDetail::Basic => Vec::new(),
+                    LinkDetail::Full => link.home_relays(),
+                },
+                peers: link.peers(detail),
             }),
         },
         machines,
@@ -271,7 +298,7 @@ async fn discover(
     let round = enabled(&state)?.discover_now().await;
     Ok(Json(DiscoverBody {
         round,
-        inventory: inventory(&state).await,
+        inventory: inventory(&state, LinkDetail::Full).await,
     }))
 }
 

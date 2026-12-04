@@ -147,6 +147,10 @@ pub struct PoolsConfig {
     /// Time between passes over each pool
     #[serde(with = "humantime_serde")]
     pub reconcile_interval: std::time::Duration,
+    /// QAD mode of the private relay on pool machines, instead of this
+    /// daemon's own; needs `[fleet.iroh.private_relay]`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_relay_qad: Option<crate::fleet::iroh::RelayQad>,
 }
 
 /// The pool slot a temporary machine fills
@@ -397,10 +401,15 @@ impl Config {
                 .next()
                 .map_or(0, |part| part.chars().count())
                 + 1;
-            // the key or table header, never the value after `=`
+            // the key or table header, never the value after `=`, and only
+            // when it looks like one rather than a line of a multiline value
             let source = text.lines().nth(line - 1).unwrap_or_default();
             let key = source.split('=').next().unwrap_or_default().trim();
-            if key.is_empty() {
+            let key_like = key.len() <= 64
+                && key.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '[' | ']' | ' ')
+                });
+            if key.is_empty() || !key_like {
                 format!("line {line}, column {column}: {message}")
             } else {
                 format!("line {line}, column {column} at `{key}`: {message}")
@@ -539,6 +548,8 @@ struct RawPools {
     homebased_archive: Option<RawArchive>,
     #[serde(default)]
     reconcile_interval: Option<String>,
+    #[serde(default)]
+    private_relay_qad: Option<crate::fleet::iroh::RelayQad>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -586,6 +597,7 @@ impl RawPools {
             cloudlease_token_file: self.cloudlease_token_file,
             machine_install,
             reconcile_interval,
+            private_relay_qad: self.private_relay_qad,
         })
     }
 }
@@ -1131,11 +1143,9 @@ struct RawIroh {
 impl RawIroh {
     fn validate(self) -> Result<IrohConfig, String> {
         if let Some(private) = &self.private_relay {
+            // no path in the error: a token pasted here must not be echoed
             if !private.token_file.is_absolute() {
-                return Err(format!(
-                    "fleet.iroh.private_relay.token_file must be absolute, got {}",
-                    private.token_file.display()
-                ));
+                return Err("fleet.iroh.private_relay.token_file must be an absolute path".into());
             }
             private
                 .check_url()
@@ -1327,6 +1337,16 @@ impl RawConfig {
                 "temporary needs fleet.enabled = true and [fleet.iroh] to join its coordinator"
                     .into(),
             );
+        }
+        let has_private_relay = iroh
+            .as_ref()
+            .is_some_and(|iroh| iroh.relays.private().is_some());
+        if pools
+            .as_ref()
+            .is_some_and(|pools| pools.private_relay_qad.is_some())
+            && !has_private_relay
+        {
+            return Err("pools.private_relay_qad needs [fleet.iroh.private_relay]".into());
         }
         if pools.is_some() && !(enabled && iroh.is_some()) {
             return Err(
@@ -1775,7 +1795,7 @@ address = "http://training:7677"
 
     #[test]
     fn a_private_relay_joins_n0_only_and_shows_its_token_file_not_its_token() {
-        use crate::fleet::iroh::{LinkRelays, PrivateRelaySource, Relays};
+        use crate::fleet::iroh::{LinkRelays, PrivateRelaySource, RelayQad, Relays};
 
         let parse = |iroh: &str| Config::parse(&format!("[fleet]\nenabled = true\n{iroh}\n"));
         let relays = |config: &Config| {
@@ -1799,6 +1819,7 @@ address = "http://training:7677"
         let source = PrivateRelaySource {
             url: "https://relay.example.net".parse().unwrap(),
             token_file: "/etc/homebased/relay-token".into(),
+            qad: RelayQad::Off,
         };
         assert_eq!(relays(&config), LinkRelays::N0(Some(source.clone())));
         assert_eq!(relays(&config).setting(), Relays::N0);
@@ -1815,6 +1836,7 @@ address = "http://training:7677"
             iroh["private_relay"]["token_file"],
             "/etc/homebased/relay-token"
         );
+        assert_eq!(iroh["private_relay"]["qad"], "off");
         let shown = serde_json::to_value(&plain.fleet).unwrap();
         assert_eq!(shown["iroh"]["relays"], "n0");
         assert!(shown["iroh"].get("private_relay").is_none(), "{shown}");
@@ -1830,7 +1852,7 @@ address = "http://training:7677"
             ),
             (
                 "[fleet.iroh.private_relay]\nurl = \"https://relay.example.net\"\ntoken_file = \"relay-token\"".into(),
-                "must be absolute",
+                "must be an absolute path",
             ),
             (
                 "[fleet.iroh.private_relay]\nurl = \"https://relay.example.net\"".into(),
@@ -1848,6 +1870,18 @@ address = "http://training:7677"
                 "[fleet.iroh.private_relay]\nurl = \"https://use1-1.relay.n0.iroh.link./\"\ntoken_file = \"/etc/homebased/relay-token\"".into(),
                 "is one of n0's relays",
             ),
+            (
+                "[fleet.iroh.private_relay]\nurl = \"https://USE1-1.relay.n0.iroh.link/\"\ntoken_file = \"/etc/homebased/relay-token\"".into(),
+                "is one of n0's relays",
+            ),
+            (
+                "[fleet.iroh.private_relay]\nurl = \"https://relay.example.net\"\ntoken_file = \"inl1ne-s3cret\"".into(),
+                "must be an absolute path",
+            ),
+            (
+                "[fleet.iroh.private_relay]\nurl = \"https://relay.example.net\"\ntoken_file = \"\"\"\ninl1ne-s3cret\n".into(),
+                "line",
+            ),
         ];
         for (iroh, message) in refused {
             let err = parse(&iroh).unwrap_err();
@@ -1861,6 +1895,22 @@ address = "http://training:7677"
         .unwrap_err();
         assert!(err.starts_with("line 7, column 1 at `token`: "), "{err}");
         assert!(!err.contains("inl1ne-s3cret"), "{err}");
+        // QAD is off on every relay unless n0's should keep it
+        assert_eq!(
+            relays(&parse(&format!("[fleet.iroh]\n{private}\nqad = \"n0\"")).unwrap())
+                .private()
+                .unwrap()
+                .qad,
+            RelayQad::N0
+        );
+        let err = parse(&format!("[fleet.iroh]\n{private}\nqad = \"all\"")).unwrap_err();
+        assert!(err.contains("unknown variant"), "{err}");
+        let pools = "[pools]\ncloudlease_url = \"https://cl.example\"\ncloudlease_token_file = \"/etc/cl-token\"\nprivate_relay_qad = \"n0\"\n";
+        let config = parse(&format!("[fleet.iroh]\n{private}\n{pools}")).unwrap();
+        assert_eq!(config.pools.unwrap().private_relay_qad, Some(RelayQad::N0));
+        let err = parse(&format!("[fleet.iroh]\n{pools}")).unwrap_err();
+        assert!(err.contains("needs [fleet.iroh.private_relay]"), "{err}");
+
         // a loopback relay may use plain http, as a local test relay does
         let local = "[fleet.iroh.private_relay]\nurl = \"http://127.0.0.1:3340\"\ntoken_file = \"/etc/homebased/relay-token\"";
         parse(local).unwrap();
