@@ -298,7 +298,8 @@ async fn discover(
     let round = enabled(&state)?.discover_now().await;
     Ok(Json(DiscoverBody {
         round,
-        inventory: inventory(&state, LinkDetail::Full).await,
+        // the v1 shape, which `fleet discover` of every version reads
+        inventory: inventory(&state, LinkDetail::Basic).await,
     }))
 }
 
