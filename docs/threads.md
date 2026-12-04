@@ -180,15 +180,18 @@ Every firing event carries
 `THREAD_WATCH_ENDED`. Any other end sends `THREAD_WATCH_ENDED`: the watch is
 removed with `thread unwatch`; its thread is archived (`archived`), or found
 gone on two scans in a row (`deleted`, `session_gone`), so one bad read ends
-nothing; or its T3 thread stayed done, settled or finished with its task, for an
-hour with no change in tokens or activity (`finished`), which also ends a
-watch of the session that thread runs. A watch of a session
+nothing; or its T3 thread stayed idle after its delegated task ended or its
+child link closed, for an hour with no change in tokens or activity
+(`finished`), which also ends a watch of the session that thread runs. A
+settle alone ends no watch: opening a settled thread to carry on unsettles it,
+and its watches must still be there then. A settled thread never fires. A watch of a session
 ends once the session's record is gone, even while T3 still names it, and a
 running task worker's session counts as live without one. A percent watch on a
 T3 thread that starts running Claude Code ends with reason
 `no_context_window`. The watches of a caller that runs in a T3 thread on this
 machine end with `caller_gone` once that thread is archived, is gone on two
-scans, or stays settled or finished for an hour without activity; that end
+scans, or stays idle for an hour without activity after its delegated task
+ended or its child link closed, but never because it is settled; that end
 event, and any earlier event of the watch still undelivered, reaches a running
 `homebased wait` but never wakes the caller. No watch event is delivered to a
 caller whose T3 thread is archived or deleted, whatever ended the watch, so a

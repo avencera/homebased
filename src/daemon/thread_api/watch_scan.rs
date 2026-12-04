@@ -10,14 +10,18 @@
 //! are until the next scan
 //!
 //! A watch also ends once nothing it could report is left: when its T3 thread
-//! stays finished, settled or idle after its delegated task ended, for
-//! [`QUIET_FINISHED`] without activity, and when the T3 thread that receives
-//! its events, always on this machine, is archived or deleted or stays
-//! finished as long. A child thread that has reported and settled ends its
-//! watches at once. A finished thread never fires, so a watch never compacts
-//! a thread whose work is done, whether the watch names it or its session. A thread found gone ends its watch only after
-//! [`GONE_SCANS`] scans in a row, so one bad read does not. The counts and
-//! clocks live in memory: a restart starts them over, which only delays an end
+//! stays idle after its delegated task ended, or after its child link
+//! closed, for [`QUIET_FINISHED`] without activity, and when the T3 thread
+//! that receives its events, always on this machine, is archived or deleted
+//! or stays ended as long. A child thread that has reported and settled ends
+//! its watches at once. A settle alone ends nothing, on either side: anyone
+//! can undo it, and T3 does when the thread is opened to carry on, so a
+//! watch must still be there then. A done thread, settled or ended, never
+//! fires, so a watch never compacts a thread whose work is done, whether the
+//! watch names it or its session. A thread found gone ends its watch only
+//! after [`GONE_SCANS`] scans in a row, so one bad read does not. The counts
+//! and clocks live in memory: a restart starts them over, which only delays
+//! an end
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,7 +36,7 @@ use crate::daemon::compaction_log::Trigger;
 use crate::domain::{API_VERSION, ThreadId};
 use crate::machine::MachineId;
 use crate::store::{WatchRecord, WatchUpdate};
-use crate::thread_ref::{Provider, ThreadContext, ThreadHost, ThreadState};
+use crate::thread_ref::{Provider, Rest, ThreadContext, ThreadHost, ThreadState};
 use crate::thread_watch::{
     CompactOutcome, StallAfter, ThreadWatch, Threshold, WatchAction, WatchCondition,
     WatchEndReason, WatchEventKind, WatchId, WatchTarget,
@@ -42,8 +46,8 @@ use crate::thread_watch::{
 /// the watch ends, so a T3 file that is briefly missing ends nothing
 pub(crate) const GONE_SCANS: u8 = 2;
 
-/// How long a finished thread must stay quiet before the watches on it, or
-/// the watches it made, end
+/// How long a thread whose work ended must stay quiet before the watches on
+/// it, or the watches it made, end
 pub(crate) const QUIET_FINISHED: TimeDelta = TimeDelta::hours(1);
 
 /// What the scan remembers of each watch from one run to the next
@@ -288,6 +292,9 @@ pub(crate) fn owner_seen<'a>(
 }
 
 /// Whether a watch's caller is gone for good, so nothing would read its events
+///
+/// A settled caller is not: settling is undone when the thread is opened to
+/// carry on, and its watches must still be there then
 fn caller_gone(seen: CallerSeen<'_>, track: &mut Track, clock: Clock) -> bool {
     match seen {
         CallerSeen::Untracked => {
@@ -296,7 +303,7 @@ fn caller_gone(seen: CallerSeen<'_>, track: &mut Track, clock: Clock) -> bool {
         }
         CallerSeen::Gone => track.gone(),
         CallerSeen::T3(thread) if thread.state == ThreadState::Archived => true,
-        CallerSeen::T3(thread) => track.quiet_for(thread, thread.done(), clock),
+        CallerSeen::T3(thread) => track.quiet_for(thread, thread.rest() == Rest::Ended, clock),
     }
 }
 
@@ -375,7 +382,9 @@ fn decide<'a>(
     if finished && reported(thread) {
         return Decision::End(WatchEndReason::Finished, Some(thread));
     }
-    if track.quiet_for(thread, finished, clock) {
+    // a settle alone is undone when the thread is opened to carry on, so only
+    // work that ended ends the watch
+    if track.quiet_for(thread, thread.rest() == Rest::Ended, clock) {
         return Decision::End(WatchEndReason::Finished, Some(thread));
     }
     match watch.condition {
@@ -776,11 +785,11 @@ fn next_action(
                 }
             ),
             Some(WatchEndReason::Finished) => format!(
-                "The watch ended because the thread is done: it stayed settled, or idle after its delegated task ended, with no activity for an hour. Nothing to do; if it takes new work, watch {} again with `homebased thread watch`",
+                "The watch ended because the thread is done: it reported and settled, or stayed idle after its delegated task ended or its child link closed, with no activity for an hour. Nothing to do; if it takes new work, watch {} again with `homebased thread watch`",
                 watch.reference
             ),
             Some(WatchEndReason::CallerGone) => {
-                "The watch ended because the thread it reports to was archived or deleted, or stayed done with no activity for an hour; nothing more will arrive for it".into()
+                "The watch ended because the thread it reports to was archived or deleted, or stayed idle with no activity for an hour after its delegated task ended or its child link closed; nothing more will arrive for it".into()
             }
             Some(WatchEndReason::Archived) => {
                 format!("The watch ended because the T3 thread was archived. {again}")
@@ -1023,14 +1032,20 @@ mod tests {
             "{next}"
         );
 
-        // a delegate whose task ended, or a settled thread, owes nothing
-        for finish in [
-            |thread: &mut ThreadContext| thread.task_finished = true,
-            |thread: &mut ThreadContext| {
-                thread.settled = true;
-                thread.state = ThreadState::Settled;
-            },
-        ] {
+        // a delegate whose task ended, or a settled thread, owes nothing; only
+        // the ended task ends the watch, since opening the thread undoes a settle
+        type Finish = fn(&mut ThreadContext);
+        let ends: [(Finish, bool); 2] = [
+            (|thread| thread.task_finished = true, true),
+            (
+                |thread| {
+                    thread.settled = true;
+                    thread.state = ThreadState::Settled;
+                },
+                false,
+            ),
+        ];
+        for (finish, ends) in ends {
             let mut quiet = watch(caller, t3_target(local), false);
             quiet.condition = stall.condition;
             quiet.reference = format!("quiet-{}", WatchId::new());
@@ -1047,12 +1062,15 @@ mod tests {
                     .step_at(&store, local, record.watch.id, &done, at(30))
                     .is_empty()
             );
-            assert_eq!(
-                scans.step_at(&store, local, record.watch.id, &done, at(95)),
-                [WatchEventKind::Ended]
-            );
-            let ended = store.watch_record(record.watch.id).unwrap().unwrap();
-            assert_eq!(ended.end_reason, Some(WatchEndReason::Finished));
+            let later = scans.step_at(&store, local, record.watch.id, &done, at(95));
+            let after = store.watch_record(record.watch.id).unwrap().unwrap();
+            if ends {
+                assert_eq!(later, [WatchEventKind::Ended]);
+                assert_eq!(after.end_reason, Some(WatchEndReason::Finished));
+            } else {
+                assert!(later.is_empty(), "{later:?}");
+                assert_eq!(after.end_reason, None);
+            }
         }
     }
 
@@ -1334,19 +1352,41 @@ mod tests {
         }];
         assert_eq!(scans.decide(&armed, &running, at(3)), Decision::Unchanged);
 
-        // quiet and finished for the full hour ends the watch
+        // quiet for the full hour after its task ended ends the watch
         let mut scans = Scans::default();
-        assert_eq!(scans.decide(&armed, &settled, at(0)), Decision::Unchanged);
-        assert_eq!(scans.decide(&armed, &settled, at(59)), Decision::Unchanged);
         assert_eq!(
-            scans.decide(&armed, &settled, at(60)),
-            Decision::End(WatchEndReason::Finished, Some(&settled[0]))
+            scans.decide(&armed, &delegate_done, at(0)),
+            Decision::Unchanged
         );
+        assert_eq!(
+            scans.decide(&armed, &delegate_done, at(59)),
+            Decision::Unchanged
+        );
+        assert_eq!(
+            scans.decide(&armed, &delegate_done, at(60)),
+            Decision::End(WatchEndReason::Finished, Some(&delegate_done[0]))
+        );
+        // a settle alone never ends it, since opening the thread undoes it
+        let mut scans = Scans::default();
+        for minute in [0, 60, 600, 6000] {
+            assert_eq!(
+                scans.decide(&armed, &settled, at(minute)),
+                Decision::Unchanged
+            );
+        }
 
         // new tokens or activity start the clock over, and so does new work
+        let ended = |tokens| {
+            let mut ended = thread(local, tokens, ThreadState::Idle);
+            ended.task_finished = true;
+            ended
+        };
         let mut scans = Scans::default();
-        assert_eq!(scans.decide(&armed, &settled, at(0)), Decision::Unchanged);
-        let grew = [thread(local, 205_000, ThreadState::Settled)];
+        assert_eq!(
+            scans.decide(&armed, &delegate_done, at(0)),
+            Decision::Unchanged
+        );
+        let grew = [ended(205_000)];
         assert_eq!(scans.decide(&armed, &grew, at(30)), Decision::Unchanged);
         assert_eq!(scans.decide(&armed, &grew, at(89)), Decision::Unchanged);
         let active = [{
@@ -1384,6 +1424,10 @@ mod tests {
             Decision::Unchanged
         );
         assert_eq!(
+            scans.decide(&by_session, &settled, at(90)),
+            Decision::Unchanged
+        );
+        assert_eq!(
             scans.decide(&by_session, &delegate_done, at(30)),
             Decision::Unchanged
         );
@@ -1418,14 +1462,18 @@ mod tests {
             waiting
         };
 
-        for done in [[waiting(true, false)], [waiting(false, true)]] {
-            let mut scans = Scans::default();
-            assert_eq!(scans.decide(&armed, &done, at(0)), Decision::Unchanged);
-            assert_eq!(
-                scans.decide(&armed, &done, at(60)),
-                Decision::End(WatchEndReason::Finished, Some(&done[0]))
-            );
-        }
+        // both never fire, but only the ended task ends the watch
+        let ended = [waiting(true, false)];
+        let mut scans = Scans::default();
+        assert_eq!(scans.decide(&armed, &ended, at(0)), Decision::Unchanged);
+        assert_eq!(
+            scans.decide(&armed, &ended, at(60)),
+            Decision::End(WatchEndReason::Finished, Some(&ended[0]))
+        );
+        let settled = [waiting(false, true)];
+        let mut scans = Scans::default();
+        assert_eq!(scans.decide(&armed, &settled, at(0)), Decision::Unchanged);
+        assert_eq!(scans.decide(&armed, &settled, at(60)), Decision::Unchanged);
         // waiting with work T3 still runs is no done thread
         let working = [waiting(false, false)];
         assert_eq!(
@@ -1492,12 +1540,23 @@ mod tests {
         assert!(!gone(caller_seen(&known, &[]), &mut track, 0));
         assert!(gone(caller_seen(&known, &[]), &mut track, 1));
 
-        // settled and quiet for an hour, the caller will read nothing more
+        // its delegated task ended and quiet for an hour, the caller will
+        // read nothing more
+        let ended = [{
+            let mut ended = t3_caller(ThreadState::Idle);
+            ended.task_finished = true;
+            ended
+        }];
+        let mut track = Track::default();
+        assert!(!gone(caller_seen(&known, &ended), &mut track, 0));
+        assert!(!gone(caller_seen(&known, &ended), &mut track, 59));
+        assert!(gone(caller_seen(&known, &ended), &mut track, 60));
+        // a settled caller is still live, since opening it undoes the settle
         let settled = [t3_caller(ThreadState::Settled)];
         let mut track = Track::default();
-        assert!(!gone(caller_seen(&known, &settled), &mut track, 0));
-        assert!(!gone(caller_seen(&known, &settled), &mut track, 59));
-        assert!(gone(caller_seen(&known, &settled), &mut track, 60));
+        for minute in [0, 60, 600, 6000] {
+            assert!(!gone(caller_seen(&known, &settled), &mut track, minute));
+        }
         // a caller that is busy or idle is not done
         let mut track = Track::default();
         for (minute, state) in [(0, ThreadState::Idle), (90, ThreadState::Waiting)] {
