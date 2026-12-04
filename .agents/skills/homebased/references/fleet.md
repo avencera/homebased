@@ -60,6 +60,22 @@ transports = ["http", "iroh"] # omitted: entry's configured transports, HTTP fir
 - To disable LAN HTTP on a link-only machine, set `HOMEBASED_WEB_LISTEN=127.0.0.1:7677` (not `off` — link streams forward to that listener).
 - `fleet machines` shows `local.iroh` and each peer's confirmed `iroh` id. Restart the daemon after config edits.
 
+### Private relay
+
+With `relays = "n0"`, `[fleet.iroh.private_relay]` adds one token-gated relay to n0's relays (n0 lookup and QAD stay; the private relay gets no QAD):
+
+```toml
+[fleet.iroh.private_relay]
+url = "https://relay.example.com/"
+token_file = "/home/me/.config/homebased/relay-token"   # absolute path, mode 0600, token on one line
+```
+
+- The token is read at daemon start; a missing/empty/malformed file stops the daemon (error names the path, never the token). It never appears in `config validate`, `fleet machines`, logs or errors.
+- The private relay usually becomes the home relay, so every machine that dials this one needs the same token; a dialer without it is refused by the relay. A pools coordinator passes it to its pool machines in boot data (`/etc/homebased/relay-token`, 0600).
+- `fleet machines` → `local.iroh.private_relay` (URL; `dropped` once given up), `local.iroh.home_relays` (URL, `connected`, `error`), and per peer `connection.paths` (`via.relay` URL or `via.direct` address, `selected`, `rtt_ms`). Verify relay use with `home_relays[].url` and a `selected` relay path.
+- If the private relay stays home with a failed connection for 30 s (stale token, relay down), the endpoint drops it and uses n0 until restart.
+- Rotate: add the new token to the relay, write it to every machine's token file, `homebased daemon restart` each, then remove the old token from the relay. Remove the table and restart to go back to n0 only.
+
 ## Machine commands
 
 All `fleet` commands use the local socket (`fleet machines` works with Fleet disabled; others require Fleet enabled). Config holds static peers; `fleet add`, UUIDs, and discovery cache live in daemon state (`fleet add` does not edit `config.toml`).

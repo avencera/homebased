@@ -75,6 +75,56 @@ granted. Fleet calls over the link are plain HTTP/1, one exchange per QUIC
 stream, handed to the daemon's own listener, so the Fleet API is the same over
 both.
 
+### Private relay
+
+With `relays = "n0"`, a machine can also use one relay that admits only
+bearers of its token, such as a self-hosted relay that should carry only your
+own traffic:
+
+```toml
+[fleet.iroh]
+relays = "n0"
+
+[fleet.iroh.private_relay]
+url = "https://relay.example.com/"
+token_file = "/home/me/.config/homebased/relay-token"   # absolute, mode 0600
+```
+
+The endpoint's relay map is then n0's relays plus this one. n0's relays keep
+address discovery and n0's DNS lookup; the private relay is used without
+QUIC address discovery, and iroh sends the token in its `Authorization:
+Bearer` header. Without the table the endpoint is exactly the plain `"n0"`
+one. A private relay needs `relays = "n0"`.
+
+The daemon reads the token file when it starts: the file holds the token on
+one line, and a missing, empty, or malformed file stops the daemon with an
+error that names the file but never the token. A file others can read gets a
+warning. The token never appears in `config validate`, `fleet machines`, logs,
+or errors; they show the relay's URL and the file's path.
+
+An endpoint has one home relay, the one that answered its latency probes
+fastest, and a peer reaches it only through that relay. A private relay
+answers those probes without a token, so it usually wins, and then **every
+machine that dials this one needs the token too**: a dialer without it is
+refused by the relay and can reach this machine only on a direct path. Give
+the token to every machine on the link that dials or is dialed by one that has
+it. A pools coordinator passes its token to its pool's
+machines; see [temporary machines](temporary-machines.md#private-relay).
+
+If the private relay stays this endpoint's home relay with a failed connection
+for 30 seconds, because it refuses the token or is down, the endpoint drops it
+and uses n0's relays until the daemon restarts. `fleet machines` then shows
+`private_relay.dropped` with the time and the connection's last error, and
+the daemon logs a warning.
+
+To rotate the token: add the new token to the relay's admitted list, write
+it to every machine's token file, run `homebased daemon restart` on each, then
+remove the old token from the relay. A machine still holding the old token
+when the relay stops admitting it drops the relay as above and stays
+reachable through n0's relays and direct paths; restart it once its file
+holds the new token. To stop using the relay on a machine, delete its
+`[fleet.iroh.private_relay]` table and restart.
+
 ### Fleet machines over the link
 
 Each `[[fleet.machines]]` entry can name a peer's endpoint id next to, or
@@ -122,8 +172,11 @@ allowed this daemon's id does. When both dial at once, both keep the connection 
 smaller endpoint id opened.
 
 `homebased --json fleet machines` shows the link: `local.iroh` has this
-daemon's endpoint id, relays, and each allowed id with its grant and, when
-connected, who dialed and since when. Each peer shows the endpoint id a link
+daemon's endpoint id, relays, its private relay (`private_relay`, by URL), its
+home relays (`home_relays`: URL, whether it is connected, and its last error),
+and each allowed id with its grant and, when connected, who dialed, since
+when, and the connection's open paths (`paths`: each one `via` a relay URL or
+a `direct` address, whether it is `selected`, and its `rtt_ms`). Each peer shows the endpoint id a link
 probe confirmed (`iroh`), and a link address carries the endpoint id it
 forwards to. A link address is a loopback port this daemon opens at each start;
 it is not saved.

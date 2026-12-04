@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use crate::daemon::AppState;
 use crate::daemon::actors::{StoreMsg, call};
 use crate::daemon::cluster::{ExecutionBody, ExecutionView};
-use crate::daemon::fleet_link::LinkPeerView;
+use crate::daemon::fleet_link::{HomeRelayView, LinkPeerView, PrivateRelayView};
 use crate::domain::{API_VERSION, TaskId};
 use crate::error::AppError;
 use crate::events::{EventRouteStatus, FailedInboxEvent};
@@ -47,6 +47,12 @@ pub struct LocalLinkView {
     pub endpoint: iroh::EndpointId,
     /// Relays it uses.
     pub relays: crate::fleet::iroh::Relays,
+    /// The private relay `[fleet.iroh.private_relay]` adds, by URL only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_relay: Option<PrivateRelayView>,
+    /// Its home relays, where peers reach it.
+    #[serde(default)]
+    pub home_relays: Vec<HomeRelayView>,
     /// Endpoint ids it serves, and the connection to each.
     pub peers: Vec<LinkPeerView>,
 }
@@ -241,6 +247,8 @@ async fn inventory(state: &AppState) -> MachinesBody {
             iroh: state.fleet_link.as_ref().map(|link| LocalLinkView {
                 endpoint: link.id(),
                 relays: link.relays(),
+                private_relay: link.private_relay(),
+                home_relays: link.home_relays(),
                 peers: link.peers(),
             }),
         },
