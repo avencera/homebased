@@ -340,8 +340,10 @@ impl TransportKind {
 /// This daemon's iroh endpoint for the Fleet link
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IrohConfig {
-    /// Relays the endpoint uses to find its peers
-    pub relays: crate::fleet::iroh::Relays,
+    /// Relays the endpoint uses to find its peers, with the private relay
+    /// `[fleet.iroh.private_relay]` adds
+    #[serde(flatten)]
+    pub relays: crate::fleet::iroh::LinkRelays<crate::fleet::iroh::PrivateRelaySource>,
     /// IPv4 UDP port of the endpoint; `0` picks one at each start
     pub port: u16,
     /// Endpoint ids, besides those of `[[fleet.machines]]`, that may use the
@@ -1101,6 +1103,26 @@ struct RawIroh {
     port: Option<u16>,
     #[serde(default)]
     peers: Vec<iroh::EndpointId>,
+    #[serde(default)]
+    private_relay: Option<crate::fleet::iroh::PrivateRelaySource>,
+}
+
+impl RawIroh {
+    fn validate(self) -> Result<IrohConfig, String> {
+        if let Some(private) = &self.private_relay
+            && !private.token_file.is_absolute()
+        {
+            return Err(format!(
+                "fleet.iroh.private_relay.token_file must be absolute, got {}",
+                private.token_file.display()
+            ));
+        }
+        Ok(IrohConfig {
+            relays: crate::fleet::iroh::LinkRelays::new(self.relays, self.private_relay)?,
+            port: self.port.unwrap_or(crate::fleet::iroh::DEFAULT_PORT),
+            peers: self.peers.into_iter().collect(),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1264,11 +1286,7 @@ impl RawConfig {
             machines,
             iroh,
         } = self.fleet;
-        let iroh = iroh.map(|raw| IrohConfig {
-            relays: raw.relays,
-            port: raw.port.unwrap_or(crate::fleet::iroh::DEFAULT_PORT),
-            peers: raw.peers.into_iter().collect(),
-        });
+        let iroh = iroh.map(RawIroh::validate).transpose()?;
         let notify = self.notify.validate()?;
         let sleep = self.power.policy();
         let waiting_tasks = self.power.waiting_tasks;
@@ -1293,7 +1311,8 @@ impl RawConfig {
             );
         }
         let discovery = discovery.validate()?;
-        let machines = validate_machines(machines, iroh.as_ref().map(|iroh| &iroh.relays))?;
+        let relays = iroh.as_ref().map(|iroh| iroh.relays.setting());
+        let machines = validate_machines(machines, relays.as_ref())?;
         let fleet = if enabled {
             Fleet::Enabled(FleetSettings {
                 discovery,
@@ -1728,6 +1747,80 @@ address = "http://training:7677"
         );
         let err = Config::parse(&twice).unwrap_err();
         assert!(err.contains("more than once"), "{err}");
+    }
+
+    #[test]
+    fn a_private_relay_joins_n0_only_and_shows_its_token_file_not_its_token() {
+        use crate::fleet::iroh::{LinkRelays, PrivateRelaySource, Relays};
+
+        let parse = |iroh: &str| Config::parse(&format!("[fleet]\nenabled = true\n{iroh}\n"));
+        let relays = |config: &Config| {
+            config
+                .fleet_settings()
+                .unwrap()
+                .iroh
+                .as_ref()
+                .unwrap()
+                .relays
+                .clone()
+        };
+        let private = "[fleet.iroh.private_relay]\nurl = \"https://relay.example.net\"\ntoken_file = \"/etc/homebased/relay-token\"";
+
+        // no private relay: exactly the n0 setting it always was
+        let plain = parse("[fleet.iroh]\nrelays = \"n0\"").unwrap();
+        assert_eq!(relays(&plain), LinkRelays::N0(None));
+        assert_eq!(relays(&plain).setting(), Relays::N0);
+
+        let config = parse(&format!("[fleet.iroh]\nrelays = \"n0\"\n{private}")).unwrap();
+        let source = PrivateRelaySource {
+            url: "https://relay.example.net".parse().unwrap(),
+            token_file: "/etc/homebased/relay-token".into(),
+        };
+        assert_eq!(relays(&config), LinkRelays::N0(Some(source.clone())));
+        assert_eq!(relays(&config).setting(), Relays::N0);
+        // relays defaults to n0, so the table alone is enough
+        let config = parse(&format!("[fleet.iroh]\n{private}")).unwrap();
+        assert_eq!(relays(&config), LinkRelays::N0(Some(source)));
+
+        // `config validate` shows the setting and the token's path
+        let shown = serde_json::to_value(&config.fleet).unwrap();
+        let iroh = &shown["iroh"];
+        assert_eq!(iroh["relays"], "n0");
+        assert_eq!(iroh["private_relay"]["url"], "https://relay.example.net/");
+        assert_eq!(
+            iroh["private_relay"]["token_file"],
+            "/etc/homebased/relay-token"
+        );
+        let shown = serde_json::to_value(&plain.fleet).unwrap();
+        assert_eq!(shown["iroh"]["relays"], "n0");
+        assert!(shown["iroh"].get("private_relay").is_none(), "{shown}");
+
+        let refused = [
+            (
+                format!("[fleet.iroh]\nrelays = \"disabled\"\n{private}"),
+                "needs relays = \"n0\"",
+            ),
+            (
+                format!("[fleet.iroh]\nrelays = [\"https://relay.example.com\"]\n{private}"),
+                "needs relays = \"n0\"",
+            ),
+            (
+                "[fleet.iroh.private_relay]\nurl = \"https://relay.example.net\"\ntoken_file = \"relay-token\"".into(),
+                "must be absolute",
+            ),
+            (
+                "[fleet.iroh.private_relay]\nurl = \"https://relay.example.net\"".into(),
+                "token_file",
+            ),
+            (
+                format!("{private}\ntoken = \"inline\""),
+                "unknown field",
+            ),
+        ];
+        for (iroh, message) in refused {
+            let err = parse(&iroh).unwrap_err();
+            assert!(err.contains(message), "{iroh}: {err}");
+        }
     }
 
     #[test]

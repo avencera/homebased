@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::{Extension, Router};
@@ -31,7 +31,9 @@ use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, Side, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
+};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -42,9 +44,19 @@ use super::AppState;
 use crate::config::{FleetMachine, FleetSettings, IrohConfig};
 use crate::error::AppError;
 use crate::fleet::address::MachineAddress;
-use crate::fleet::iroh::{FLEET_ALPN, LinkAddr, Relays};
+use crate::fleet::iroh::{FLEET_ALPN, LinkAddr, LinkRelays, PrivateRelay, Relays};
 use crate::home::Home;
 use crate::machine::MachineId;
+
+/// How long the private relay may stay this endpoint's home relay with a
+/// failed connection before the endpoint drops it for n0's relays. The
+/// relay answers latency probes without the token, so a token it no longer
+/// admits would otherwise keep the endpoint homed where it cannot connect
+const PRIVATE_RELAY_GRACE: Duration = Duration::from_secs(30);
+
+/// Seconds instead of [`PRIVATE_RELAY_GRACE`], so integration tests see the
+/// fallback without waiting half a minute
+const PRIVATE_RELAY_GRACE_ENV: &str = "HOMEBASED_TEST_PRIVATE_RELAY_GRACE_SECS";
 
 /// How long a daemon waits for an ungranted id's enrollment stream
 const ENROLL_WINDOW: Duration = Duration::from_secs(30);
@@ -224,22 +236,106 @@ pub struct LinkPeerView {
 }
 
 /// The connection to one peer
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkConnectionView {
     /// Which end opened it
     pub dialed_by: Dialer,
     /// When this daemon started using it
     pub since: DateTime<Utc>,
+    /// Its open network paths; the selected one carries its traffic
+    #[serde(default)]
+    pub paths: Vec<LinkPathView>,
+}
+
+/// One open network path of a link connection
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPathView {
+    /// Where it goes
+    pub via: PathVia,
+    /// Whether the connection sends on it now
+    pub selected: bool,
+    /// Its round-trip time, in milliseconds
+    pub rtt_ms: u64,
+}
+
+/// Where a path of a link connection goes
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathVia {
+    /// Through this relay, the peer's home relay
+    Relay(RelayUrl),
+    /// Straight to the peer's UDP address
+    Direct(SocketAddr),
+    /// A transport this daemon does not configure
+    Other(String),
+}
+
+impl LinkPathView {
+    fn of(path: &iroh::endpoint::Path<'_>) -> Self {
+        let via = match path.remote_addr() {
+            TransportAddr::Relay(url) => PathVia::Relay(url.clone()),
+            TransportAddr::Ip(addr) => PathVia::Direct(*addr),
+            other => PathVia::Other(format!("{other:?}")),
+        };
+        Self {
+            via,
+            selected: path.is_selected(),
+            rtt_ms: u64::try_from(path.rtt().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// The private relay, as `homebased fleet machines` shows it
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateRelayView {
+    /// Its URL
+    pub url: RelayUrl,
+    /// Set once the endpoint stopped using it, until the daemon restarts;
+    /// absent while it is in the endpoint's relay map
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<DroppedRelay>,
+}
+
+/// Why the endpoint stopped using its private relay
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DroppedRelay {
+    /// When
+    pub at: DateTime<Utc>,
+    /// The relay connection's last error
+    pub error: String,
+}
+
+/// One home relay of this endpoint, where peers reach it
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeRelayView {
+    /// The relay
+    pub url: RelayUrl,
+    /// Whether the endpoint is connected to it
+    pub connected: bool,
+    /// The connection's last error, while it is not connected
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// This daemon's end of the Fleet link
 #[derive(Clone)]
 pub struct FleetLink(Arc<Shared>);
 
+/// The private relay of an endpoint, and whether the endpoint dropped it
+struct PrivateLink {
+    relay: PrivateRelay,
+    // set at most once: a dropped relay stays out of the map until restart
+    dropped: OnceLock<DroppedRelay>,
+}
+
 struct Shared {
     endpoint: Endpoint,
-    relays: Relays,
+    relays: LinkRelays<PrivateLink>,
     /// Whether ids with no grant may enroll through the pool join route
     enroll: bool,
     // a watch rather than a lock, since the daemon holds no shared lock;
@@ -252,27 +348,147 @@ impl FleetLink {
     /// no grant reach the pool join route
     pub async fn start(home: &Home, config: &IrohConfig, enroll: bool) -> Result<Self, AppError> {
         let key = load_key(home)?;
-        let endpoint = bind_endpoint(key, config).await?;
-        info!(endpoint = %endpoint.id(), relays = %config.relays, "fleet link listening");
-        Ok(Self(Arc::new(Shared {
+        let relays = config
+            .relays
+            .try_map_private(crate::fleet::iroh::PrivateRelaySource::load)
+            .map_err(|message| AppError::Internal {
+                message: format!("fleet.iroh.private_relay: {message}"),
+            })?;
+        let endpoint = bind_endpoint(key, config.port, &relays).await?;
+        let private_relay = relays
+            .private()
+            .map_or_else(|| "none".to_owned(), |private| private.url().to_string());
+        info!(
+            endpoint = %endpoint.id(),
+            relays = %relays.setting(),
+            private_relay,
+            "fleet link listening"
+        );
+        let link = Self(Arc::new(Shared {
             endpoint,
-            relays: config.relays.clone(),
+            relays: relays.map_private(|relay| PrivateLink {
+                relay: relay.clone(),
+                dropped: OnceLock::new(),
+            }),
             enroll,
             allowed: watch::Sender::new(HashMap::new()),
-        })))
+        }));
+        if link.0.relays.private().is_some() {
+            let grace = std::env::var(PRIVATE_RELAY_GRACE_ENV)
+                .ok()
+                .and_then(|secs| secs.trim().parse().ok())
+                .map_or(PRIVATE_RELAY_GRACE, Duration::from_secs);
+            tokio::spawn(link.clone().guard_private_relay(grace));
+        }
+        Ok(link)
+    }
+
+    /// Drop the private relay once it has stayed this endpoint's home relay
+    /// with a failed connection for `grace`, so a token the relay no longer
+    /// admits, or a relay that is down, leaves the endpoint on n0's relays
+    /// rather than unreachable by relay. iroh picks the home relay by probe
+    /// latency alone and keeps retrying a home relay that refuses it
+    async fn guard_private_relay(self, grace: Duration) {
+        use futures_util::StreamExt;
+
+        let Some(private) = self.0.relays.private() else {
+            return;
+        };
+        let url = private.relay.url();
+        let endpoint = &self.0.endpoint;
+        let mut statuses = endpoint.home_relay_status().stream();
+        let closed = endpoint.closed();
+        tokio::pin!(closed);
+        // when the private relay, as home relay, first failed, and its latest error
+        let mut failing: Option<(tokio::time::Instant, String)> = None;
+        loop {
+            let deadline = failing.as_ref().map(|(since, _)| *since + grace);
+            tokio::select! {
+                () = &mut closed => return,
+                update = statuses.next() => {
+                    let Some(statuses) = update else {
+                        return;
+                    };
+                    let home = statuses.iter().find(|status| status.url() == url);
+                    failing = match home {
+                        Some(status) if !status.is_connected() => match status.last_error() {
+                            Some(error) => Some((
+                                failing.map_or_else(tokio::time::Instant::now, |(since, _)| since),
+                                private.relay.redact(&format!("{error:#}")),
+                            )),
+                            // still on its first attempt
+                            None => failing,
+                        },
+                        // connected, or no longer the home relay
+                        _ => None,
+                    };
+                }
+                () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if deadline.is_some() =>
+                {
+                    let error = failing.take().map(|(_, error)| error).unwrap_or_default();
+                    endpoint.remove_relay(url).await;
+                    warn!(
+                        relay = %url,
+                        %error,
+                        "fleet link: the private relay stayed unreachable as home relay; using n0's relays until restart (check its token)"
+                    );
+                    let _ = private.dropped.set(DroppedRelay {
+                        at: Utc::now(),
+                        error,
+                    });
+                    return;
+                }
+            }
+        }
     }
 
     /// Where peers dial this daemon
     pub async fn addr(&self) -> LinkAddr {
-        if self.0.relays != Relays::Disabled {
+        if !matches!(self.0.relays, LinkRelays::Disabled) {
             let _ = tokio::time::timeout(ONLINE_WAIT, self.0.endpoint.online()).await;
         }
         LinkAddr::of(&self.0.endpoint.addr())
     }
 
-    /// Relays this endpoint uses
+    /// The `relays` setting of this endpoint
     pub fn relays(&self) -> Relays {
-        self.0.relays.clone()
+        self.0.relays.setting()
+    }
+
+    /// The relays, private relay and token included, that this endpoint's
+    /// pool machines use, so they can reach it through its home relay
+    pub fn member_relays(&self) -> LinkRelays<PrivateRelay> {
+        self.0.relays.map_private(|private| private.relay.clone())
+    }
+
+    /// The private relay and whether the endpoint dropped it
+    pub fn private_relay(&self) -> Option<PrivateRelayView> {
+        self.0.relays.private().map(|private| PrivateRelayView {
+            url: private.relay.url().clone(),
+            dropped: private.dropped.get().cloned(),
+        })
+    }
+
+    /// This endpoint's home relays and its connection to each
+    pub fn home_relays(&self) -> Vec<HomeRelayView> {
+        let redact = |text: String| match self.0.relays.private() {
+            Some(private) => private.relay.redact(&text),
+            None => text,
+        };
+        self.0
+            .endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .map(|status| HomeRelayView {
+                url: status.url().clone(),
+                connected: status.is_connected(),
+                error: status
+                    .last_error()
+                    .map(|error| redact(format!("{error:#}"))),
+            })
+            .collect()
     }
 
     /// This daemon's endpoint id
@@ -296,6 +512,12 @@ impl FleetLink {
                     .map(|attached| LinkConnectionView {
                         dialed_by: Dialer::of(&attached.connection),
                         since: attached.since,
+                        paths: attached
+                            .connection
+                            .paths()
+                            .iter()
+                            .map(|path| LinkPathView::of(&path))
+                            .collect(),
                     }),
             })
             .collect();
@@ -667,13 +889,21 @@ fn write_new_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     written
 }
 
-async fn bind_endpoint(key: SecretKey, config: &IrohConfig) -> Result<Endpoint, AppError> {
-    let builder = match &config.relays {
-        Relays::N0 => Endpoint::builder(presets::N0),
-        Relays::Custom(urls) => {
+async fn bind_endpoint(
+    key: SecretKey,
+    port: u16,
+    relays: &LinkRelays<PrivateRelay>,
+) -> Result<Endpoint, AppError> {
+    let builder = match relays {
+        LinkRelays::N0(None) => Endpoint::builder(presets::N0),
+        // the preset's lookup stays; only its relay map gains the private relay
+        LinkRelays::N0(Some(private)) => {
+            Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(private.with_n0_relays()))
+        }
+        LinkRelays::Custom(urls) => {
             Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom(urls.iter().cloned()))
         }
-        Relays::Disabled => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
+        LinkRelays::Disabled => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
     };
     let idle = IDLE_TIMEOUT
         .try_into()
@@ -685,7 +915,7 @@ async fn bind_endpoint(key: SecretKey, config: &IrohConfig) -> Result<Endpoint, 
         .build();
     builder
         .transport_config(transport)
-        .bind_addr(SocketAddr::from(([0, 0, 0, 0], config.port)))
+        .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
         .map_err(|error| AppError::Internal {
             message: format!("iroh bind address: {error}"),
         })?

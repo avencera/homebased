@@ -4,14 +4,17 @@
 //! commands. The script installs the static Homebased release that matches
 //! the coordinator and starts its daemon on loopback; the daemon dials the
 //! coordinator's iroh endpoint and joins. Nothing here is secret except the
-//! single-use join token
+//! single-use join token and, when the coordinator has one, its private
+//! relay's token, which every machine needs to reach a coordinator homed on
+//! that relay. Both sit in owner-only files, and [`BootFile`]'s `Debug` omits
+//! file contents; cloudlease's boot script writes them without echoing them
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 
 use super::{JoinToken, PoolName, SlotId};
-use crate::fleet::iroh::{LinkAddr, Relays};
+use crate::fleet::iroh::{LinkAddr, LinkRelays, PrivateRelay};
 use crate::machine::MachineName;
 
 /// Where cloudlease writes the machine's lease credential
@@ -19,6 +22,9 @@ pub const LEASE_FILE: &str = "/etc/cloudlease/lease.json";
 
 /// Where the boot data puts the machine's Homebased config
 pub const CONFIG_FILE: &str = "/etc/homebased/config.toml";
+
+/// Where the boot data puts the coordinator's private relay token
+pub const RELAY_TOKEN_FILE: &str = "/etc/homebased/relay-token";
 
 const SCRIPT_FILE: &str = "/usr/local/lib/homebased/boot.sh";
 const UNIT_FILE: &str = "/etc/systemd/system/homebased.service";
@@ -104,7 +110,7 @@ impl MachineInstall {
 }
 
 /// One file cloudlease writes before running the boot commands
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootFile {
     /// Absolute path
     pub path: String,
@@ -112,6 +118,17 @@ pub struct BootFile {
     pub mode: String,
     /// UTF-8 content
     pub content: String,
+}
+
+// contents hold tokens, so debug output shows only their size
+impl std::fmt::Debug for BootFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootFile")
+            .field("path", &self.path)
+            .field("mode", &self.mode)
+            .field("content_len", &self.content.len())
+            .finish()
+    }
 }
 
 /// The `boot` object of a machine create
@@ -135,8 +152,9 @@ pub struct BootPlan<'a> {
     pub join_token: &'a JoinToken,
     /// The coordinator's iroh endpoint
     pub hub: &'a LinkAddr,
-    /// Relays the machine's endpoint uses, the coordinator's own
-    pub relays: &'a Relays,
+    /// Relays the machine's endpoint uses, the coordinator's own, private
+    /// relay and its token included
+    pub relays: &'a LinkRelays<PrivateRelay>,
     /// Where it gets the Homebased it installs
     pub install: &'a MachineInstall,
     /// Free disk, in GiB, below which it admits no CI run
@@ -147,24 +165,32 @@ impl BootPlan<'_> {
     /// The boot data for cloudlease
     #[must_use]
     pub fn render(&self) -> BootPayload {
+        let token = self.relays.private().map(|private| BootFile {
+            path: RELAY_TOKEN_FILE.into(),
+            mode: "0600".into(),
+            content: format!("{}\n", private.token().expose()),
+        });
         BootPayload {
-            files: vec![
-                BootFile {
-                    path: CONFIG_FILE.into(),
-                    mode: "0600".into(),
-                    content: self.config(),
-                },
-                BootFile {
-                    path: UNIT_FILE.into(),
-                    mode: "0644".into(),
-                    content: UNIT.replace("@LISTEN@", MACHINE_WEB_LISTEN),
-                },
-                BootFile {
-                    path: SCRIPT_FILE.into(),
-                    mode: "0755".into(),
-                    content: self.install.script(),
-                },
-            ],
+            files: token
+                .into_iter()
+                .chain([
+                    BootFile {
+                        path: CONFIG_FILE.into(),
+                        mode: "0600".into(),
+                        content: self.config(),
+                    },
+                    BootFile {
+                        path: UNIT_FILE.into(),
+                        mode: "0644".into(),
+                        content: UNIT.replace("@LISTEN@", MACHINE_WEB_LISTEN),
+                    },
+                    BootFile {
+                        path: SCRIPT_FILE.into(),
+                        mode: "0755".into(),
+                        content: self.install.script(),
+                    },
+                ])
+                .collect(),
             run: vec![vec!["/bin/sh".into(), SCRIPT_FILE.into()]],
         }
     }
@@ -184,6 +210,17 @@ impl BootPlan<'_> {
             .iter()
             .map(|addr| format!("\"{addr}\""))
             .collect();
+        // the table names the token's file; the token itself never enters the config
+        let private_relay = self
+            .relays
+            .private()
+            .map(|private| {
+                format!(
+                    "\n[fleet.iroh.private_relay]\nurl = \"{}\"\ntoken_file = \"{RELAY_TOKEN_FILE}\"\n",
+                    private.url()
+                )
+            })
+            .unwrap_or_default();
         format!(
             r#"# written at boot by the pool's coordinator through cloudlease
 [fleet]
@@ -196,7 +233,7 @@ mdns = false
 [fleet.iroh]
 relays = {relays}
 port = 0
-
+{private_relay}
 [temporary]
 pool = "{pool}"
 slot = "{slot}"
@@ -213,7 +250,7 @@ min_free_disk_gib = {min_free_disk_gib}
             slot = self.slot,
             hub = self.hub.id,
             addrs = addrs.join(", "),
-            relays = self.relays.to_toml(),
+            relays = self.relays.setting().to_toml(),
             token = self.join_token.expose(),
             lease = LEASE_FILE,
             min_free_disk_gib = self.min_free_disk_gib,
@@ -281,24 +318,28 @@ systemctl enable --now homebased.service
 mod tests {
     use super::*;
 
+    fn hub() -> LinkAddr {
+        LinkAddr {
+            id: iroh::SecretKey::generate().public(),
+            relay: Some("https://relay.example.com".parse().unwrap()),
+            addrs: vec!["192.0.2.1:4433".parse().unwrap()],
+        }
+    }
+
     #[test]
     fn boot_data_carries_config_unit_and_script_and_parses_as_config() {
         let pool: PoolName = "afv".parse().unwrap();
         let slot = SlotId::new();
         let name = pool.machine_name(slot);
         let token = JoinToken::new("t0ken".into());
-        let hub = LinkAddr {
-            id: iroh::SecretKey::generate().public(),
-            relay: Some("https://relay.example.com".parse().unwrap()),
-            addrs: vec!["192.0.2.1:4433".parse().unwrap()],
-        };
+        let hub = hub();
         let plan = BootPlan {
             pool: &pool,
             slot,
             name: &name,
             join_token: &token,
             hub: &hub,
-            relays: &Relays::N0,
+            relays: &LinkRelays::N0(None),
             install: &MachineInstall::release("v0.37.0").unwrap(),
             min_free_disk_gib: 3,
         };
@@ -331,10 +372,81 @@ mod tests {
         assert_eq!(temporary.hub, hub);
         assert_eq!(config.ci.min_free_disk, 3 << 30);
         let iroh = config.fleet_settings().unwrap().iroh.as_ref().unwrap();
-        assert_eq!(iroh.relays, Relays::N0);
+        assert_eq!(iroh.relays, LinkRelays::N0(None));
         assert_eq!(config.machine_name, Some(name));
         // boot data stays well under cloudlease's 32 KiB limit
         assert!(serde_json::to_vec(&payload).unwrap().len() < 8 * 1024);
+    }
+
+    #[test]
+    fn a_coordinators_private_relay_token_reaches_the_machine_only_in_an_owner_only_file() {
+        use crate::fleet::iroh::{PrivateRelaySource, RelayToken};
+
+        let secret = "relay-s3cret-token";
+        let url: iroh::RelayUrl = "https://relay.example.net".parse().unwrap();
+        let relays = LinkRelays::N0(Some(PrivateRelay::new(
+            url.clone(),
+            RelayToken::parse(secret).unwrap(),
+        )));
+        let pool: PoolName = "afv".parse().unwrap();
+        let slot = SlotId::new();
+        let name = pool.machine_name(slot);
+        let join_token = JoinToken::new("j0in-token".into());
+        let hub = hub();
+        let payload = BootPlan {
+            pool: &pool,
+            slot,
+            name: &name,
+            join_token: &join_token,
+            hub: &hub,
+            relays: &relays,
+            install: &MachineInstall::release("v0.37.0").unwrap(),
+            min_free_disk_gib: 3,
+        }
+        .render();
+
+        // the token travels once, alone in its own owner-only file
+        let paths: Vec<&str> = payload
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [RELAY_TOKEN_FILE, CONFIG_FILE, UNIT_FILE, SCRIPT_FILE]
+        );
+        assert_eq!(payload.files[0].mode, "0600");
+        assert_eq!(payload.files[0].content, format!("{secret}\n"));
+        let holding: Vec<&str> = payload
+            .files
+            .iter()
+            .filter(|file| file.content.contains(secret))
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(holding, [RELAY_TOKEN_FILE]);
+
+        // the machine's config names the relay and the token's file
+        let config = crate::config::Config::parse(&payload.files[1].content).unwrap();
+        let iroh = config.fleet_settings().unwrap().iroh.as_ref().unwrap();
+        let source = PrivateRelaySource {
+            url: url.clone(),
+            token_file: RELAY_TOKEN_FILE.into(),
+        };
+        assert_eq!(iroh.relays, LinkRelays::N0(Some(source)));
+
+        // the machine's daemon reads back the token the coordinator sent
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("relay-token");
+        std::fs::write(&token_file, &payload.files[0].content).unwrap();
+        let loaded = PrivateRelaySource { url, token_file }.load().unwrap();
+        assert_eq!(loaded.token().expose(), secret);
+
+        // debug output of the payload, as a store message or error shows
+        // it, holds neither token
+        let debug = format!("{payload:?}");
+        assert!(!debug.contains(secret), "{debug}");
+        assert!(!debug.contains("j0in-token"), "{debug}");
+        assert!(debug.contains(RELAY_TOKEN_FILE), "{debug}");
     }
 
     #[test]

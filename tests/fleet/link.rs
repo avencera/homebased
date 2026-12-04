@@ -380,7 +380,14 @@ fn two_machines_that_dial_each_other_keep_one_connection() {
         scope.spawn(|| right.spawn());
     });
 
-    let connected = |daemon: &Daemon, peer: &str| link_peer(daemon, peer)["connection"].clone();
+    // paths carry round-trip times that change, so stability ignores them
+    let connected = |daemon: &Daemon, peer: &str| {
+        let mut connection = link_peer(daemon, peer)["connection"].clone();
+        if let Some(fields) = connection.as_object_mut() {
+            fields.remove("paths");
+        }
+        connection
+    };
     let both = || (connected(&left, &right_id), connected(&right, &left_id));
     // both ends use one connection, and keep it rather than closing each
     // other's in turn: a redial comes every 2 seconds, so a churning pair
@@ -415,6 +422,20 @@ fn two_machines_that_dial_each_other_keep_one_connection() {
         "{at_left} {at_right}"
     );
     assert_eq!(link_peer(&left, &right_id)["grant"], "peer");
+    // with relays off, the one path the connection uses goes straight to the peer
+    let paths = link_peer(&left, &right_id)["connection"]["paths"].clone();
+    let selected: Vec<&Value> = paths
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|path| path["selected"] == true)
+        .collect();
+    assert_eq!(selected.len(), 1, "{paths}");
+    assert_eq!(
+        selected[0]["via"]["direct"],
+        format!("127.0.0.1:{right_port}"),
+        "{paths}"
+    );
 
     // a peer that died without closing the connection is served again well
     // before the dead connection's 12-second idle timeout
@@ -454,4 +475,134 @@ fn link_answer(daemon: &iroh::EndpointAddr, key: iroh::SecretKey, request: &str)
             endpoint.close().await;
             (!answer.is_empty()).then(|| String::from_utf8_lossy(&answer).into_owned())
         })
+}
+
+/// A stand-in private relay that answers latency probes, as the Cloudflare
+/// relay does without a token, and refuses every `/relay` with 401, keeping
+/// the `Authorization` header of each refused request
+struct RefusingRelay {
+    url: String,
+    authorizations: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl RefusingRelay {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let authorizations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = authorizations.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || Self::answer(stream, &seen));
+            }
+        });
+        Self {
+            url,
+            authorizations,
+        }
+    }
+
+    fn answer(mut stream: TcpStream, seen: &std::sync::Mutex<Vec<String>>) {
+        let mut request = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => request.push(byte[0]),
+                _ => return,
+            }
+        }
+        let request = String::from_utf8_lossy(&request).into_owned();
+        let path = request.split_whitespace().nth(1).unwrap_or_default();
+        let answer = if path.starts_with("/ping") {
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        } else if path.starts_with("/relay") {
+            let authorization = request
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_owned())
+                })
+                .unwrap_or_default();
+            seen.lock().unwrap().push(authorization);
+            "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer\r\ncontent-length: 12\r\nconnection: close\r\n\r\nunauthorized"
+        } else {
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        };
+        let _ = stream.write_all(answer.as_bytes());
+    }
+}
+
+#[test]
+fn a_private_relay_that_refuses_the_token_is_dropped_for_n0s_relays() {
+    let relay = RefusingRelay::start();
+    let secret = "stale-relay-token-7f3a";
+    let mut daemon = Daemon::start_with_env(
+        "stale-token",
+        true,
+        &[("HOMEBASED_TEST_PRIVATE_RELAY_GRACE_SECS", "2")],
+    );
+    let token_file = daemon.user_home.join("relay-token");
+    fs::write(&token_file, format!("{secret}\n")).unwrap();
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config = fs::read_to_string(&daemon.config).unwrap();
+    config.push_str(&format!(
+        "\n[fleet.iroh]\nrelays = \"n0\"\nport = 0\n\n[fleet.iroh.private_relay]\nurl = \"{}\"\ntoken_file = \"{}\"\n",
+        relay.url,
+        token_file.display()
+    ));
+    fs::write(&daemon.config, config).unwrap();
+    let validate = json_cli(&daemon, &["config", "validate"]);
+    assert_eq!(validate["valid"], true, "{validate}");
+    assert!(!validate.to_string().contains(secret), "{validate}");
+    daemon.restart();
+
+    // the relay answers probes fastest, so it becomes the home relay, refuses
+    // the token, and after the grace the endpoint stops using it
+    let mut inventory = Value::Null;
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            inventory = json_cli(&daemon, &["fleet", "machines"]);
+            inventory["local"]["iroh"]["private_relay"]["dropped"].is_object()
+        }),
+        "the refusing relay was never dropped: {inventory}"
+    );
+    let link = &inventory["local"]["iroh"];
+    assert_eq!(link["relays"], "n0");
+    assert_eq!(link["private_relay"]["url"], format!("{}/", relay.url));
+    let dropped = &link["private_relay"]["dropped"];
+    assert!(
+        dropped["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "{link}"
+    );
+    // the endpoint sent the token as a bearer token, and shows it nowhere
+    assert!(
+        relay
+            .authorizations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|header| header == &format!("Bearer {secret}")),
+        "the relay never saw the token"
+    );
+    assert!(!inventory.to_string().contains(secret), "{inventory}");
+    // once dropped it is no home relay; n0's take over where the network allows
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let inventory = json_cli(&daemon, &["fleet", "machines"]);
+            !inventory.to_string().contains(secret)
+                && inventory["local"]["iroh"]["home_relays"]
+                    .as_array()
+                    .is_some_and(|homes| {
+                        homes
+                            .iter()
+                            .all(|home| home["url"] != link["private_relay"]["url"])
+                    })
+        }),
+        "the dropped relay stayed home: {}",
+        json_cli(&daemon, &["fleet", "machines"])
+    );
 }

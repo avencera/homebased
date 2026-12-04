@@ -199,7 +199,7 @@ So every job on a pool with `--job-retries` above 0 must be safe to run again: w
 
 ## Secrets
 
-Boot data is readable by anything on the machine through the provider's metadata service, so it carries no secret beyond the single-use join token and the lease token, which can only renew or release its own lease. The coordinator's endpoint id and addresses in it are public. Upload tokens and other secrets go in the pool's `--env-file` on the coordinator, which reads it at each join and hands the values to the machine over the link. No git credential reaches the machine: the coordinator fetches each job's commit, and its submodules', and sends them as bundles (see [Code on the machine](#code-on-the-machine)). With `--submodules`, whatever the coordinator's credentials reach and a commit's `.gitmodules` names goes to the machine, as with `git submodule update` on any CI runner, so ask for submodules only on commits whose `.gitmodules` you trust. The setup script travels the same way as the `--env-file`, over the link at join.
+Boot data is readable by anything on the machine through the provider's metadata service, and by anyone whose cloud credentials can read the instance's user data while it exists, so it carries no secret beyond the single-use join token, the lease token, which can only renew or release its own lease, and, when the coordinator has one, its [private relay](#private-relay)'s token. The coordinator's endpoint id and addresses in it are public. Upload tokens and other secrets go in the pool's `--env-file` on the coordinator, which reads it at each join and hands the values to the machine over the link. No git credential reaches the machine: the coordinator fetches each job's commit, and its submodules', and sends them as bundles (see [Code on the machine](#code-on-the-machine)). With `--submodules`, whatever the coordinator's credentials reach and a commit's `.gitmodules` names goes to the machine, as with `git submodule update` on any CI runner, so ask for submodules only on commits whose `.gitmodules` you trust. The setup script travels the same way as the `--env-file`, over the link at join.
 
 ## Link
 
@@ -224,6 +224,10 @@ The coordinator grants an id when its join succeeds, and revokes it and closes i
 | `"n0"` (default) | n0's public relays and n0's DNS lookup, so a machine finds the coordinator by id alone. Rate-limited, and meant for light use |
 | `["https://relay.example.com"]` | Self-hosted [`iroh-relay`](https://github.com/n0-computer/iroh/tree/main/iroh-relay) servers, and no lookup service. Switching is a config change |
 | `"disabled"` | Direct addresses only, for one network or tests |
+
+### Private relay
+
+A coordinator with a [private relay](fleet.md#private-relay) usually has it as its home relay, so its machines need the relay's token to reach it. Its boot data writes the token to `/etc/homebased/relay-token` with mode 0600 and adds a `[fleet.iroh.private_relay]` table naming that file to the machine's config; the token appears in no other boot file, and the coordinator's debug output of boot data shows only file sizes. cloudlease writes each file owner-only before setting its mode and does not echo it. The token stays readable through the provider's metadata service and user-data API like the rest of the boot data, so anything that runs on a pool machine, CI jobs included, can read it. The coordinator keeps a machine's boot data in its state database only until cloudlease answers its create. A machine started before a token rotation keeps the old token; if the relay stops admitting it, the machine drops the relay and reaches the coordinator through n0's relays.
 
 A connection with no packet for 12 seconds is dead; the machine reconnects every 2 seconds until it is back, and keeps renewing while it owes the coordinator events. A coordinator that shuts down closes the connections, so machines reconnect as soon as it is back.
 
