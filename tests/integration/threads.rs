@@ -1049,6 +1049,56 @@ fn a_done_t3_target_never_fires_and_its_watch_ends_after_an_hour_of_quiet() {
 }
 
 #[test]
+fn a_settled_thread_keeps_its_watches_past_the_quiet_hour_and_fires_once_opened_again() {
+    const ROOT: &str = "mcp:launch:settled-root";
+    let mut h = Harness::new();
+    let cwd = h.user_home.clone();
+    h.t3_thread(ROOT, "root", Some(THREAD));
+    // the harness's empty rollout of the caller would hide this one's tokens
+    fs::remove_file(h.user_home.join(format!(
+        ".codex/sessions/2026/01/01/rollout-2026-01-01T00-00-00-{THREAD}.jsonl"
+    )))
+    .unwrap();
+    h.codex_session(THREAD, &cwd, 150_000);
+    h.terminal_session(TERMINAL, 150_000);
+    // the root watches its own context, and a session it hands work to
+    let own = ok(&h.thread_cmd(Some(THREAD), &["watch", ROOT, "--context-above", "100k"]));
+    let own = own["watches"][0]["watch"].as_str().unwrap().to_owned();
+    let other = ok(&h.thread_cmd(
+        Some(THREAD),
+        &["watch", TERMINAL, "--context-above", "200k"],
+    ));
+    let other = other["watches"][0]["watch"].as_str().unwrap().to_owned();
+
+    // settled for many times the quiet hour, made 2 seconds here, it is
+    // still the root that T3 unsettles when it is opened to carry on
+    h.settle_t3_thread(ROOT, true);
+    h.restart_daemon_with_env(&[
+        ("HOMEBASED_TEST_SCAN_SECS", "1"),
+        ("HOMEBASED_TEST_WATCH_QUIET_SECS", "2"),
+    ]);
+    std::thread::sleep(Duration::from_secs(8));
+    for watch in [&own, &other] {
+        assert_eq!(h.watch_end(watch), None, "{watch} ended while settled");
+    }
+    assert!(
+        h.watch_events(&own).is_empty(),
+        "{:?}",
+        h.watch_events(&own)
+    );
+
+    h.settle_t3_thread(ROOT, false);
+    assert!(
+        wait_until(Duration::from_secs(20), || !h.watch_events(&own).is_empty()),
+        "the reopened root's own watch did not fire"
+    );
+    let fired = &h.watch_events(&own)[0].0;
+    assert_eq!(fired["event"], "THREAD_CONTEXT_OVER", "{fired}");
+    assert_eq!(fired["watch_ended"], false, "{fired}");
+    assert_eq!(h.watch_end(&other), None);
+}
+
+#[test]
 fn a_watch_ends_without_waking_its_caller_once_the_caller_is_archived() {
     const ROOT: &str = "mcp:launch:gone-caller";
     let mut h = Harness::new();

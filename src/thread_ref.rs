@@ -389,6 +389,22 @@ impl ThreadState {
     }
 }
 
+/// Whether T3 or homebased is done with a thread, and how surely
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rest {
+    /// A turn runs, or nothing says its work is over
+    Working,
+    /// Settled in T3's sidebar with no turn running. Anyone can undo a settle,
+    /// and T3 does when the thread is opened to carry on, so a settled thread
+    /// is still live: it grows no more while settled, but nothing it owns ends
+    /// for it
+    Settled,
+    /// Its delegated task ended, its child link closed, or it is a child
+    /// that reported and settled, with no turn running; only a new task or
+    /// message starts it again
+    Ended,
+}
+
 /// How long a session outside T3 counts as running after its last activity
 pub const ACTIVE_WITHOUT_T3: TimeDelta = TimeDelta::minutes(2);
 
@@ -475,14 +491,34 @@ impl ThreadContext {
     /// This reads T3's own records, not the shown state, which says `waiting`
     /// while a homebased task owes the thread events. That work wakes the
     /// thread with a new turn when it reports, which makes it live again, so
-    /// until then it counts as done. A running turn will grow it, so it never does
+    /// until then it counts as done. A running turn will grow it, so it never
+    /// does. [`Self::rest`] tells a settle, which anyone can undo, from work
+    /// that ended
     #[must_use]
     pub fn done(&self) -> bool {
-        // a peer that predates `settled` shows a settled thread by its state
+        self.rest() != Rest::Working
+    }
+
+    /// Why T3 or homebased is done with the thread, if it is, by the rule of
+    /// [`Self::done`]
+    ///
+    /// An ended delegated task, a closed child link, or a child's report
+    /// outranks a settle, so a delegate T3 settles when its task ends, and a
+    /// child homebased settles after its report, read as [`Rest::Ended`]
+    #[must_use]
+    pub fn rest(&self) -> Rest {
         let closed = self.child_thread.as_ref().is_some_and(|info| info.closed);
-        self.state == ThreadState::Settled
-            || (self.state != ThreadState::Running
-                && (self.settled || self.task_finished || closed))
+        // a peer that predates `settled` shows a settled thread by its state
+        let settled = self.settled || self.state == ThreadState::Settled;
+        // homebased settles a child only once the run that reported has ended
+        let reported = settled && self.child_thread.as_ref().is_some_and(|info| info.reported);
+        let ended = self.task_finished || closed || reported;
+        match self.state {
+            ThreadState::Running => Rest::Working,
+            _ if ended => Rest::Ended,
+            _ if settled => Rest::Settled,
+            _ => Rest::Working,
+        }
     }
 
     /// Whether `--children --live` and a `--children` watch leave the thread out
