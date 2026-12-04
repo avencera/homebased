@@ -74,7 +74,8 @@ token_file = "/home/me/.config/homebased/relay-token"   # absolute path, mode 06
 - The private relay usually becomes the home relay, so every machine that dials this one needs the same token; a dialer without it is refused by the relay. A pools coordinator passes it to its pool machines in boot data (`/etc/homebased/relay-token`, 0600).
 - `fleet machines` → `local.iroh.private_relay` (URL; `dropped` once given up), `local.iroh.home_relays` (URL, `connected`, `error`), and per peer `connection.paths` (`via.relay` URL or `via.direct` address, `selected`, `rtt_ms`). Verify relay use with `home_relays[].url` and a `selected` relay path.
 - If the private relay stays home with a failed connection for 30 s (stale token, relay down), the endpoint drops it and uses n0 until restart.
-- Rotate: add the new token to the relay, write it to every machine's token file, `homebased daemon restart` each, then remove the old token from the relay. Remove the table and restart to go back to n0 only.
+- `url` must be https (http only to loopback) and not an n0 relay.
+- Rotate: add the new token to the relay, write it to every machine's token file, `homebased daemon restart` each, then remove the old token from the relay once pool machines booted before the coordinator's restart have ended (they keep their boot-time token). Remove the table and restart to go back to n0 only.
 
 ## Machine commands
 

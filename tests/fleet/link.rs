@@ -589,7 +589,9 @@ fn a_private_relay_that_refuses_the_token_is_dropped_for_n0s_relays() {
         "the relay never saw the token"
     );
     assert!(!inventory.to_string().contains(secret), "{inventory}");
-    // once dropped it is no home relay; n0's take over where the network allows
+    // once dropped it is no longer a home relay. Whether n0's relays take
+    // over needs the internet, which this test does not; the Fleet rollout
+    // checks that
     assert!(
         wait_until(Duration::from_secs(10), || {
             let inventory = json_cli(&daemon, &["fleet", "machines"]);
