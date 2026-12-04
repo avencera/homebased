@@ -359,14 +359,14 @@ pub enum WatchEndReason {
     /// A percent watch reached a thread that runs Claude Code, which records
     /// no context window to take the percent of
     NoContextWindow,
-    /// The watched T3 thread is a child that reported and settled, or stayed
-    /// idle after its delegated task ended or its child link closed, with no
-    /// activity for an hour; a settle alone ends nothing, since opening the
-    /// thread to carry on undoes it
+    /// The watched T3 thread is a child that reported and settled, or ran no
+    /// turn and stayed quiet for an hour after its delegated task ended or its
+    /// child link closed, even while it showed `waiting`; a settle alone ends
+    /// nothing, since opening the thread to carry on undoes it
     Finished,
-    /// The T3 thread that receives the events was archived or deleted, or
-    /// stayed idle after its delegated task ended or its child link closed,
-    /// with no activity for an hour
+    /// The T3 thread that receives the events was archived or deleted, or ran
+    /// no turn and stayed quiet for an hour after its delegated task ended,
+    /// its child link closed, or it reported and settled
     CallerGone,
 }
 

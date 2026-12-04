@@ -10,11 +10,12 @@
 //! are until the next scan
 //!
 //! A watch also ends once nothing it could report is left: when its T3 thread
-//! stays idle after its delegated task ended, or after its child link
-//! closed, for [`QUIET_FINISHED`] without activity, and when the T3 thread
-//! that receives its events, always on this machine, is archived or deleted
-//! or stays ended as long. A child thread that has reported and settled ends
-//! its watches at once. A settle alone ends nothing, on either side: anyone
+//! runs no turn and stays quiet after its delegated task ended or its child
+//! link closed, for [`QUIET_FINISHED`] without activity, even while it shows
+//! `waiting`, and when the T3 thread that receives its events, always on this
+//! machine, is archived or deleted or stays ended as long; a child that
+//! reported and settled counts as ended there. A child thread that has
+//! reported and settled ends the watches on it at once. A settle alone ends nothing, on either side: anyone
 //! can undo it, and T3 does when the thread is opened to carry on, so a
 //! watch must still be there then. A done thread, settled or ended, never
 //! fires, so a watch never compacts a thread whose work is done, whether the
@@ -785,11 +786,11 @@ fn next_action(
                 }
             ),
             Some(WatchEndReason::Finished) => format!(
-                "The watch ended because the thread is done: it reported and settled, or stayed idle after its delegated task ended or its child link closed, with no activity for an hour. Nothing to do; if it takes new work, watch {} again with `homebased thread watch`",
+                "The watch ended because the thread is done: it reported and settled, or ran no turn and stayed quiet for an hour after its delegated task ended or its child link closed. Nothing to do; if it takes new work, watch {} again with `homebased thread watch`",
                 watch.reference
             ),
             Some(WatchEndReason::CallerGone) => {
-                "The watch ended because the thread it reports to was archived or deleted, or stayed idle with no activity for an hour after its delegated task ended or its child link closed; nothing more will arrive for it".into()
+                "The watch ended because the thread it reports to was archived or deleted, or ran no turn and stayed quiet for an hour after its delegated task ended, its child link closed, or it reported and settled; nothing more will arrive for it".into()
             }
             Some(WatchEndReason::Archived) => {
                 format!("The watch ended because the T3 thread was archived. {again}")
@@ -1582,6 +1583,57 @@ mod tests {
             assert_eq!(caller_seen(&older, &terminal), CallerSeen::Untracked);
             assert_eq!(caller_seen(&older, &[]), CallerSeen::Untracked);
             assert!(!gone(caller_seen(&older, &[]), &mut track, minute));
+        }
+    }
+
+    #[test]
+    fn a_closed_or_reported_child_ends_its_watches_after_the_quiet_hour() {
+        let local = MachineId::new();
+        let caller = ThreadId(uuid::Uuid::now_v7());
+        let armed = record(watch(caller, t3_target(local), false), true);
+        let child = |closed, reported, settled| {
+            let mut child = thread(local, 80_000, ThreadState::Idle);
+            child.settled = settled;
+            child.child_thread = Some(crate::child_thread::ChildThreadInfo {
+                link: crate::child_thread::LinkId::from_launch(uuid::Uuid::now_v7()),
+                parent: crate::child_thread::LinkEnd {
+                    machine: local,
+                    t3_thread: "mcp:launch:parent".into(),
+                },
+                reported,
+                report: None,
+                closed,
+            });
+            child
+        };
+        let gone =
+            |seen: CallerSeen<'_>, track: &mut Track, minute| caller_gone(seen, track, at(minute));
+
+        // a child stopped or put away without a report closes its link: a
+        // watch on it ends as finished, and one it made as caller_gone
+        let closed = [child(true, false, false)];
+        let mut scans = Scans::default();
+        assert_eq!(scans.decide(&armed, &closed, at(0)), Decision::Unchanged);
+        assert_eq!(
+            scans.decide(&armed, &closed, at(60)),
+            Decision::End(WatchEndReason::Finished, Some(&closed[0]))
+        );
+        let mut track = Track::default();
+        assert!(!gone(CallerSeen::T3(&closed[0]), &mut track, 0));
+        assert!(gone(CallerSeen::T3(&closed[0]), &mut track, 60));
+
+        // a child that reported and settled is done with the watches it made
+        let reported = [child(false, true, true)];
+        let mut track = Track::default();
+        assert!(!gone(CallerSeen::T3(&reported[0]), &mut track, 0));
+        assert!(gone(CallerSeen::T3(&reported[0]), &mut track, 60));
+        // one that reported but is not settled yet still runs its reporting
+        // turn's end, and one only settled may be opened again
+        for live in [child(false, true, false), child(false, false, true)] {
+            let mut track = Track::default();
+            for minute in [0, 60, 600] {
+                assert!(!gone(CallerSeen::T3(&live), &mut track, minute));
+            }
         }
     }
 

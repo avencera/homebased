@@ -399,8 +399,9 @@ pub enum Rest {
     /// is still live: it grows no more while settled, but nothing it owns ends
     /// for it
     Settled,
-    /// Its delegated task ended, or its child link closed, with no turn
-    /// running; only a new task or message starts it again
+    /// Its delegated task ended, its child link closed, or it is a child
+    /// that reported and settled, with no turn running; only a new task or
+    /// message starts it again
     Ended,
 }
 
@@ -501,14 +502,17 @@ impl ThreadContext {
     /// Why T3 or homebased is done with the thread, if it is, by the rule of
     /// [`Self::done`]
     ///
-    /// An ended delegated task or a closed child link outranks a settle, so a
-    /// delegate T3 settles when its task ends reads as [`Rest::Ended`]
+    /// An ended delegated task, a closed child link, or a child's report
+    /// outranks a settle, so a delegate T3 settles when its task ends, and a
+    /// child homebased settles after its report, read as [`Rest::Ended`]
     #[must_use]
     pub fn rest(&self) -> Rest {
         let closed = self.child_thread.as_ref().is_some_and(|info| info.closed);
-        let ended = self.task_finished || closed;
         // a peer that predates `settled` shows a settled thread by its state
         let settled = self.settled || self.state == ThreadState::Settled;
+        // homebased settles a child only once the run that reported has ended
+        let reported = settled && self.child_thread.as_ref().is_some_and(|info| info.reported);
+        let ended = self.task_finished || closed || reported;
         match self.state {
             ThreadState::Running => Rest::Working,
             _ if ended => Rest::Ended,
