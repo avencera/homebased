@@ -193,17 +193,18 @@ impl PrivateRelay {
     }
 
     /// Its relay map entry, without QUIC address discovery, which a private
-    /// relay need not serve; n0's relays still do it
-    #[must_use]
-    pub fn relay_config(&self) -> RelayConfig {
+    /// relay need not serve; n0's relays still do it. iroh's `Debug` of the
+    /// entry shows the token, so it goes straight to the endpoint
+    fn relay_config(&self) -> RelayConfig {
         RelayConfig::new(self.url.clone(), None).with_auth_token(self.token.expose())
     }
 
     /// n0's production relays and this one: the relay map of an endpoint
     /// that keeps n0's relays, address discovery, and lookup, and may home
-    /// on this relay
+    /// on this relay. iroh's `Debug` of the map shows the token, so it goes
+    /// straight to the endpoint
     #[must_use]
-    pub fn with_n0_relays(&self) -> RelayMap {
+    pub(crate) fn with_n0_relays(&self) -> RelayMap {
         let map = iroh::defaults::prod::default_relay_map();
         map.insert(self.url.clone(), self.relay_config().into());
         map
@@ -229,6 +230,30 @@ pub struct PrivateRelaySource {
 }
 
 impl PrivateRelaySource {
+    /// Check that the URL keeps the token off the wire in cleartext and
+    /// names no n0 relay, which the private relay would replace in the map:
+    /// `https`, or `http` to a loopback relay for tests
+    pub fn check_url(&self) -> Result<(), String> {
+        let loopback = self.url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if self.url.scheme() != "https" && !(self.url.scheme() == "http" && loopback) {
+            return Err(format!(
+                "{} must be https, so the token never travels in cleartext",
+                self.url
+            ));
+        }
+        let n0 = iroh::defaults::prod::default_relay_map();
+        if n0.urls::<Vec<RelayUrl>>().contains(&self.url) {
+            return Err(format!("{} is one of n0's relays", self.url));
+        }
+        Ok(())
+    }
+
     /// Read the token, warning when others may read its file
     pub fn load(&self) -> Result<PrivateRelay, String> {
         use std::os::unix::fs::PermissionsExt;

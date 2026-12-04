@@ -382,9 +382,30 @@ pub enum MachineNameSource {
 
 impl Config {
     /// Parse and validate TOML text. The error is a human-readable message
-    /// that includes the TOML location when the parser has one
+    /// with the TOML line and column when the parser has one, but not the
+    /// source line, which can hold a secret written where it does not belong
     pub fn parse(text: &str) -> Result<Self, String> {
-        let raw: RawConfig = toml::from_str(text).map_err(|err| err.to_string())?;
+        let raw: RawConfig = toml::from_str(text).map_err(|err| {
+            let message = err.message().trim_end();
+            let Some(span) = err.span() else {
+                return message.to_owned();
+            };
+            let before = &text[..span.start.min(text.len())];
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .map_or(0, |part| part.chars().count())
+                + 1;
+            // the key or table header, never the value after `=`
+            let source = text.lines().nth(line - 1).unwrap_or_default();
+            let key = source.split('=').next().unwrap_or_default().trim();
+            if key.is_empty() {
+                format!("line {line}, column {column}: {message}")
+            } else {
+                format!("line {line}, column {column} at `{key}`: {message}")
+            }
+        })?;
         raw.validate()
     }
 
@@ -1109,13 +1130,16 @@ struct RawIroh {
 
 impl RawIroh {
     fn validate(self) -> Result<IrohConfig, String> {
-        if let Some(private) = &self.private_relay
-            && !private.token_file.is_absolute()
-        {
-            return Err(format!(
-                "fleet.iroh.private_relay.token_file must be absolute, got {}",
-                private.token_file.display()
-            ));
+        if let Some(private) = &self.private_relay {
+            if !private.token_file.is_absolute() {
+                return Err(format!(
+                    "fleet.iroh.private_relay.token_file must be absolute, got {}",
+                    private.token_file.display()
+                ));
+            }
+            private
+                .check_url()
+                .map_err(|error| format!("fleet.iroh.private_relay.url: {error}"))?;
         }
         Ok(IrohConfig {
             relays: crate::fleet::iroh::LinkRelays::new(self.relays, self.private_relay)?,
@@ -1813,14 +1837,33 @@ address = "http://training:7677"
                 "token_file",
             ),
             (
-                format!("{private}\ntoken = \"inline\""),
+                format!("{private}\ntoken = \"inl1ne-s3cret\""),
                 "unknown field",
+            ),
+            (
+                "[fleet.iroh.private_relay]\nurl = \"http://relay.example.net\"\ntoken_file = \"/etc/homebased/relay-token\"".into(),
+                "must be https",
+            ),
+            (
+                "[fleet.iroh.private_relay]\nurl = \"https://use1-1.relay.n0.iroh.link./\"\ntoken_file = \"/etc/homebased/relay-token\"".into(),
+                "is one of n0's relays",
             ),
         ];
         for (iroh, message) in refused {
             let err = parse(&iroh).unwrap_err();
             assert!(err.contains(message), "{iroh}: {err}");
+            // a value written where it does not belong is never echoed
+            assert!(!err.contains("inl1ne-s3cret"), "{err}");
         }
+        let err = parse(&format!(
+            "[fleet.iroh]\n{private}\ntoken = \"inl1ne-s3cret\""
+        ))
+        .unwrap_err();
+        assert!(err.starts_with("line 7, column 1 at `token`: "), "{err}");
+        assert!(!err.contains("inl1ne-s3cret"), "{err}");
+        // a loopback relay may use plain http, as a local test relay does
+        let local = "[fleet.iroh.private_relay]\nurl = \"http://127.0.0.1:3340\"\ntoken_file = \"/etc/homebased/relay-token\"";
+        parse(local).unwrap();
     }
 
     #[test]

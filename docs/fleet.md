@@ -90,6 +90,8 @@ url = "https://relay.example.com/"
 token_file = "/home/me/.config/homebased/relay-token"   # absolute, mode 0600
 ```
 
+The URL must be `https` (plain `http` only to a loopback relay, for tests),
+so the token never travels in cleartext, and must not be one of n0's relays.
 The endpoint's relay map is then n0's relays plus this one. n0's relays keep
 address discovery and n0's DNS lookup; the private relay is used without
 QUIC address discovery, and iroh sends the token in its `Authorization:
@@ -122,7 +124,11 @@ it to every machine's token file, run `homebased daemon restart` on each, then
 remove the old token from the relay. A machine still holding the old token
 when the relay stops admitting it drops the relay as above and stays
 reachable through n0's relays and direct paths; restart it once its file
-holds the new token. To stop using the relay on a machine, delete its
+holds the new token. Pool machines keep the token from their boot data for
+their whole life, so keep the old token admitted until every pool machine that
+booted before the coordinator's restart has ended, at the latest its pool's
+deadline; a pool machine whose token the relay refuses cannot reach a
+coordinator homed on that relay except on a direct path. To stop using the relay on a machine, delete its
 `[fleet.iroh.private_relay]` table and restart.
 
 ### Fleet machines over the link
