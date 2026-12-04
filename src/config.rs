@@ -392,7 +392,7 @@ impl Config {
         let raw: RawConfig = toml::from_str(text).map_err(|err| {
             let message = err.message().trim_end();
             let Some(span) = err.span() else {
-                return message.to_owned();
+                return mask_values(message);
             };
             let before = &text[..span.start.min(text.len())];
             let line = before.matches('\n').count() + 1;
@@ -401,19 +401,7 @@ impl Config {
                 .next()
                 .map_or(0, |part| part.chars().count())
                 + 1;
-            // the key or table header, never the value after `=`, and only
-            // when it looks like one rather than a line of a multiline value
-            let source = text.lines().nth(line - 1).unwrap_or_default();
-            let key = source.split('=').next().unwrap_or_default().trim();
-            let key_like = key.len() <= 64
-                && key.chars().all(|ch| {
-                    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '[' | ']' | ' ')
-                });
-            if key.is_empty() || !key_like {
-                format!("line {line}, column {column}: {message}")
-            } else {
-                format!("line {line}, column {column} at `{key}`: {message}")
-            }
+            format!("line {line}, column {column}: {}", mask_values(message))
         })?;
         raw.validate()
     }
@@ -550,6 +538,49 @@ struct RawPools {
     reconcile_interval: Option<String>,
     #[serde(default)]
     private_relay_qad: Option<crate::fleet::iroh::RelayQad>,
+}
+
+/// A parser message with each value it quotes masked, since a value may be a
+/// secret written where it does not belong; the key names of `unknown field`
+/// and the like, and the `expected` list from the schema, stay
+fn mask_values(message: &str) -> String {
+    let (read, expected) = message
+        .find("expected")
+        .map_or((message, ""), |at| message.split_at(at));
+    let mut masked = String::with_capacity(read.len());
+    // inside a quote: its closing character, and whether its text stays
+    let mut inside: Option<(char, bool)> = None;
+    for ch in read.chars() {
+        match inside {
+            Some((close, keep)) if ch == close => {
+                if !keep {
+                    masked.push('…');
+                }
+                masked.push(ch);
+                inside = None;
+            }
+            Some((_, true)) => masked.push(ch),
+            Some((_, false)) => {}
+            None => {
+                let keep = [
+                    "unknown field ",
+                    "missing field ",
+                    "duplicate field ",
+                    "duplicate key ",
+                ]
+                .iter()
+                .any(|label| masked.ends_with(label));
+                masked.push(ch);
+                if ch == '`' || ch == '"' {
+                    inside = Some((ch, keep));
+                }
+            }
+        }
+    }
+    if matches!(inside, Some((_, false))) {
+        masked.push('…');
+    }
+    masked + expected
 }
 
 #[derive(Debug, Deserialize)]
@@ -1621,7 +1652,7 @@ mod tests {
                 "[dashboard]\ncontent_port = 7679\ncontent_https_port = 7679\n",
                 "must differ",
             ),
-            ("[dashboard]\ncontent_port = 70000\n", "content_port"),
+            ("[dashboard]\ncontent_port = 70000\n", "line 2, column 16"),
             ("[dashboard]\ncontent_prt = 7679\n", "content_prt"),
         ] {
             let err = Config::parse(text).unwrap_err();
@@ -1867,8 +1898,8 @@ address = "http://training:7677"
                 "must be https",
             ),
             (
-                "[fleet.iroh.private_relay]\nurl = \"https://use1-1.relay.n0.iroh.link./\"\ntoken_file = \"/etc/homebased/relay-token\"".into(),
-                "is one of n0's relays",
+                "[fleet.iroh.private_relay]\nurl = \"https://relay.example.net./\"\ntoken_file = \"/etc/homebased/relay-token\"".into(),
+                "without a trailing dot",
             ),
             (
                 "[fleet.iroh.private_relay]\nurl = \"https://USE1-1.relay.n0.iroh.link/\"\ntoken_file = \"/etc/homebased/relay-token\"".into(),
@@ -1893,7 +1924,19 @@ address = "http://training:7677"
             "[fleet.iroh]\n{private}\ntoken = \"inl1ne-s3cret\""
         ))
         .unwrap_err();
-        assert!(err.starts_with("line 7, column 1 at `token`: "), "{err}");
+        assert!(
+            err.starts_with("line 7, column 1: unknown field `token`, expected"),
+            "{err}"
+        );
+        // a quoted value the parser read is masked, the schema's list is not
+        let err = parse(&format!("[fleet.iroh]\n{private}\nqad = \"tok3n==\"")).unwrap_err();
+        assert!(!err.contains("tok3n"), "{err}");
+        assert!(
+            err.contains("unknown variant `…`, expected `off` or `n0`"),
+            "{err}"
+        );
+        let err = parse("[fleet.iroh]\ntok3n==\n").unwrap_err();
+        assert!(!err.contains("tok3n"), "{err}");
         assert!(!err.contains("inl1ne-s3cret"), "{err}");
         // QAD is off on every relay unless n0's should keep it
         assert_eq!(

@@ -304,6 +304,14 @@ impl PrivateRelaySource {
                 self.url
             ));
         }
+        // every machine must name the relay the same way: iroh finds the
+        // token by the exact URL a peer advertises
+        if self.url.host_str().is_some_and(|host| host.ends_with('.')) {
+            return Err(format!(
+                "{} must name its host without a trailing dot",
+                self.url
+            ));
+        }
         // hosts compare without case or a trailing dot, which name the same relay
         let host = |url: &RelayUrl| {
             url.host_str()
