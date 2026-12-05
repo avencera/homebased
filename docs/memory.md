@@ -132,11 +132,15 @@ config that still sets it fails to load, so delete the line before updating.
 Each task's command runs with an OOM score 300 above the daemon's, up to the
 kernel's maximum, so when the cgroup reaches its cap the kernel prefers to kill
 a task over the daemon. The Linux unit sets `OOMPolicy=continue`, so a task killed
-for memory does not make systemd stop the daemon. `homebased update` keeps the
-unit it finds, so a unit installed by an earlier release needs `homebased
-daemon install` once, with the same `--config` it was installed with.
-`daemon install` rewrites the whole unit, so keep settings of your own, such
-as `MemoryMax`, in a drop-in like
+for memory does not make systemd stop the daemon. Under systemd's default,
+`OOMPolicy=stop`, each such kill stops the daemon, and since the tasks it
+started keep the cgroup at its cap, the restarted daemon is stopped again at the
+next kill. `homebased update` keeps the unit it finds, so before restarting the
+daemon, `update` and `daemon restart` check the loaded unit. When it leaves
+`OOMPolicy` at the default, they add
+`~/.config/systemd/user/homebased.service.d/oom-policy.conf` setting
+`OOMPolicy=continue`. When the unit or one of its drop-ins sets another policy,
+they keep it and print a warning. `daemon install` rewrites the whole unit, so
+keep settings of your own, such as `MemoryMax`, in a drop-in like
 `~/.config/systemd/user/homebased.service.d/memory-cap.conf`, which it leaves
-alone. Adding `OOMPolicy=continue` to such a drop-in works without a
-reinstall.
+alone.

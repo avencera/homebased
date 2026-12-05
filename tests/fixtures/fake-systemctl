@@ -4,6 +4,12 @@ set -eu
 log="${HARNESS_SUPERVISOR_LOG:?HARNESS_SUPERVISOR_LOG is unset}"
 printf '%s\n' "$*" >>"$log"
 case " $* " in
+*" show "*)
+  # the loaded unit's properties, as the test sets them
+  if [ -n "${HARNESS_SYSTEMCTL_SHOW:-}" ]; then
+    printf '%s\n' "$HARNESS_SYSTEMCTL_SHOW"
+  fi
+  ;;
 *" stop "*|*" bootout "*)
   if [ -n "${HARNESS_DAEMON_PID:-}" ]; then
     kill -TERM "$HARNESS_DAEMON_PID" 2>/dev/null || true

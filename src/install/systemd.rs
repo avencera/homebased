@@ -171,10 +171,164 @@ pub fn host_stop() -> Result<(), AppError> {
 }
 
 /// `systemctl --user daemon-reload`, then `restart`.
+///
+/// Before restarting, a unit from an earlier release that leaves `OOMPolicy`
+/// at systemd's default gets the [`oom_policy_drop_in_path`] drop-in, since
+/// `homebased update` keeps the unit it finds
 pub fn host_restart() -> Result<(), AppError> {
     // an update may leave a unit file newer than the loaded one; restart must start from the file
     run_systemctl(&["daemon-reload"])?;
+    keep_task_oom_kills_from_the_daemon();
     run_systemctl(&["restart", "homebased.service"])
+}
+
+/// Drop-in that sets `OOMPolicy=continue` on a unit whose own files leave it unset
+#[must_use]
+pub fn oom_policy_drop_in_path() -> PathBuf {
+    let mut dir = unit_path().into_os_string();
+    dir.push(".d");
+    PathBuf::from(dir).join("oom-policy.conf")
+}
+
+const OOM_POLICY_DROP_IN: &str = "\
+# Written by homebased: tasks share the daemon's cgroup, so under systemd's
+# default OOMPolicy=stop a task the kernel kills at MemoryMax stops the daemon too
+[Service]
+OOMPolicy=continue
+";
+
+/// How systemd treats a unit after the kernel OOM-kills one of its processes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OomPolicy {
+    Continue,
+    Stop,
+    Kill,
+}
+
+impl OomPolicy {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "continue" => Some(Self::Continue),
+            "stop" => Some(Self::Stop),
+            "kill" => Some(Self::Kill),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::Stop => "stop",
+            Self::Kill => "kill",
+        }
+    }
+}
+
+/// The loaded unit's `OOMPolicy` and the files systemd built it from, as
+/// `systemctl show -p OOMPolicy -p FragmentPath -p DropInPaths` prints them
+#[derive(Debug, PartialEq, Eq)]
+struct LoadedOomPolicy {
+    policy: OomPolicy,
+    files: Vec<PathBuf>,
+}
+
+impl LoadedOomPolicy {
+    fn parse(show: &str) -> Result<Self, String> {
+        let mut policy = None;
+        let mut files = Vec::new();
+        for line in show.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "OOMPolicy" => {
+                    policy = Some(
+                        OomPolicy::parse(value)
+                            .ok_or_else(|| format!("unknown OOMPolicy {value:?}"))?,
+                    );
+                }
+                "FragmentPath" if !value.is_empty() => files.push(PathBuf::from(value)),
+                // systemd separates drop-in paths with spaces and does not quote them
+                "DropInPaths" => files.extend(value.split_whitespace().map(PathBuf::from)),
+                _ => {}
+            }
+        }
+        let policy = policy.ok_or("no OOMPolicy in systemctl show output")?;
+        Ok(Self { policy, files })
+    }
+
+    /// Whether `OOMPolicy` may be set to `continue` without overriding a
+    /// choice written in the unit or one of its drop-ins
+    fn repair(&self, read: impl Fn(&Path) -> Option<String>) -> OomPolicyRepair {
+        if self.policy == OomPolicy::Continue {
+            return OomPolicyRepair::Satisfied;
+        }
+        let set_explicitly = self.files.iter().filter_map(|path| read(path)).any(|text| {
+            text.lines()
+                .any(|line| line.trim_start().starts_with("OOMPolicy="))
+        });
+        if set_explicitly {
+            OomPolicyRepair::SetElsewhere(self.policy)
+        } else {
+            OomPolicyRepair::AddDropIn
+        }
+    }
+}
+
+/// What keeping a task's OOM kill from stopping the daemon takes
+#[derive(Debug, PartialEq, Eq)]
+enum OomPolicyRepair {
+    Satisfied,
+    AddDropIn,
+    /// A unit file or drop-in chose this policy, so it is reported, not replaced
+    SetElsewhere(OomPolicy),
+}
+
+/// Add the `OOMPolicy=continue` drop-in when the loaded unit needs it
+///
+/// Best effort: the restart that follows matters more than this repair, so a
+/// failure is a warning
+fn keep_task_oom_kills_from_the_daemon() {
+    let loaded = Command::new("systemctl")
+        .args(["--user", "show", "homebased.service"])
+        .args(["-p", "OOMPolicy", "-p", "FragmentPath", "-p", "DropInPaths"])
+        .output()
+        .map_err(|err| format!("systemctl show: {err}"))
+        .and_then(|out| LoadedOomPolicy::parse(&String::from_utf8_lossy(&out.stdout)));
+    let loaded = match loaded {
+        Ok(loaded) => loaded,
+        Err(message) => {
+            eprintln!("warning: cannot read homebased.service's OOMPolicy: {message}");
+            return;
+        }
+    };
+    match loaded.repair(|path| std::fs::read_to_string(path).ok()) {
+        OomPolicyRepair::Satisfied => {}
+        OomPolicyRepair::SetElsewhere(policy) => eprintln!(
+            "warning: homebased.service sets OOMPolicy={}, so a task killed at the \
+             service's memory cap stops the daemon; set OOMPolicy=continue",
+            policy.as_str()
+        ),
+        OomPolicyRepair::AddDropIn => {
+            let path = oom_policy_drop_in_path();
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, OOM_POLICY_DROP_IN));
+            if let Err(err) = written {
+                eprintln!("warning: write {}: {err}", path.display());
+                return;
+            }
+            if let Err(err) = run_systemctl(&["daemon-reload"]) {
+                eprintln!("warning: {err}");
+                return;
+            }
+            eprintln!(
+                "added {} so a task killed for memory no longer stops the daemon",
+                path.display()
+            );
+        }
+    }
 }
 
 fn verify(path: &Path) -> Result<(), AppError> {
