@@ -182,38 +182,22 @@ impl SubmitOrigin {
     /// Check `thread` for a task or queue job, whose events arrive after the
     /// turn that submits it
     ///
-    /// Adds to [`Self::check`] a refusal for a Codex or Antigravity session
-    /// that T3 runs as a subagent. T3 reports a subagent to its parent once a
-    /// turn ends with no wait running, and neither provider can keep one
-    /// running, so the events would reach the subagent after its report. A
+    /// Adds to [`Self::check`] the [`refuse_waitless_subagent`] refusal. A
     /// Claude subagent keeps a background wait instead, and a service ends
-    /// with the turn that uses it, so neither is refused. T3 state that cannot
-    /// be read lets the work through, since a wrong refusal would block every
-    /// Codex thread
+    /// with the turn that uses it, so neither is refused
     pub(crate) fn check_queued(
         &self,
         thread: ThreadId,
         allow_other_thread: bool,
     ) -> Result<ThreadDestination, AppError> {
         let destination = self.check(thread, allow_other_thread)?;
-        let session = match destination {
-            ThreadDestination::CodexThread => ProviderThread::Codex(thread),
-            ThreadDestination::AntigravitySession => ProviderThread::Antigravity(thread),
-            ThreadDestination::ClaudeSession | ThreadDestination::Detached => {
-                return Ok(destination);
-            }
-        };
-        match crate::t3::runs_delegated_session(&self.t3_userdata, session) {
-            Ok(false) => Ok(destination),
-            Ok(true) => Err(AppError::SubagentCannotWait {
-                thread,
-                destination,
-            }),
-            Err(detail) => {
-                tracing::debug!(%detail, "T3 subagent check skipped");
-                Ok(destination)
-            }
+        if matches!(
+            destination,
+            ThreadDestination::CodexThread | ThreadDestination::AntigravitySession
+        ) {
+            refuse_waitless_subagent(&self.t3_userdata, thread)?;
         }
+        Ok(destination)
     }
 
     fn unknown_thread(
@@ -275,6 +259,46 @@ impl SubmitOrigin {
         }
         known
     }
+}
+
+/// Refuse work that wakes `thread` after the turn that starts it, when
+/// `thread` is a Codex or Antigravity session that T3 runs as a subagent
+///
+/// T3 reports a subagent to its parent once a turn ends with no wait running,
+/// and neither provider can keep one running, so the wake would reach the
+/// subagent after its report. A Claude session is never refused. T3 state that
+/// cannot be read lets the work through, since a wrong refusal would block
+/// every Codex thread
+///
+/// # Errors
+///
+/// `subagent_cannot_wait` when `thread` is such a subagent
+pub(crate) fn refuse_waitless_subagent(
+    t3_userdata: &Path,
+    thread: ThreadId,
+) -> Result<(), AppError> {
+    for (session, destination) in [
+        (
+            ProviderThread::Codex(thread),
+            ThreadDestination::CodexThread,
+        ),
+        (
+            ProviderThread::Antigravity(thread),
+            ThreadDestination::AntigravitySession,
+        ),
+    ] {
+        match crate::t3::runs_delegated_session(t3_userdata, session) {
+            Ok(true) => {
+                return Err(AppError::SubagentCannotWait {
+                    thread,
+                    destination,
+                });
+            }
+            Ok(false) => {}
+            Err(detail) => tracing::debug!(%detail, "T3 subagent check skipped"),
+        }
+    }
+    Ok(())
 }
 
 /// Look up the worker's own task when `HOMEBASED_TASK_ID` is set

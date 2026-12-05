@@ -431,6 +431,11 @@ pub async fn run(ctx: &Ctx, command: ThreadCommand) -> Result<ExitCode, AppError
         } => {
             let caller_ids = Caller::from_env()?;
             let caller = select_thread(thread, caller_ids.session)?;
+            // watch events arrive after the caller's turn
+            crate::callback::destination::refuse_waitless_subagent(
+                &crate::t3::T3Env::from_env().userdata(),
+                caller,
+            )?;
             let threads = if refs.is_empty() && task.is_none() && worker.is_none() && children {
                 Vec::new()
             } else {

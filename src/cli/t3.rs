@@ -574,6 +574,13 @@ fn child_caller() -> Result<Caller, AppError> {
             message: "--child found no calling agent thread; run it from a T3 Code thread".into(),
         });
     }
+    // the child's report arrives after the caller's turn
+    if let Some(session) = caller.session {
+        crate::callback::destination::refuse_waitless_subagent(
+            &crate::t3::T3Env::from_env().userdata(),
+            session,
+        )?;
+    }
     Ok(caller)
 }
 

@@ -457,10 +457,12 @@ mod tests {
 
     #[test]
     fn replace_binary_preserves_running_process() {
+        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("homebased");
         fs::copy("/bin/sleep", &dest).unwrap();
-        let mut child = Command::new(&dest).arg("30").spawn().unwrap();
+        // a multi-call coreutils, such as uutils, picks the tool by argv[0]
+        let mut child = Command::new(&dest).arg0("sleep").arg("30").spawn().unwrap();
 
         let result = replace_binary(Path::new("/usr/bin/true"), &dest);
         let old_process_running = child.try_wait().unwrap().is_none();

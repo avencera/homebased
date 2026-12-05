@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use uuid::Uuid;
 
-use crate::callback::destination::ThreadDestination;
+use crate::callback::destination::refuse_waitless_subagent;
 use crate::cli::Ctx;
 use crate::client::{Client, LineStream};
 use crate::domain::ThreadId;
 use crate::error::AppError;
-use crate::t3::{ProviderThread, T3Env};
+use crate::t3::T3Env;
 use crate::task_wait::{
     SLEEP_ROUTE, SleepRequest, SleepResponse, WAIT_ACK_ROUTE, WAIT_ROUTE, WaitAck, WaitFrame,
     WaitIds, WaitKey, WaitKeys, WaitRequest, WaitSet, WaiterId, wakes_final_only,
@@ -127,25 +127,7 @@ impl LongWait {
                 message: "--long ends the turn, which ends a homebased worker's run; park with `homebased task report --outcome waiting --on <id>` instead".into(),
             });
         }
-        // neither provider can keep a wait running, so a subagent of theirs
-        // could only end its turn, and T3 would report it to its parent first
-        for (session, destination) in [
-            (
-                ProviderThread::Codex(thread),
-                ThreadDestination::CodexThread,
-            ),
-            (
-                ProviderThread::Antigravity(thread),
-                ThreadDestination::AntigravitySession,
-            ),
-        ] {
-            if crate::t3::runs_delegated_session(&env.userdata(), session) == Ok(true) {
-                return Err(AppError::SubagentCannotWait {
-                    thread,
-                    destination,
-                });
-            }
-        }
+        refuse_waitless_subagent(&env.userdata(), thread)?;
         let t3_thread = t3_thread.or_else(|| crate::t3::owning_thread(env, thread));
         let subagent =
             t3_thread.is_some_and(|t3_thread| crate::t3::runs_delegated_task(env, &t3_thread));
