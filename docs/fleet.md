@@ -89,6 +89,7 @@ relays = "n0"
 url = "https://relay.example.com/"
 token_file = "/home/me/.config/homebased/relay-token"   # absolute, mode 0600
 # qad = "off"   # default; or "n0", see below
+# pool_qad = "n0"   # pools coordinators only; default: qad
 ```
 
 The URL must be `https` (plain `http` only to a loopback relay, for tests),
@@ -123,9 +124,16 @@ is per machine:
   the private one.
 - `qad = "n0"` for a machine that must reach peers behind NAT or a cloud
   firewall directly, such as a pools coordinator whose machines run on AWS,
-  with `[pools] private_relay_qad = "n0"` for its pool machines. Both ends
-  need it: the override on the pool machines alone does not help when the
-  coordinator is the end behind NAT.
+  with `pool_qad = "n0"` in its `[fleet.iroh.private_relay]` table for its
+  pool machines. Both ends need it: the override on the pool machines alone
+  does not help when the coordinator is the end behind NAT.
+
+`pool_qad` (`"off"` or `"n0"`, default the table's `qad`) sets the mode a
+pools coordinator gives its pool machines. It lives in the private relay's
+table, so a config without that table has no pool QAD to get wrong: pool
+machines then boot on n0's relays alone. Older releases read it as
+`[pools] private_relay_qad`; that key is now rejected with a message
+naming `pool_qad`, so move it when upgrading.
 
 Measured with iroh 1.5 against a Cloudflare Worker relay, a coordinator at
 home behind NAT, and n0's production relays (time from daemon start or from
