@@ -178,11 +178,8 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     // daemon runs
     let _awake = config.sleep.apply();
     // the binary that starts here owns the unit's template, whichever binary
-    // ran `update`; spawned so a slow `systemctl` never delays the socket
-    tokio::spawn({
-        let home = home.clone();
-        async move { crate::install::refresh_host_unit(&home).await }
-    });
+    // ran `update`
+    crate::install::refresh_host_unit(&home);
     // the lock is held, so no earlier boot of this installation is still serving
     let machine = LocalMachine {
         identity: LocalIdentity::start(&home)?,

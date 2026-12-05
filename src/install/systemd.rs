@@ -180,7 +180,10 @@ pub(crate) fn refresh_unit_text(installed: &str) -> Option<UnitRefresh> {
         }
         if let Some(value) = line.strip_prefix("ExecStart=") {
             exec_start = Some(value);
-        } else if line.starts_with("Environment=") {
+        } else if line
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim_end() == "Environment")
+        {
             env_lines.push_str(line);
             env_lines.push('\n');
         }
@@ -201,31 +204,50 @@ pub(crate) fn refresh_unit_text(installed: &str) -> Option<UnitRefresh> {
 }
 
 /// Rewrite the installed unit from this release's template when it serves
-/// `home` and differs, then `daemon-reload` so systemd applies it
+/// `home` and differs, and say whether systemd needs a `daemon-reload`
 ///
-/// Drop-ins in `homebased.service.d/` are the user's and are left alone. The
-/// running daemon picks up directives such as `OOMPolicy` at the reload;
-/// `ExecStart` and `Environment=` are kept, so nothing else changes until the
-/// next restart. Failures are logged and leave startup alone
-pub async fn refresh_installed_unit(home: &Home) {
+/// Synchronous so the decision reflects the unit as it is when the daemon
+/// starts. Drop-ins in `homebased.service.d/` are the user's and are left
+/// alone. `ExecStart` and `Environment=` are kept, so nothing but template
+/// directives such as `OOMPolicy` changes. Failures are logged and leave
+/// startup alone
+pub fn refresh_installed_unit(home: &Home) -> UnitReload {
+    // without `HOME` the unit path falls back to a shared directory, which is
+    // never this user's unit
+    if std::env::var_os("HOME").is_none() {
+        return UnitReload::NotNeeded;
+    }
     let path = unit_path();
-    let installed = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // a linked unit lives in someone's checkout; replacing the link
+            // would cut it off from its source
+            tracing::info!("{} is a symlink; not refreshing it", path.display());
+            return UnitReload::NotNeeded;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return UnitReload::NotNeeded,
         Err(err) => {
             tracing::warn!("read {}: {err}", path.display());
-            return;
+            return UnitReload::NotNeeded;
+        }
+    }
+    let installed = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!("read {}: {err}", path.display());
+            return UnitReload::NotNeeded;
         }
     };
     if classify_configured_home(home, parse_unit_home(&installed)) != HostUnitState::SelectedHome {
-        return;
+        return UnitReload::NotNeeded;
     }
     let Some(UnitRefresh::Stale { text, dropped }) = refresh_unit_text(&installed) else {
-        return;
+        return UnitReload::NotNeeded;
     };
     if let Err(err) = write_unit_atomically(&path, &text) {
         tracing::warn!("refresh {}: {err}", path.display());
-        return;
+        return UnitReload::NotNeeded;
     }
     if !dropped.is_empty() {
         tracing::warn!(
@@ -234,21 +256,50 @@ pub async fn refresh_installed_unit(home: &Home) {
             path.display()
         );
     }
+    UnitReload::Needed
+}
+
+/// Whether a startup refresh changed the unit file on disk
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum UnitReload {
+    /// The unit was absent, current, or not this home's to change
+    NotNeeded,
+    /// The unit was rewritten and systemd still runs the old one
+    Needed,
+}
+
+/// `systemctl --user daemon-reload` after a refresh, bounded by a timeout
+pub async fn reload_after_refresh() {
     match reload_with_timeout().await {
-        Ok(()) => tracing::info!("refreshed {} and reloaded systemd", path.display()),
+        Ok(()) => tracing::info!("reloaded systemd after refreshing the unit"),
         // the next `daemon restart` or `update` reloads before restarting
-        Err(err) => tracing::warn!(
-            "refreshed {}, but daemon-reload failed: {err}",
-            path.display()
-        ),
+        Err(err) => tracing::warn!("refreshed the unit, but daemon-reload failed: {err}"),
     }
 }
 
 fn write_unit_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // a reader never sees half a unit; the name has no unit suffix, so
     // systemd ignores it if a crash leaves it behind
     let tmp = path.with_file_name(".homebased.service.refresh");
-    std::fs::write(&tmp, text)?;
+    // a leftover, even a symlink, is removed rather than followed
+    match std::fs::remove_file(&tmp) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mode = std::fs::metadata(path)?.permissions().mode() & 0o7777;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    // the umask can narrow `mode`; the unit keeps exactly its old permissions
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, path)
 }
 
@@ -577,6 +628,19 @@ mod tests {
              WantedBy=default.target\n"
         );
         assert_eq!(dropped, ["ExecStop=/bin/true"]);
+        // systemd allows spaces around `=`, and a config override must survive
+        let spaced = installed.replace(
+            "Environment=PATH=/usr/bin\n",
+            "Environment = HOMEBASED_CONFIG=/etc/hb.toml\n",
+        );
+        let Some(UnitRefresh::Stale { text, .. }) = refresh_unit_text(&spaced) else {
+            panic!("{spaced}");
+        };
+        assert!(
+            text.lines()
+                .any(|line| line == "Environment = HOMEBASED_CONFIG=/etc/hb.toml"),
+            "{text}"
+        );
         assert_eq!(refresh_unit_text(&text), Some(UnitRefresh::Current));
     }
 
