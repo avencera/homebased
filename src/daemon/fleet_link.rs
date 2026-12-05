@@ -465,7 +465,9 @@ impl FleetLink {
     /// The relays, private relay and token included, that this endpoint's
     /// pool machines use, so they can reach it through its home relay
     pub fn member_relays(&self) -> LinkRelays<PrivateRelay> {
-        self.0.relays.map_private(|private| private.relay.clone())
+        self.0
+            .relays
+            .map_private(|private| private.relay.for_pools())
     }
 
     /// The private relay and whether the endpoint dropped it

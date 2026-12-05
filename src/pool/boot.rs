@@ -435,6 +435,7 @@ mod tests {
             url: url.clone(),
             token_file: RELAY_TOKEN_FILE.into(),
             qad: RelayQad::N0,
+            pool_qad: None,
         };
         assert_eq!(iroh.relays, LinkRelays::N0(Some(source)));
 
@@ -446,6 +447,7 @@ mod tests {
             url,
             token_file,
             qad: RelayQad::N0,
+            pool_qad: None,
         }
         .load()
         .unwrap();

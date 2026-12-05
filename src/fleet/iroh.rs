@@ -202,13 +202,32 @@ pub struct PrivateRelay {
     url: RelayUrl,
     token: RelayToken,
     qad: RelayQad,
+    pool_qad: RelayQad,
 }
 
 impl PrivateRelay {
-    /// The relay at `url`, dialed with `token`, in a map whose QAD is `qad`
+    /// The relay at `url`, dialed with `token`, in a map whose QAD is `qad`,
+    /// which pool machines use too
     #[must_use]
     pub fn new(url: RelayUrl, token: RelayToken, qad: RelayQad) -> Self {
-        Self { url, token, qad }
+        Self {
+            url,
+            token,
+            qad,
+            pool_qad: qad,
+        }
+    }
+
+    /// The same relay, whose pool machines use QAD `pool_qad`
+    #[must_use]
+    pub fn with_pool_qad(self, pool_qad: RelayQad) -> Self {
+        Self { pool_qad, ..self }
+    }
+
+    /// The same relay as this daemon's pool machines use it
+    #[must_use]
+    pub fn for_pools(&self) -> Self {
+        self.with_qad(self.pool_qad)
     }
 
     /// The same relay in a map whose QAD is `qad`
@@ -284,6 +303,10 @@ pub struct PrivateRelaySource {
     /// Which relays run QAD
     #[serde(default)]
     pub qad: RelayQad,
+    /// Which relays run QAD on this daemon's pool machines, `qad` when unset.
+    /// It lives here, not on `[pools]`, so removing the relay removes it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_qad: Option<RelayQad>,
 }
 
 impl PrivateRelaySource {
@@ -340,7 +363,11 @@ impl PrivateRelaySource {
                 "relay token file is readable by other users; chmod 600 it"
             );
         }
-        Ok(PrivateRelay::new(self.url.clone(), token, self.qad))
+        let relay = PrivateRelay::new(self.url.clone(), token, self.qad);
+        Ok(match self.pool_qad {
+            Some(pool_qad) => relay.with_pool_qad(pool_qad),
+            None => relay,
+        })
     }
 }
 
@@ -553,6 +580,7 @@ mod tests {
             url: "https://relay.example.net".parse().unwrap(),
             token_file: "/etc/homebased/relay-token".into(),
             qad: RelayQad::Off,
+            pool_qad: None,
         };
         assert_eq!(
             LinkRelays::new(Relays::N0, Some(source.clone())).unwrap(),
