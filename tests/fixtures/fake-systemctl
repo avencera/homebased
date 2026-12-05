@@ -2,7 +2,18 @@
 # Records argv for lifecycle isolation tests. Never talks to the real supervisor.
 set -eu
 log="${HARNESS_SUPERVISOR_LOG:?HARNESS_SUPERVISOR_LOG is unset}"
-printf '%s\n' "$*" >>"$log"
+dropin="${HOME:?}/.config/systemd/user/homebased.service.d/homebased-oom-policy.conf"
+case " $* " in
+*" daemon-reload "*)
+  # what systemd would load, so a test sees a drop-in reached it
+  if [ -f "$dropin" ]; then
+    printf '%s +oom-policy\n' "$*" >>"$log"
+  else
+    printf '%s\n' "$*" >>"$log"
+  fi
+  ;;
+*) printf '%s\n' "$*" >>"$log" ;;
+esac
 case " $* " in
 *" show "*)
   # the loaded unit's properties, as the test sets them

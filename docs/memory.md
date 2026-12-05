@@ -135,12 +135,15 @@ a task over the daemon. The Linux unit sets `OOMPolicy=continue`, so a task kill
 for memory does not make systemd stop the daemon. Under systemd's default,
 `OOMPolicy=stop`, each such kill stops the daemon, and since the tasks it
 started keep the cgroup at its cap, the restarted daemon is stopped again at the
-next kill. `homebased update` keeps the unit it finds, so before restarting the
-daemon, `update` and `daemon restart` check the loaded unit. When it leaves
-`OOMPolicy` at the default, they add
-`~/.config/systemd/user/homebased.service.d/oom-policy.conf` setting
-`OOMPolicy=continue`. When the unit or one of its drop-ins sets another policy,
-they keep it and print a warning. `daemon install` rewrites the whole unit, so
+next kill. `homebased update` keeps the unit it finds, so the daemon checks
+its unit each time it starts, when the installed unit serves its home. If
+neither the unit nor any drop-in sets `OOMPolicy` in `[Service]`, it adds
+`~/.config/systemd/user/homebased.service.d/homebased-oom-policy.conf` setting
+`OOMPolicy=continue` and reloads systemd, which applies it to the running
+unit. Once the unit or another drop-in sets a policy, the daemon removes its
+drop-in at the next start and keeps that policy, with a warning in its log
+when it is not `continue`. It never replaces a file at that path that it did
+not write. `daemon install` rewrites the whole unit, so
 keep settings of your own, such as `MemoryMax`, in a drop-in like
 `~/.config/systemd/user/homebased.service.d/memory-cap.conf`, which it leaves
 alone.

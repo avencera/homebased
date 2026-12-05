@@ -294,13 +294,6 @@ fn matching_home_restart_uses_supervisor() {
         .cmd()
         .args(["daemon", "restart"])
         .env("HARNESS_SUPERVISOR_KEEP_DAEMON", "1")
-        .env(
-            "HARNESS_SYSTEMCTL_SHOW",
-            format!(
-                "OOMPolicy=continue\nFragmentPath={}\nDropInPaths=",
-                h.host_unit_path().display()
-            ),
-        )
         .output()
         .unwrap();
     assert!(
@@ -313,11 +306,7 @@ fn matching_home_restart_uses_supervisor() {
     if cfg!(target_os = "linux") {
         assert_eq!(
             calls,
-            [
-                "--user daemon-reload",
-                OOM_POLICY_SHOW,
-                "--user restart homebased.service"
-            ]
+            ["--user daemon-reload", "--user restart homebased.service"]
         );
     } else if cfg!(target_os = "macos") {
         let uid = nix::unistd::getuid().as_raw();
@@ -333,103 +322,126 @@ fn matching_home_restart_uses_supervisor() {
     assert_eq!(h.socket_pid(), before_pid);
 }
 
-/// The `systemctl` call that reads the loaded unit's OOM policy
-const OOM_POLICY_SHOW: &str =
-    "--user show homebased.service -p OOMPolicy -p FragmentPath -p DropInPaths";
+/// The `systemctl` call that lists the loaded unit's files
+const UNIT_FILES_SHOW: &str = "--user show homebased.service -p FragmentPath -p DropInPaths";
 
-/// Restart the matching-home daemon through the fake supervisor, whose `show`
-/// prints `show`, and return its stderr
+/// Start the daemon of a home whose installed unit, as the fake supervisor's
+/// `show` reports it, was loaded from the unit file plus `drop_ins`, and
+/// return the supervisor calls its startup made
 #[cfg(target_os = "linux")]
-fn restart_with_loaded_unit(h: &mut Harness, show: &str) -> String {
+fn start_with_loaded_unit(h: &mut Harness, drop_ins: &[&PathBuf]) -> Vec<String> {
     h.install_fake_supervisor();
-    h.write_host_unit(&h.home);
     h.clear_supervisor_log();
-    let out = h
-        .cmd()
-        .args(["daemon", "restart"])
-        .env("HARNESS_SUPERVISOR_KEEP_DAEMON", "1")
-        .env("HARNESS_SYSTEMCTL_SHOW", show)
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(out.status.success(), "{stderr}");
-    stderr
+    let drop_ins: Vec<String> = drop_ins.iter().map(|p| p.display().to_string()).collect();
+    let show = format!(
+        "FragmentPath={}\nDropInPaths={}",
+        h.host_unit_path().display(),
+        drop_ins.join(" ")
+    );
+    h.restart_daemon_with_env(&[("HARNESS_SYSTEMCTL_SHOW", &show)]);
+    h.supervisor_calls()
+}
+
+/// A drop-in under the harness's unit directory
+#[cfg(target_os = "linux")]
+fn write_drop_in(h: &Harness, name: &str, text: &str) -> PathBuf {
+    let path = h.host_unit_path().with_extension("service.d").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    path
 }
 
 // a unit from a release before `OOMPolicy=continue` leaves systemd's default
 // `stop`, under which one task killed at `MemoryMax` stopped the daemon on
-// every kill; restart and update add the drop-in that makes it `continue`
+// every kill; the daemon adds the drop-in that makes it `continue` when it
+// starts, so the first start of a new release repairs it whichever binary
+// ran `update`
 #[test]
 #[cfg(target_os = "linux")]
-fn restart_adds_oom_policy_drop_in_to_a_unit_without_one() {
+fn startup_adds_oom_policy_drop_in_to_a_unit_without_one() {
     let mut h = Harness::new();
-    let unit = h.host_unit_path();
-    let drop_in = unit.with_extension("service.d").join("oom-policy.conf");
-    let memory_cap = unit.with_extension("service.d").join("memory-cap.conf");
-    fs::create_dir_all(memory_cap.parent().unwrap()).unwrap();
-    fs::write(&memory_cap, "[Service]\nMemoryMax=1G\n").unwrap();
-
-    let stderr = restart_with_loaded_unit(
-        &mut h,
-        &format!(
-            "OOMPolicy=stop\nFragmentPath={}\nDropInPaths={}",
-            unit.display(),
-            memory_cap.display()
-        ),
+    h.write_host_unit(&h.home);
+    // systemd ignores OOMPolicy outside [Service]
+    let memory_cap = write_drop_in(
+        &h,
+        "memory-cap.conf",
+        "[Service]\nMemoryMax=1G\n[Install]\nOOMPolicy=kill\n",
     );
 
+    let calls = start_with_loaded_unit(&mut h, &[&memory_cap]);
+
+    let drop_in = memory_cap.with_file_name("homebased-oom-policy.conf");
     let text = fs::read_to_string(&drop_in).unwrap();
     assert!(
         text.lines().any(|line| line == "OOMPolicy=continue"),
         "{text}"
     );
     assert!(text.lines().any(|line| line == "[Service]"), "{text}");
-    assert!(stderr.contains("oom-policy.conf"), "{stderr}");
-    // the drop-in is loaded before the restart that should use it
-    assert_eq!(
-        h.supervisor_calls(),
-        [
-            "--user daemon-reload",
-            OOM_POLICY_SHOW,
-            "--user daemon-reload",
-            "--user restart homebased.service"
-        ]
-    );
+    // the reload after the write is what makes systemd apply it
+    assert_eq!(calls, [UNIT_FILES_SHOW, "--user daemon-reload +oom-policy"]);
     assert_eq!(
         fs::read_to_string(&memory_cap).unwrap(),
-        "[Service]\nMemoryMax=1G\n"
+        "[Service]\nMemoryMax=1G\n[Install]\nOOMPolicy=kill\n"
     );
+
+    // a second start finds its own drop-in and changes nothing
+    let calls = start_with_loaded_unit(&mut h, &[&memory_cap, &drop_in]);
+    assert_eq!(calls, [UNIT_FILES_SHOW]);
+    assert!(drop_in.exists());
 }
 
 #[test]
 #[cfg(target_os = "linux")]
-fn restart_reports_an_oom_policy_a_drop_in_chose() {
+fn startup_keeps_an_oom_policy_a_drop_in_chose() {
     let mut h = Harness::new();
-    let unit = h.host_unit_path();
-    let dir = unit.with_extension("service.d");
-    let chosen = dir.join("mine.conf");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(&chosen, "[Service]\nOOMPolicy=kill\n").unwrap();
+    h.write_host_unit(&h.home);
+    // systemd allows spaces around `=`
+    let chosen = write_drop_in(&h, "mine.conf", "[Service]\nOOMPolicy = kill\n");
 
-    let stderr = restart_with_loaded_unit(
-        &mut h,
-        &format!(
-            "OOMPolicy=kill\nFragmentPath={}\nDropInPaths={}",
-            unit.display(),
-            chosen.display()
-        ),
+    let calls = start_with_loaded_unit(&mut h, &[&chosen]);
+
+    assert!(!chosen.with_file_name("homebased-oom-policy.conf").exists());
+    assert_eq!(calls, [UNIT_FILES_SHOW]);
+}
+
+// homebased's drop-in sorts after the unit and would override a policy the
+// user sets there later, so it goes once anything else sets one
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_removes_its_drop_in_once_another_file_sets_a_policy() {
+    let mut h = Harness::new();
+    h.write_host_unit(&h.home);
+    let memory_cap = write_drop_in(&h, "memory-cap.conf", "[Service]\nMemoryMax=1G\n");
+    start_with_loaded_unit(&mut h, &[&memory_cap]);
+    let ours = memory_cap.with_file_name("homebased-oom-policy.conf");
+    assert!(ours.exists());
+
+    fs::write(&memory_cap, "[Service]\nMemoryMax=1G\nOOMPolicy=kill\n").unwrap();
+    let calls = start_with_loaded_unit(&mut h, &[&memory_cap, &ours]);
+
+    assert!(!ours.exists());
+    assert_eq!(calls, [UNIT_FILES_SHOW, "--user daemon-reload"]);
+}
+
+// a file at homebased's drop-in path with other text is the user's
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_never_replaces_a_drop_in_it_did_not_write() {
+    let mut h = Harness::new();
+    h.write_host_unit(&h.home);
+    let theirs = write_drop_in(
+        &h,
+        "homebased-oom-policy.conf",
+        "[Service]\nOOMScoreAdjust=100\n",
     );
 
-    assert!(!dir.join("oom-policy.conf").exists());
-    assert!(stderr.contains("sets OOMPolicy=kill"), "{stderr}");
+    let calls = start_with_loaded_unit(&mut h, &[&theirs]);
+
     assert_eq!(
-        h.supervisor_calls(),
-        [
-            "--user daemon-reload",
-            OOM_POLICY_SHOW,
-            "--user restart homebased.service"
-        ]
+        fs::read_to_string(&theirs).unwrap(),
+        "[Service]\nOOMScoreAdjust=100\n"
     );
+    assert_eq!(calls, [UNIT_FILES_SHOW]);
 }
 
 #[test]
