@@ -191,6 +191,10 @@ pub(super) async fn place_ready(
     if ready.is_empty() {
         return Ok(Vec::new());
     }
+    // held from the slot read until each placed job reached its machine, so
+    // pool sizing never sees a job gone from the ready set but not yet in
+    // the slot it took
+    let _placing = state.locks.ci_placement.hold().await;
     let (_, statuses) = fleet_status(state, Scope::All).await?;
     let offers: Vec<MachineOffer> = statuses.into_iter().map(|status| status.offer).collect();
     let pending: Vec<PendingJob> = ready

@@ -82,7 +82,7 @@ pub(crate) async fn run(state: AppState) {
                                 }
                                 Unsettled::Later(error) => {
                                     if waiting.get(&watch).is_none_or(|(on, _)| *on != seq) {
-                                        waiting.insert(watch, (seq, Utc::now()));
+                                        waiting.insert(watch, (seq, state.clock.now()));
                                     }
                                     error
                                 }
@@ -185,7 +185,7 @@ async fn schedule(
         let waited_out = waiting
             .get(&id)
             .filter(|(on, _)| *on == event.seq)
-            .is_some_and(|(_, since)| Utc::now() - *since >= THREAD_WAIT_LIMIT);
+            .is_some_and(|(_, since)| state.clock.now() - *since >= THREAD_WAIT_LIMIT);
         let state = state.clone();
         workers.spawn(id, async move {
             let result = deliver(&state, &watch, &event, last, waited_out).await;
