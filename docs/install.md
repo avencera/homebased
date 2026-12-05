@@ -73,6 +73,8 @@ homebased --json daemon status
 
 Homebased reads `~/.config/homebased/config.toml` when the daemon starts. A missing file at this default path means that Fleet is disabled. To use another file, set `HOMEBASED_CONFIG` or pass `--config <path>`. `daemon install` validates an explicit config path and stores its absolute path in the host unit. This keeps the same config after logout or restart. Restart the daemon after you edit its config.
 
+On Linux, the daemon keeps its unit current with its own release: when it starts, it rewrites an installed unit for its home that differs from the release's template, keeps the unit's `ExecStart` and `Environment=` lines, and reloads systemd. Put your own settings in a drop-in under `~/.config/systemd/user/homebased.service.d/`, which it never touches. See [memory](memory.md).
+
 Use `homebased daemon stop` and `homebased daemon restart`. Do not use raw `systemctl` or `launchctl`.
 
 ## Listener for Fleet and the dashboard
