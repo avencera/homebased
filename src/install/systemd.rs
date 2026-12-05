@@ -267,6 +267,8 @@ enum OomPolicyRepair {
         chosen: Option<String>,
     },
     AddDropIn,
+    /// The drop-in is on disk but systemd has not loaded it
+    Reload,
     /// The unit or another drop-in now sets this policy, which homebased's
     /// drop-in would override
     RemoveDropIn {
@@ -312,6 +314,8 @@ fn oom_policy_repair(
         (Some(chosen), false) => OomPolicyRepair::Keep {
             chosen: Some(chosen).filter(|chosen| chosen != "continue"),
         },
+        // a reload that failed after the write left it on disk but unloaded
+        (None, true) if !loaded.drop_ins.iter().any(|path| path == ours) => OomPolicyRepair::Reload,
         (None, true) => OomPolicyRepair::Keep { chosen: None },
         (None, false) => OomPolicyRepair::AddDropIn,
     }
@@ -324,15 +328,19 @@ fn oom_policy_repair(
 /// release installed, whichever binary ran `update`. systemd applies a
 /// reloaded `OOMPolicy` to the running unit. Best effort: a failure is a
 /// warning and the daemon starts anyway
-pub fn keep_task_oom_kills_from_the_daemon() {
+pub async fn keep_task_oom_kills_from_the_daemon() {
     use tracing::{info, warn};
 
-    let loaded = Command::new("systemctl")
-        .args(["--user", "show", "homebased.service"])
-        .args(["-p", "FragmentPath", "-p", "DropInPaths"])
-        .output()
-        .map_err(|err| format!("systemctl show: {err}"))
-        .and_then(|out| LoadedUnit::parse(&String::from_utf8_lossy(&out.stdout)));
+    let loaded = systemctl_bounded(&[
+        "show",
+        "homebased.service",
+        "-p",
+        "FragmentPath",
+        "-p",
+        "DropInPaths",
+    ])
+    .await
+    .and_then(|stdout| LoadedUnit::parse(&stdout));
     let loaded = match loaded {
         Ok(loaded) => loaded,
         Err(message) => {
@@ -346,6 +354,7 @@ pub fn keep_task_oom_kills_from_the_daemon() {
     });
     let changed = match repair {
         OomPolicyRepair::OtherUnit => return,
+        OomPolicyRepair::Reload => Ok(format!("loaded {}", ours.display())),
         OomPolicyRepair::Unreadable { path, error } => {
             warn!(
                 "OOMPolicy left as is: cannot read {}: {error}",
@@ -390,13 +399,39 @@ pub fn keep_task_oom_kills_from_the_daemon() {
             }),
     };
     match changed {
-        Ok(message) => match run_systemctl(&["daemon-reload"]) {
-            Ok(()) => info!("{message}"),
+        Ok(message) => match systemctl_bounded(&["daemon-reload"]).await {
+            Ok(_) => info!("{message}"),
             Err(err) => warn!("{message}, but {err}"),
         },
         Err(err) => warn!("OOMPolicy drop-in {}: {err}", ours.display()),
     }
 }
+
+/// `systemctl --user <args>`'s stdout, failing on a non-zero exit or after
+/// [`SYSTEMCTL_TIMEOUT`], when the process is killed
+async fn systemctl_bounded(args: &[&str]) -> Result<String, String> {
+    let run = tokio::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(SYSTEMCTL_TIMEOUT, run).await {
+        Err(_) => Err(format!(
+            "systemctl {args:?} still running after {}s",
+            SYSTEMCTL_TIMEOUT.as_secs()
+        )),
+        Ok(Err(err)) => Err(format!("systemctl {args:?}: {err}")),
+        Ok(Ok(out)) if !out.status.success() => Err(format!(
+            "systemctl {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Ok(Ok(out)) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+    }
+}
+
+/// How long one `systemctl` call may hold up daemon startup
+const SYSTEMCTL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn verify(path: &Path) -> Result<(), AppError> {
     let out = Command::new("systemd-analyze")

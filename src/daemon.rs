@@ -531,22 +531,15 @@ async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
 
 /// Repair the installed unit's `OOMPolicy` when that unit serves this home
 ///
-/// Bounded, so a hung `systemctl` delays startup by at most a few seconds
+/// Each `systemctl` call is killed after a few seconds, so a hung one delays
+/// startup only that long
 #[cfg(target_os = "linux")]
 async fn keep_task_oom_kills_from_the_daemon(home: &Home) {
-    if !matches!(
+    if matches!(
         crate::install::inspect_host_unit(home),
         Ok(crate::install::HostUnitState::SelectedHome)
     ) {
-        return;
-    }
-    let check =
-        tokio::task::spawn_blocking(crate::install::systemd::keep_task_oom_kills_from_the_daemon);
-    if tokio::time::timeout(std::time::Duration::from_secs(10), check)
-        .await
-        .is_err()
-    {
-        warn!("OOMPolicy check still running after 10s; starting without it");
+        crate::install::systemd::keep_task_oom_kills_from_the_daemon().await;
     }
 }
 

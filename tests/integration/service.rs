@@ -323,6 +323,7 @@ fn matching_home_restart_uses_supervisor() {
 }
 
 /// The `systemctl` call that lists the loaded unit's files
+#[cfg(target_os = "linux")]
 const UNIT_FILES_SHOW: &str = "--user show homebased.service -p FragmentPath -p DropInPaths";
 
 /// Start the daemon of a home whose installed unit, as the fake supervisor's
@@ -421,6 +422,23 @@ fn startup_removes_its_drop_in_once_another_file_sets_a_policy() {
 
     assert!(!ours.exists());
     assert_eq!(calls, [UNIT_FILES_SHOW, "--user daemon-reload"]);
+}
+
+// a reload that failed after the write leaves the drop-in on disk but not
+// loaded, so the next start reloads instead of trusting the file
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_reloads_its_drop_in_when_systemd_has_not_loaded_it() {
+    let mut h = Harness::new();
+    h.write_host_unit(&h.home);
+    let memory_cap = write_drop_in(&h, "memory-cap.conf", "[Service]\nMemoryMax=1G\n");
+    start_with_loaded_unit(&mut h, &[&memory_cap]);
+    let ours = memory_cap.with_file_name("homebased-oom-policy.conf");
+    assert!(ours.exists());
+
+    let calls = start_with_loaded_unit(&mut h, &[&memory_cap]);
+
+    assert_eq!(calls, [UNIT_FILES_SHOW, "--user daemon-reload +oom-policy"]);
 }
 
 // a file at homebased's drop-in path with other text is the user's
