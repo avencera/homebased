@@ -27,6 +27,7 @@ mod pool;
 mod presentation;
 pub mod queue;
 mod retention;
+mod scheduled_message;
 mod schema;
 mod service;
 mod sleep;

@@ -22,12 +22,27 @@ const MESSAGE_PATH: &str = "/v1/cluster/messages";
 // the receiver's queue retries, cleanup, and settlement take at most 104 seconds
 const MESSAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// When a send happens, which decides whether it may go to the sender's own thread
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Timing {
+    /// The caller is waiting; a message to its own thread is a mistake
+    Now,
+    /// The daemon sends a message scheduled earlier; to its own thread it is a reminder
+    Scheduled,
+}
+
 /// Resolve and deliver one message without changing its selected machine or message identity
 pub(crate) async fn send(
     state: &AppState,
     request: MessageSendRequest,
+    timing: Timing,
 ) -> Result<MessageSendResponse, AppError> {
     request.validate()?;
+    if timing == Timing::Now && matches!(request.target, MessageTarget::Caller { .. }) {
+        return Err(AppError::Usage {
+            message: "a message to your own thread needs --at or --in".into(),
+        });
+    }
     let local = state.machine.identity.machine;
     let binding = call(&state.store, |reply| StoreMsg::BeginOutboundMessage {
         request: request.clone(),
@@ -38,7 +53,9 @@ pub(crate) async fn send(
         bound @ OutboundMessageBinding::Bound { .. } => bound,
         OutboundMessageBinding::Resolving { request } => {
             let (destination, recipient) = resolve_target(state, &request.target).await?;
-            reject_message_to_self(&request, local, destination, &recipient)?;
+            if timing == Timing::Now {
+                reject_message_to_self(&request, local, destination, &recipient)?;
+            }
             call(&state.store, |reply| StoreMsg::BindOutboundMessage {
                 request: request.clone(),
                 destination_machine: destination,
@@ -107,7 +124,8 @@ pub(crate) async fn send(
     })
 }
 
-async fn resolve_target(
+/// Look up a message's machine and recipient without saving anything
+pub(crate) async fn resolve_target(
     state: &AppState,
     target: &MessageTarget,
 ) -> Result<(MachineId, Recipient), AppError> {
@@ -130,6 +148,20 @@ async fn resolve_target(
             )
             .await?;
             Ok((destination, Recipient::Thread { thread }))
+        }
+        MessageTarget::Caller { caller } => {
+            let local = state.machine.identity.machine;
+            let reference = caller.selector().ok_or_else(|| AppError::MessageInvalid {
+                message: "the sender's own thread needs a T3 thread or a session".into(),
+            })?;
+            let thread = super::thread_api::message_thread(
+                state,
+                local,
+                &reference.to_string(),
+                caller.t3_thread.as_deref(),
+            )
+            .await?;
+            Ok((local, Recipient::Thread { thread }))
         }
         MessageTarget::Task { task } => {
             let (machine, thread) = super::inspection::message_origin_route(state, *task).await?;

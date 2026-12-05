@@ -90,7 +90,9 @@ Exit codes: `0` success, `1` error, `2` usage (including bad spec or `--json` wi
 | `message_outcome_unknown` | 1, retry | Receiver may have delivered without returning receipt | Retry unchanged with same `--message-id` (may duplicate if receiver crashed before receipt). |
 | `message_receiver_unavailable` | 1, retry | Receiver could not read local Claude, T3 Antigravity, or Codex session metadata | Check receiver session files/T3 state and retry. |
 | `message_invalid` | 2 | Invalid message body (>16 KiB), UUID, or `cwd` | Fix reported value. |
-| `message_to_self` | 2 | Destination equals source (`--task` targets origin thread, not worker) | Pick another target; use `--worker` for running Claude workers or `task followup` for finished ones. |
+| `message_to_self` | 2 | Destination equals source (`--task` targets origin thread, not worker) | Pick another target; use `--worker` for running Claude workers or `task followup` for finished ones. To remind yourself later, use `--self --at`/`--in`. |
+| `scheduled_message_not_found` | 3 | `message cancel` names a UUID this daemon never scheduled | Run `homebased message scheduled --all` on the machine that scheduled it. |
+| `scheduled_message_closed` | 5 | `message cancel` on a message already `sending`, `delivered`, or `failed` | Nothing to cancel; check `state` in the error input. |
 
 ## Queue errors
 

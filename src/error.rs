@@ -522,6 +522,20 @@ pub enum AppError {
         /// Exact thread UUID or resolved cwd that was requested
         selector: String,
     },
+    /// No scheduled message has this UUID on this daemon
+    #[error("scheduled message not found: {id}")]
+    ScheduledMessageNotFound {
+        /// Message UUID that was looked up
+        id: MessageId,
+    },
+    /// A scheduled message can no longer be cancelled
+    #[error("scheduled message {id} is {state} and can no longer be cancelled")]
+    ScheduledMessageClosed {
+        /// Message UUID
+        id: MessageId,
+        /// State it is in: `sending`, `delivered`, or `failed`
+        state: String,
+    },
     /// A message UUID was reused for different request content
     #[error("message conflict: {id}")]
     MessageConflict {
@@ -944,6 +958,8 @@ impl AppError {
             Self::MessageToSelf { .. } => "message_to_self",
             Self::AgentThreadNotFound { .. } => "agent_thread_not_found",
             Self::MessageConflict { .. } => "message_conflict",
+            Self::ScheduledMessageNotFound { .. } => "scheduled_message_not_found",
+            Self::ScheduledMessageClosed { .. } => "scheduled_message_closed",
             Self::MessageDeliveryFailed { .. } => "message_delivery_failed",
             Self::MessageOutcomeUnknown { .. } => "message_outcome_unknown",
             Self::MessageUnavailable { .. } => "message_receiver_unavailable",
@@ -1007,7 +1023,8 @@ impl AppError {
             | Self::FileNotFound { .. }
             | Self::NotDirectory { .. }
             | Self::UnsupportedFile { .. }
-            | Self::MachineNotFound { .. } => 3,
+            | Self::MachineNotFound { .. }
+            | Self::ScheduledMessageNotFound { .. } => 3,
             Self::AgentThreadNotFound { .. }
             | Self::ThreadNotFound { .. }
             | Self::WatchNotFound { .. }
@@ -1040,7 +1057,8 @@ impl AppError {
             | Self::WaitTargetAmbiguous { .. } => 5,
             Self::SubmissionRejected { .. }
             | Self::SubmissionConflict { .. }
-            | Self::MessageConflict { .. } => 5,
+            | Self::MessageConflict { .. }
+            | Self::ScheduledMessageClosed { .. } => 5,
             Self::MessageDeliveryFailed { .. }
             | Self::MessageOutcomeUnknown { .. }
             | Self::MessageUnavailable { .. } => 1,
@@ -1091,7 +1109,8 @@ impl AppError {
             | Self::T3WorktreeBaseMissing { .. }
             | Self::ThreadNotFound { .. }
             | Self::WatchNotFound { .. }
-            | Self::ServiceNotFound { .. } => http::StatusCode::NOT_FOUND,
+            | Self::ServiceNotFound { .. }
+            | Self::ScheduledMessageNotFound { .. } => http::StatusCode::NOT_FOUND,
             Self::ServiceNotReady { .. } => http::StatusCode::CONFLICT,
             Self::T3LaunchRefused { .. }
             | Self::T3ProjectRefused { .. }
@@ -1130,7 +1149,8 @@ impl AppError {
             | Self::ReadUnsupportedHost { .. } => http::StatusCode::CONFLICT,
             Self::SubmissionRejected { .. }
             | Self::SubmissionConflict { .. }
-            | Self::MessageConflict { .. } => http::StatusCode::CONFLICT,
+            | Self::MessageConflict { .. }
+            | Self::ScheduledMessageClosed { .. } => http::StatusCode::CONFLICT,
             Self::MachineUnavailable { .. }
             | Self::RemoteSubmissionUnavailable { .. }
             | Self::ClusterLookupIncomplete { .. }
@@ -1253,7 +1273,12 @@ impl AppError {
             Self::MessageInvalid { message } => json!({ "message": message }),
             Self::MessageToSelf { thread } => json!({ "thread": thread }),
             Self::AgentThreadNotFound { selector } => json!({ "selector": selector }),
-            Self::MessageConflict { id } => json!({ "message_id": id }),
+            Self::MessageConflict { id } | Self::ScheduledMessageNotFound { id } => {
+                json!({ "message_id": id })
+            }
+            Self::ScheduledMessageClosed { id, state } => {
+                json!({ "message_id": id, "state": state })
+            }
             Self::MessageDeliveryFailed { id, message } => {
                 json!({ "message_id": id, "message": message })
             }

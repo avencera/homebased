@@ -510,6 +510,20 @@ fn from_code(code: &str, message: String, input: &Value, status: StatusCode) -> 
             .map_or(AppError::Internal { message }, |id| {
                 AppError::MessageConflict { id }
             }),
+        "scheduled_message_not_found" => decode_field(input, "message_id")
+            .map_or(AppError::Internal { message }, |id| {
+                AppError::ScheduledMessageNotFound { id }
+            }),
+        "scheduled_message_closed" => match (
+            decode_field(input, "message_id"),
+            input.get("state").and_then(Value::as_str),
+        ) {
+            (Some(id), Some(state)) => AppError::ScheduledMessageClosed {
+                id,
+                state: state.to_owned(),
+            },
+            _ => AppError::Internal { message },
+        },
         "message_delivery_failed" => decode_field(input, "message_id").map_or(
             AppError::Internal {
                 message: message.clone(),

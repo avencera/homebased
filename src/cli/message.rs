@@ -3,13 +3,18 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Subcommand;
+use chrono::{DateTime, Local, Utc};
+use clap::{Args, Subcommand};
 use uuid::Uuid;
 
 use crate::client::Client;
 use crate::domain::{API_VERSION, ActiveTurn, TaskId, ThreadId};
 use crate::error::AppError;
 use crate::machine::MachineId;
+use crate::message::schedule::{
+    ScheduleMessageRequest, ScheduledMessage, ScheduledMessageList, ScheduledMessageResponse,
+    ScheduledState, parse_at, parse_in,
+};
 use crate::message::{
     MessageId, MessageSendRequest, MessageSendResponse, MessageSourceSelector, MessageTarget,
     Recipient,
@@ -21,55 +26,99 @@ use super::{Ctx, OutputMode};
 #[derive(Debug, Subcommand)]
 #[command(after_help = crate::cli::AFTER_HELP)]
 pub enum MessageCommand {
-    /// Send a direct message to a Claude Code session or Codex thread.
-    Send {
-        /// Destination machine name or UUID. Required with `--thread` or `--cwd`.
-        #[arg(long, conflicts_with_all = ["task", "worker"])]
-        machine: Option<String>,
-        /// Destination thread on `--machine`: a Claude Code session or Codex
-        /// thread UUID, or any T3 reference (`thread_<id>`, chip text, a
-        /// `t3-thread://` link), which names the session T3 runs for it.
-        #[arg(long, conflicts_with_all = ["cwd", "task", "worker"])]
-        thread: Option<String>,
-        /// Destination working directory on the receiving machine. Selects Codex threads only.
-        #[arg(long, conflicts_with_all = ["thread", "task", "worker"])]
-        cwd: Option<PathBuf>,
-        /// Send to this task's origin thread. Use alone, without `--machine`.
-        #[arg(long, conflicts_with_all = ["machine", "thread", "cwd", "worker"])]
-        task: Option<TaskId>,
-        /// Send to this task's running worker. Use alone, without `--machine`.
-        ///
-        /// Running Claude workers only. The worker reads the message at its next
-        /// turn boundary; a message sent after its final turn is never read.
-        #[arg(long, conflicts_with_all = ["machine", "thread", "cwd", "task"])]
-        worker: Option<TaskId>,
-        /// Message text.
-        #[arg(long, required = true)]
-        message: String,
-        /// Stable UUID for an explicit retry after an unknown outcome.
+    /// Send a direct message to a Claude Code session or Codex thread, now or
+    /// at a set time.
+    Send(Box<SendFlags>),
+    /// List messages this machine's daemon holds for a set time.
+    Scheduled {
+        /// Include delivered, failed, and cancelled messages.
         #[arg(long)]
-        message_id: Option<MessageId>,
-        /// UUID of the message this one answers.
-        #[arg(long)]
-        reply_to: Option<MessageId>,
-        /// Shared conversation UUID. Defaults to the message UUID.
-        #[arg(long)]
-        conversation: Option<Uuid>,
-        /// Deliver into the recipient's running turn instead of after it.
-        ///
-        /// By default a message to a busy thread waits until its turn ends.
-        /// Steer only when the recipient must read it before that turn ends:
-        /// a stop or a correction to the work in progress, or an answer the
-        /// turn is blocked on. A `--worker` message always steers.
-        #[arg(long)]
-        steer: bool,
-        /// Explicit source thread UUID. Overrides source environment variables.
-        #[arg(long, conflicts_with = "source_task")]
-        source_thread: Option<ThreadId>,
-        /// Explicit source task UUID. Overrides source environment variables.
-        #[arg(long, conflicts_with = "source_thread")]
-        source_task: Option<TaskId>,
+        all: bool,
     },
+    /// Cancel a scheduled message that was not sent yet.
+    Cancel {
+        /// UUID the scheduled send printed.
+        message_id: MessageId,
+    },
+}
+
+/// Flags of `homebased message send`
+#[derive(Debug, Args)]
+pub struct SendFlags {
+    /// Destination machine name or UUID. Required with `--thread` or `--cwd`.
+    #[arg(long, conflicts_with_all = ["task", "worker", "self_thread"])]
+    machine: Option<String>,
+    /// Destination thread on `--machine`: a Claude Code session or Codex
+    /// thread UUID, or any T3 reference (`thread_<id>`, chip text, a
+    /// `t3-thread://` link), which names the session T3 runs for it.
+    #[arg(long, conflicts_with_all = ["cwd", "task", "worker"])]
+    thread: Option<String>,
+    /// Destination working directory on the receiving machine. Selects Codex threads only.
+    #[arg(long, conflicts_with_all = ["thread", "task", "worker"])]
+    cwd: Option<PathBuf>,
+    /// Send to this task's origin thread. Use alone, without `--machine`.
+    #[arg(long, conflicts_with_all = ["machine", "thread", "cwd", "worker"])]
+    task: Option<TaskId>,
+    /// Send to this task's running worker. Use alone, without `--machine`.
+    ///
+    /// Running Claude workers only. The worker reads the message at its next
+    /// turn boundary; a message sent after its final turn is never read.
+    #[arg(long, conflicts_with_all = ["machine", "thread", "cwd", "task", "self_thread"])]
+    worker: Option<TaskId>,
+    /// Send to your own thread: a reminder that starts a turn later.
+    /// Needs `--at` or `--in`.
+    ///
+    /// In T3 this is the T3 thread, so a new session T3 starts for it in
+    /// the meantime still gets the message.
+    #[arg(
+        long = "self",
+        conflicts_with_all = ["machine", "thread", "cwd", "task", "worker"]
+    )]
+    self_thread: bool,
+    /// Send at this time instead of now: RFC 3339, a local
+    /// `YYYY-MM-DD HH:MM`, or a local time such as `16:30` or `4:30pm`,
+    /// which means its next occurrence.
+    ///
+    /// This machine's daemon holds the message and sends it then, looking
+    /// the destination up at that time. If this machine is off at that
+    /// time, it goes out once the daemon is back.
+    #[arg(long, conflicts_with = "in_")]
+    at: Option<String>,
+    /// Send after this long instead of now, such as `20m` or `2h30m`.
+    #[arg(long = "in", conflicts_with = "at")]
+    in_: Option<String>,
+    /// Message text.
+    #[arg(long, required = true)]
+    message: String,
+    /// Stable UUID for an explicit retry after an unknown outcome.
+    #[arg(long)]
+    message_id: Option<MessageId>,
+    /// UUID of the message this one answers.
+    #[arg(long)]
+    reply_to: Option<MessageId>,
+    /// Shared conversation UUID. Defaults to the message UUID.
+    #[arg(long)]
+    conversation: Option<Uuid>,
+    /// Deliver into the recipient's running turn instead of after it.
+    ///
+    /// By default a message to a busy thread waits until its turn ends.
+    /// Steer only when the recipient must read it before that turn ends:
+    /// a stop or a correction to the work in progress, or an answer the
+    /// turn is blocked on. A `--worker` message always steers.
+    #[arg(long)]
+    steer: bool,
+    /// Explicit source thread UUID. Overrides source environment variables.
+    #[arg(long, conflicts_with = "source_task")]
+    source_thread: Option<ThreadId>,
+    /// Explicit source task UUID. Overrides source environment variables.
+    #[arg(long, conflicts_with = "source_thread")]
+    source_task: Option<TaskId>,
+}
+
+/// When a send happens, as the caller asked
+enum When {
+    Now,
+    At(DateTime<Utc>),
 }
 
 struct SendArgs {
@@ -78,6 +127,8 @@ struct SendArgs {
     cwd: Option<PathBuf>,
     task: Option<TaskId>,
     worker: Option<TaskId>,
+    self_thread: bool,
+    when: When,
     body: String,
     message_id: Option<MessageId>,
     reply_to: Option<MessageId>,
@@ -90,20 +141,25 @@ struct SendArgs {
 /// Run one message command.
 pub async fn run(ctx: &Ctx, command: MessageCommand) -> Result<ExitCode, AppError> {
     match command {
-        MessageCommand::Send {
-            machine,
-            thread,
-            cwd,
-            task,
-            worker,
-            message,
-            message_id,
-            reply_to,
-            conversation,
-            steer,
-            source_thread,
-            source_task,
-        } => {
+        MessageCommand::Send(flags) => {
+            let SendFlags {
+                machine,
+                thread,
+                cwd,
+                task,
+                worker,
+                self_thread,
+                at,
+                in_,
+                message,
+                message_id,
+                reply_to,
+                conversation,
+                steer,
+                source_thread,
+                source_task,
+            } = *flags;
+            let when = when(at.as_deref(), in_.as_deref())?;
             send(
                 ctx,
                 SendArgs {
@@ -112,6 +168,8 @@ pub async fn run(ctx: &Ctx, command: MessageCommand) -> Result<ExitCode, AppErro
                     cwd,
                     task,
                     worker,
+                    self_thread,
+                    when,
                     body: message,
                     message_id,
                     reply_to,
@@ -127,6 +185,19 @@ pub async fn run(ctx: &Ctx, command: MessageCommand) -> Result<ExitCode, AppErro
             )
             .await
         }
+        MessageCommand::Scheduled { all } => scheduled(ctx, all).await,
+        MessageCommand::Cancel { message_id } => cancel(ctx, message_id).await,
+    }
+}
+
+fn when(at: Option<&str>, in_: Option<&str>) -> Result<When, AppError> {
+    match (at, in_) {
+        (None, None) => Ok(When::Now),
+        (Some(at), None) => Ok(When::At(parse_at(at, &Local::now())?)),
+        (None, Some(after)) => Ok(When::At(parse_in(after, Utc::now())?)),
+        (Some(_), Some(_)) => Err(AppError::Usage {
+            message: "use only one of --at or --in".into(),
+        }),
     }
 }
 
@@ -145,7 +216,13 @@ async fn send(ctx: &Ctx, args: SendArgs) -> Result<ExitCode, AppError> {
         cwd: args.cwd,
         task: args.task,
         worker: args.worker,
+        self_thread: args.self_thread,
     })?;
+    if matches!(target, MessageTarget::Caller { .. }) && matches!(args.when, When::Now) {
+        return Err(AppError::Usage {
+            message: "--self needs --at or --in".into(),
+        });
+    }
     let source = source(args.source_thread, args.source_task)?;
     let message_id = args.message_id.unwrap_or_default();
     let request = MessageSendRequest {
@@ -160,6 +237,9 @@ async fn send(ctx: &Ctx, args: SendArgs) -> Result<ExitCode, AppError> {
     };
     request.validate()?;
 
+    if let When::At(deliver_at) = args.when {
+        return schedule(ctx, &client, request, deliver_at).await;
+    }
     let response: MessageSendResponse = client.post_json("/v1/messages/send", &request).await?;
     validate_response(&request, &response)?;
 
@@ -184,6 +264,7 @@ struct Destination {
     cwd: Option<PathBuf>,
     task: Option<TaskId>,
     worker: Option<TaskId>,
+    self_thread: bool,
 }
 
 fn target(destination: Destination) -> Result<MessageTarget, AppError> {
@@ -193,7 +274,30 @@ fn target(destination: Destination) -> Result<MessageTarget, AppError> {
         cwd,
         task,
         worker,
+        self_thread,
     } = destination;
+    if self_thread {
+        if machine.is_some()
+            || thread.is_some()
+            || cwd.is_some()
+            || task.is_some()
+            || worker.is_some()
+        {
+            return Err(AppError::Usage {
+                message: "use --self alone, without another destination".into(),
+            });
+        }
+        let caller = crate::thread_ref::Caller::from_env()?;
+        if caller.selector().is_none() {
+            return Err(AppError::Usage {
+                message: format!(
+                    "--self needs {} or a session variable such as CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID",
+                    crate::thread_ref::T3_THREAD_ENV
+                ),
+            });
+        }
+        return Ok(MessageTarget::Caller { caller });
+    }
     match (machine, thread, cwd, task, worker) {
         (None, None, None, Some(task), None) => Ok(MessageTarget::Task { task }),
         (None, None, None, None, Some(task)) => Ok(MessageTarget::Worker { task }),
@@ -259,7 +363,9 @@ fn validate_response(
         MessageTarget::Machine { machine, .. } | MessageTarget::Reference { machine, .. } => {
             machine.parse::<MachineId>().ok()
         }
-        MessageTarget::Task { .. } | MessageTarget::Worker { .. } => None,
+        MessageTarget::Caller { .. }
+        | MessageTarget::Task { .. }
+        | MessageTarget::Worker { .. } => None,
     };
     let expected_thread = match &request.target {
         MessageTarget::Machine {
@@ -297,6 +403,147 @@ fn validate_response(
         });
     }
     Ok(())
+}
+
+async fn schedule(
+    ctx: &Ctx,
+    client: &Client,
+    request: MessageSendRequest,
+    deliver_at: DateTime<Utc>,
+) -> Result<ExitCode, AppError> {
+    let body = ScheduleMessageRequest {
+        api_version: API_VERSION,
+        deliver_at,
+        request,
+    };
+    let response: ScheduledMessageResponse =
+        client.post_json("/v1/messages/schedule", &body).await?;
+    if response.api_version != API_VERSION || !response.message.same_request(&body) {
+        return Err(AppError::Internal {
+            message: "the daemon saved a scheduled message that does not match the request".into(),
+        });
+    }
+    let message = &response.message;
+    match ctx.output {
+        OutputMode::Quiet => println!("{}", message.id()),
+        OutputMode::Json => ctx.print_json(serde_json::to_value(&response)?)?,
+        OutputMode::Human => println!(
+            "scheduled {} for {} ({}); cancel with `homebased message cancel {}`",
+            message.id(),
+            local_time(message.deliver_at),
+            describe_target(&message.request.target),
+            message.id()
+        ),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn scheduled(ctx: &Ctx, all: bool) -> Result<ExitCode, AppError> {
+    let client = Client::new(ctx.home.sock_path());
+    let path = if all {
+        "/v1/messages/scheduled?all=true"
+    } else {
+        "/v1/messages/scheduled"
+    };
+    let value = client.get(path).await?;
+    let list: ScheduledMessageList =
+        serde_json::from_value(value).map_err(|error| AppError::Internal {
+            message: format!("invalid daemon response: {error}"),
+        })?;
+    match ctx.output {
+        OutputMode::Json => ctx.print_json(serde_json::to_value(&list)?)?,
+        OutputMode::Quiet => {
+            for message in &list.messages {
+                println!("{}", message.id());
+            }
+        }
+        OutputMode::Human => {
+            if list.messages.is_empty() {
+                println!("no scheduled messages");
+            }
+            for message in &list.messages {
+                println!("{}", scheduled_line(message));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cancel(ctx: &Ctx, id: MessageId) -> Result<ExitCode, AppError> {
+    let client = Client::new(ctx.home.sock_path());
+    let response: ScheduledMessageResponse = client
+        .post_json(
+            &format!("/v1/messages/scheduled/{id}/cancel"),
+            &serde_json::json!({}),
+        )
+        .await?;
+    match ctx.output {
+        OutputMode::Quiet => println!("{}", response.message.id()),
+        OutputMode::Json => ctx.print_json(serde_json::to_value(&response)?)?,
+        OutputMode::Human => println!("cancelled {id}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One human line for a scheduled message: id, state, time, destination, and
+/// the start of its body
+fn scheduled_line(message: &ScheduledMessage) -> String {
+    let state = match &message.state {
+        ScheduledState::Waiting {
+            failed_attempts: 0, ..
+        } => "waiting".to_owned(),
+        ScheduledState::Waiting {
+            next_attempt_at,
+            last_error,
+            ..
+        } => format!(
+            "retrying at {}{}",
+            local_time(*next_attempt_at),
+            last_error
+                .as_ref()
+                .map(|error| format!(" after {}", error.code))
+                .unwrap_or_default()
+        ),
+        ScheduledState::Failed { error, .. } => format!("failed: {}", error.message),
+        other => other.name().to_owned(),
+    };
+    let mut preview: String = message.request.body.chars().take(60).collect();
+    if preview.len() < message.request.body.len() {
+        preview.push('…');
+    }
+    format!(
+        "{}  {}  {}  {}  {:?}",
+        message.id(),
+        local_time(message.deliver_at),
+        describe_target(&message.request.target),
+        state,
+        preview.replace('\n', " ")
+    )
+}
+
+fn local_time(at: DateTime<Utc>) -> String {
+    at.with_timezone(&Local)
+        .format("%a %b %-d %-I:%M %p (UTC%:z)")
+        .to_string()
+}
+
+fn describe_target(target: &MessageTarget) -> String {
+    match target {
+        MessageTarget::Machine {
+            machine,
+            recipient: Recipient::Thread { thread },
+        } => format!("to {thread} on {machine}"),
+        MessageTarget::Machine {
+            machine,
+            recipient: Recipient::Cwd { cwd },
+        } => format!("to the Codex thread in {} on {machine}", cwd.display()),
+        MessageTarget::Reference {
+            machine, reference, ..
+        } => format!("to {reference} on {machine}"),
+        MessageTarget::Caller { .. } => "to this thread".to_owned(),
+        MessageTarget::Task { task } => format!("to the origin of task {task}"),
+        MessageTarget::Worker { task } => format!("to the worker of task {task}"),
+    }
 }
 
 fn conversation_id(conversation: Option<Uuid>, message_id: MessageId) -> Uuid {

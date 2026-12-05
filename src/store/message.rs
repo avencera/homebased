@@ -295,6 +295,7 @@ mod tests {
         match &request.target {
             MessageTarget::Machine { recipient, .. } => recipient.clone(),
             MessageTarget::Reference { .. }
+            | MessageTarget::Caller { .. }
             | MessageTarget::Task { .. }
             | MessageTarget::Worker { .. } => {
                 unreachable!()

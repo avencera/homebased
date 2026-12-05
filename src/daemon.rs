@@ -33,6 +33,7 @@ mod peer_read;
 pub mod pools;
 pub mod queue_api;
 pub(crate) mod retention;
+mod scheduled_messages;
 mod service_api;
 mod standing;
 pub mod t3_launch;
@@ -302,6 +303,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     let hold_sweep = tokio::spawn(end_leftover_holds());
     let retention_timer = tokio::spawn(retention::run(state.clone(), retention_requests));
     let pool_reconciler = tokio::spawn(pools::run(state.clone()));
+    let scheduled_messages = tokio::spawn(scheduled_messages::run(state.clone()));
     let link_server = link
         .clone()
         .map(|link| tokio::spawn(fleet_link::serve(state.clone(), link)));
@@ -374,6 +376,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     hold_sweep.abort();
     retention_timer.abort();
     pool_reconciler.abort();
+    scheduled_messages.abort();
     if let Some(server) = link_server {
         server.abort();
     }

@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// Schema version this binary writes, stored in SQLite's `user_version`
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// One step that moves a database from version `N` to `N + 1`
 ///
@@ -19,7 +19,7 @@ pub const SCHEMA_VERSION: i64 = 29;
 type Migration = fn(&Connection) -> Result<(), rusqlite::Error>;
 
 /// Steps from version 1 up to [`SCHEMA_VERSION`]; add the next one at the end
-const MIGRATIONS: [Migration; 28] = [
+const MIGRATIONS: [Migration; 29] = [
     add_waiting_handoff,
     add_job_route_created_at,
     add_task_usage,
@@ -48,6 +48,7 @@ const MIGRATIONS: [Migration; 28] = [
     add_standing_services,
     add_poll_indexes,
     add_lowered_peaks,
+    add_scheduled_messages,
 ];
 
 /// Version 2: waiting reports, the continuation release rule, and run chains
@@ -300,6 +301,31 @@ fn add_lowered_peaks(conn: &Connection) -> Result<(), rusqlite::Error> {
         "ALTER TABLE origin_routes ADD COLUMN {ROUTE_LOWERED_PEAK};"
     ))
 }
+
+/// Version 30: direct messages the daemon holds until a set time
+///
+/// `IF NOT EXISTS` keeps the step a no-op on a database a test built at the
+/// current schema and then marked older
+fn add_scheduled_messages(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(SCHEDULED_MESSAGES_TABLE)
+}
+
+/// Direct messages held until a set time. `record_json` is a
+/// `ScheduledMessage`; `state` and `due_at` repeat its state and, while it
+/// waits, the start of its next attempt, so the fire loop's poll reads an index
+const SCHEDULED_MESSAGES_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS scheduled_messages (
+    message_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL
+        CHECK (state IN ('waiting', 'sending', 'delivered', 'failed', 'cancelled')),
+    due_at TEXT CHECK ((state = 'waiting') = (due_at IS NOT NULL)),
+    deliver_at TEXT NOT NULL,
+    record_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS scheduled_messages_due ON scheduled_messages(due_at) WHERE due_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS scheduled_messages_open ON scheduled_messages(deliver_at)
+    WHERE state IN ('waiting', 'sending');
+";
 
 /// A route the release loop polls each second: held, and waiting for its
 /// dependencies or for its launch to be answered
@@ -874,6 +900,7 @@ fn schema() -> String {
         .replace("{LEASE_IDLE_TABLE}", LEASE_IDLE_TABLE)
         .replace("{SERVICES_TABLE}", SERVICES_TABLE)
         .replace("{POOL_TABLES}", POOL_TABLES)
+        .replace("{SCHEDULED_MESSAGES_TABLE}", SCHEDULED_MESSAGES_TABLE)
         .replace("{RESOURCE_CI_CLASS}", RESOURCE_CI_CLASS)
         .replace("{RESOURCE_CI_SLOT}", RESOURCE_CI_SLOT)
         .replace("{RESOURCE_CI_RETIRED}", RESOURCE_CI_RETIRED)
@@ -1244,7 +1271,8 @@ CREATE TABLE resource_job_delivery (
 {THREAD_LINEAGE_DETACH}
 {THREAD_REPORTS_TABLE}
 {PRUNED_OUTPUTS_TABLE}
-{POOL_TABLES}";
+{POOL_TABLES}
+{SCHEDULED_MESSAGES_TABLE}";
 
 #[cfg(test)]
 mod tests {
@@ -1376,6 +1404,7 @@ mod tests {
             .replace(super::THREAD_REPORTS_TABLE, "")
             .replace(super::PRUNED_OUTPUTS_TABLE, "")
             .replace(super::POOL_TABLES, "")
+            .replace(super::SCHEDULED_MESSAGES_TABLE, "")
             // `executor_outbox` and `origin_inbox` have columns of the same text
             .replace(
                 &format!("(0, 1)),\n    {},", super::RECEIPT_ACKNOWLEDGED_AT),

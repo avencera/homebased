@@ -39,4 +39,30 @@ task, or a running Codex worker, which records its thread only at exit, returns
 `worker_message_unavailable` with `reason: no_worker_thread`. A finished task
 returns `reason: terminal`.
 
+## Send at a set time
+
+Add `--at <time>` or `--in <duration>` to send later instead of now. `--self`
+sends to the caller's own thread, which is allowed only for a scheduled
+message, so a thread can set itself a reminder:
+
+```sh
+homebased message send --self --at '4:30pm' --message "Check whether the deploy finished."
+homebased message send --machine code --thread <thread-ref> --in 2h --message "..."
+homebased message scheduled [--all]
+homebased message cancel <message-uuid>
+```
+
+`--at` takes RFC 3339, a local `YYYY-MM-DD HH:MM`, or a local time alone such
+as `16:30` or `4:30pm`, which means its next occurrence. The sending machine's
+daemon keeps the message in its database and sends it through the same path as
+an immediate send once it is due, looking the destination up then; under T3,
+`--self` names the T3 thread, so a new session T3 starts for it still gets the
+message. The destination is also checked when the message is scheduled. A
+retryable failure is retried under the same message UUID with backoff from 30
+seconds to 15 minutes, for up to 24 hours after the due time. If the daemon is
+down at the due time, the message goes out when it starts again.
+`homebased message scheduled` lists waiting messages, `--all` adds delivered,
+failed, and cancelled ones, and `homebased message cancel` cancels one that has
+not been sent.
+
 The operator skill [`.agents/skills/homebased/SKILL.md`](../.agents/skills/homebased/SKILL.md) is the contract for submit, events, inspect, errors, and worker sessions.

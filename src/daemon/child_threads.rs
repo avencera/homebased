@@ -352,7 +352,7 @@ async fn finish_send(state: &AppState, report: ThreadReport) -> Result<ThreadRep
     if report.stage != ReportStage::Sending {
         return Ok(report);
     }
-    message_sender::send(state, report.message()).await?;
+    message_sender::send(state, report.message(), message_sender::Timing::Now).await?;
     let (id, seq) = (report.lineage.id, report.seq);
     let next = ReportStage::SettlePending {
         sent_at: Utc::now(),

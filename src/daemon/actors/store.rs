@@ -29,6 +29,7 @@ use crate::events::{
 };
 use crate::machine::MachineId;
 use crate::machine_wait::CoalesceKey;
+use crate::message::schedule::{AttemptOutcome, ScheduleMessageRequest, ScheduledMessage};
 use crate::message::{
     MessageAttempt, MessageDelivery, MessageId, MessageReceipt, MessageSendRequest,
     OutboundMessageBinding, Recipient,
@@ -467,6 +468,40 @@ pub(crate) enum StoreMsg {
         destination_machine: MachineId,
         recipient: Recipient,
         reply: RpcReplyPort<Result<OutboundMessageBinding, AppError>>,
+    },
+    /// Save a scheduled message, or return the one a retry of the call saved
+    ScheduleMessage {
+        request: ScheduleMessageRequest,
+        now: DateTime<Utc>,
+        reply: RpcReplyPort<Result<ScheduledMessage, AppError>>,
+    },
+    /// List scheduled messages by due time
+    ScheduledMessages {
+        include_closed: bool,
+        reply: RpcReplyPort<Result<Vec<ScheduledMessage>, AppError>>,
+    },
+    /// Cancel a scheduled message that was not sent yet
+    CancelScheduledMessage {
+        id: MessageId,
+        now: DateTime<Utc>,
+        reply: RpcReplyPort<Result<ScheduledMessage, AppError>>,
+    },
+    /// Start an attempt for every scheduled message due by `now`
+    ClaimDueScheduledMessages {
+        now: DateTime<Utc>,
+        reply: RpcReplyPort<Result<Vec<ScheduledMessage>, AppError>>,
+    },
+    /// Record how one scheduled message's attempt ended
+    SettleScheduledMessage {
+        id: MessageId,
+        outcome: AttemptOutcome,
+        now: DateTime<Utc>,
+        reply: RpcReplyPort<Result<ScheduledMessage, AppError>>,
+    },
+    /// Put scheduled-message attempts that a daemon stop cut short back in line
+    RequeueInterruptedScheduledMessages {
+        now: DateTime<Utc>,
+        reply: RpcReplyPort<Result<usize, AppError>>,
     },
     /// Read one message's saved attempt and optional success receipt
     MessageDelivery {
@@ -1409,6 +1444,30 @@ impl Actor for StoreActor {
                 reply,
                 state.bind_outbound_message(&request, destination_machine, &recipient),
             ),
+            StoreMsg::ScheduleMessage {
+                request,
+                now,
+                reply,
+            } => send_reply(reply, state.schedule_message(request, now)),
+            StoreMsg::ScheduledMessages {
+                include_closed,
+                reply,
+            } => send_reply(reply, state.scheduled_messages(include_closed)),
+            StoreMsg::CancelScheduledMessage { id, now, reply } => {
+                send_reply(reply, state.cancel_scheduled_message(id, now));
+            }
+            StoreMsg::ClaimDueScheduledMessages { now, reply } => {
+                send_reply(reply, state.claim_due_scheduled_messages(now));
+            }
+            StoreMsg::SettleScheduledMessage {
+                id,
+                outcome,
+                now,
+                reply,
+            } => send_reply(reply, state.settle_scheduled_message(id, outcome, now)),
+            StoreMsg::RequeueInterruptedScheduledMessages { now, reply } => {
+                send_reply(reply, state.requeue_interrupted_scheduled_messages(now));
+            }
             StoreMsg::MessageDelivery { id, reply } => {
                 send_reply(reply, state.message_delivery(id));
             }

@@ -20,7 +20,10 @@ use crate::fleet::directory::{PeerView, UnresolvedAddress};
 use crate::fleet::http::ClusterClient;
 use crate::fleet::runtime::{LocalIdentityStatus, RoundReport};
 use crate::machine::{MachineId, MachineName};
-use crate::message::{MessageSendRequest, MessageSendResponse};
+use crate::message::schedule::{
+    ScheduleMessageRequest, ScheduledMessageList, ScheduledMessageResponse,
+};
+use crate::message::{MessageId, MessageSendRequest, MessageSendResponse};
 
 /// The local machine fields shown with the fleet inventory.
 #[derive(Debug, Serialize, Deserialize)]
@@ -150,6 +153,12 @@ pub fn read_routes() -> Router<AppState> {
 pub fn socket_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/messages/send", post(send_message))
+        .route("/v1/messages/schedule", post(schedule_message))
+        .route("/v1/messages/scheduled", get(scheduled_messages))
+        .route(
+            "/v1/messages/scheduled/{id}/cancel",
+            post(cancel_scheduled_message),
+        )
         .route("/v1/fleet/tasks/{id}", get(lookup_task))
         .route("/v1/fleet/origin/tasks/{id}", get(origin_inbox_detail))
         .route(
@@ -166,7 +175,49 @@ async fn send_message(
     State(state): State<AppState>,
     Json(body): Json<MessageSendRequest>,
 ) -> Result<Json<MessageSendResponse>, AppError> {
-    super::message_sender::send(&state, body).await.map(Json)
+    super::message_sender::send(&state, body, super::message_sender::Timing::Now)
+        .await
+        .map(Json)
+}
+
+async fn schedule_message(
+    State(state): State<AppState>,
+    Json(body): Json<ScheduleMessageRequest>,
+) -> Result<Json<ScheduledMessageResponse>, AppError> {
+    let message = super::scheduled_messages::schedule(&state, body).await?;
+    Ok(Json(ScheduledMessageResponse {
+        api_version: API_VERSION,
+        message,
+    }))
+}
+
+/// Query of `GET /v1/messages/scheduled`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduledQuery {
+    /// Include delivered, failed, and cancelled messages
+    #[serde(default)]
+    all: bool,
+}
+
+async fn scheduled_messages(
+    State(state): State<AppState>,
+    Query(query): Query<ScheduledQuery>,
+) -> Result<Json<ScheduledMessageList>, AppError> {
+    super::scheduled_messages::list(&state, query.all)
+        .await
+        .map(Json)
+}
+
+async fn cancel_scheduled_message(
+    State(state): State<AppState>,
+    Path(id): Path<MessageId>,
+) -> Result<Json<ScheduledMessageResponse>, AppError> {
+    let message = super::scheduled_messages::cancel(&state, id).await?;
+    Ok(Json(ScheduledMessageResponse {
+        api_version: API_VERSION,
+        message,
+    }))
 }
 
 async fn executor_event_detail(

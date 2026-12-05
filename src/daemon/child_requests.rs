@@ -121,7 +121,7 @@ pub(super) async fn scan(state: &AppState, memory: &mut AlertMemory) {
             .cloned()
             .flatten()
             .unwrap_or_else(|| link.request_alert(&request, source, thread.t3_link.as_deref()));
-        match message_sender::send(state, message.clone()).await {
+        match message_sender::send(state, message.clone(), message_sender::Timing::Now).await {
             Ok(_) => {
                 info!(
                     link = %link.id,

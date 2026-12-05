@@ -230,7 +230,7 @@ async fn detach_child_here(state: &AppState, step: ChildStep) -> Result<Detached
         (true, Some(source)) => {
             let message = lineage.detach_notice(source);
             let message_id = message.message_id;
-            match message_sender::send(state, message).await {
+            match message_sender::send(state, message, message_sender::Timing::Now).await {
                 Ok(_) => DetachNotice::Sent { message_id },
                 Err(error) => {
                     warn!(link = %lineage.id, "detach notice not sent: {error}");

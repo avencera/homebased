@@ -30,6 +30,31 @@ homebased --json message send --worker <task-uuid> --message "..."
 
 Errors: `worker_message_unavailable` (`reason: no_worker_thread` for held/queued tasks or running Codex workers, which record their thread only at exit; `reason: terminal` for finished tasks — use `task followup`), `task_not_found`, `cluster_lookup_incomplete`, `message_to_self`.
 
+## Send at a set time
+
+Add `--at <time>` or `--in <duration>` to any destination form to send later instead of now. `--self` sends to your own thread, and needs one of them: use it as a reminder that starts a turn at that time.
+
+```bash
+# Wake this thread at 4:30 PM local time
+homebased message send --self --at '4:30pm' --message "Check whether the deploy finished."
+
+# Remind another thread in 2 hours
+homebased --json message send --machine code --thread <ref> --in 2h --message "..."
+
+homebased message scheduled          # waiting and in-flight messages on this machine
+homebased message scheduled --all    # also delivered, failed, and cancelled
+homebased message cancel <message-uuid>
+```
+
+- `--at` takes RFC 3339, a local `YYYY-MM-DD HH:MM` (or `YYYY-MM-DD 4:30 PM`), or a local time alone (`16:30`, `4:30pm`, `5pm`), which means its next occurrence. A date and time in the past is a `usage` error. `--in` takes a duration such as `90s`, `20m`, or `2h30m`.
+- `--self` is the T3 thread when T3 runs you (`T3CODE_THREAD_ID`), so a new session T3 starts for it meanwhile still gets the message; otherwise it is your Claude Code session or Codex thread. A message to your own thread is allowed only when scheduled.
+- **This machine's daemon holds the message** and sends it then through the same path as an immediate send, looking up the destination at that time (no more than about a second late). If this machine is off or its daemon is stopped at that time, the message goes out once the daemon is back.
+- The destination is also looked up when you schedule, so a wrong machine or thread fails right away. A lookup that a retry could fix, such as a peer that is asleep, does not stop the schedule.
+- A send that fails with a retryable error (`message_outcome_unknown`, `message_delivery_failed`, an unreachable machine) is retried under the same message UUID after 30 s, doubling to at most 15 min, until 24 h after the due time; then it, like any other failure, is `failed`. Nothing tells the sender about a failure; check `message scheduled --all`.
+- The JSON response is `{api_version, message}`; `message.state.state` is `waiting`, `sending`, `delivered`, `failed`, or `cancelled`. Cancel works only while `waiting` (`scheduled_message_closed` otherwise; `scheduled_message_not_found` for an unknown UUID).
+- Scheduling with the same `--message-id` and identical content returns the saved message; different content fails with `message_conflict`.
+- `--steer` still applies at delivery: by default a message to a busy thread waits for its turn to end.
+
 ## Queue or steer
 
 Messages to a thread running a turn **queue** by default (start a new turn after the running one finishes). Pass `--steer` only when the recipient must read it mid-turn (stop, correction, or blocking answer). Do not steer routine updates, reports, or questions.
@@ -67,7 +92,7 @@ When a linked child waits on a question or approval, its machine sends the paren
 
 ## Retry safely
 
-Delivery is synchronous and at-least-once (no offline mailbox or background retries). Pass `--message-id <uuid>` up front if you may need to retry:
+An immediate send is synchronous and at-least-once (no offline mailbox or background retries; only a [scheduled](#send-at-a-set-time) message is retried by the daemon). Pass `--message-id <uuid>` up front if you may need to retry:
 
 ```bash
 message_id="$(uuidgen)"

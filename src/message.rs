@@ -1,5 +1,7 @@
 //! Typed direct messages delivered to Codex threads on a Fleet machine
 
+pub mod schedule;
+
 use crate::domain::API_VERSION;
 use std::fmt;
 use std::path::PathBuf;
@@ -171,6 +173,16 @@ pub enum MessageTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         carried_by: Option<String>,
     },
+    /// The sender's own thread on the sender's machine
+    ///
+    /// Looked up like [`Self::Reference`]: by T3 thread when T3 runs the
+    /// sender, so a T3 thread that starts a new session still gets it, else by
+    /// session. Accepted only for a scheduled message, since a message to
+    /// yourself now says nothing a turn does not already know
+    Caller {
+        /// The sender's thread, as its environment named it
+        caller: crate::thread_ref::Caller,
+    },
     /// The origin machine and thread for an existing task
     Task {
         /// Task whose origin route supplies the destination
@@ -291,6 +303,13 @@ impl MessageSendRequest {
                     });
                 }
             }
+            MessageTarget::Caller { caller } => {
+                if caller.selector().is_none() {
+                    return Err(AppError::MessageInvalid {
+                        message: "the sender's own thread needs a T3 thread or a session".into(),
+                    });
+                }
+            }
             MessageTarget::Task { task } | MessageTarget::Worker { task } if task.0.is_nil() => {
                 return Err(AppError::MessageInvalid {
                     message: "destination task UUID must not be nil".into(),
@@ -370,12 +389,14 @@ impl OutboundMessageBinding {
             ) => requested == resolved,
             (
                 MessageTarget::Reference { .. }
+                | MessageTarget::Caller { .. }
                 | MessageTarget::Task { .. }
                 | MessageTarget::Worker { .. },
                 Recipient::Thread { thread },
             ) => !thread.0.is_nil(),
             (
                 MessageTarget::Reference { .. }
+                | MessageTarget::Caller { .. }
                 | MessageTarget::Task { .. }
                 | MessageTarget::Worker { .. },
                 Recipient::Cwd { .. },
