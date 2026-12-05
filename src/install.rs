@@ -86,6 +86,15 @@ pub fn inspect_host_unit(home: &Home) -> Result<HostUnitState, AppError> {
     }
 }
 
+/// Bring the installed host unit up to this release's template when it serves
+/// `home`, leaving user drop-ins alone; a no-op on macOS
+pub async fn refresh_host_unit(home: &Home) {
+    #[cfg(target_os = "linux")]
+    systemd::refresh_installed_unit(home).await;
+    #[cfg(not(target_os = "linux"))]
+    let _ = home;
+}
+
 /// Stop via the host supervisor.
 pub fn host_stop() -> Result<(), AppError> {
     cfg_select! {

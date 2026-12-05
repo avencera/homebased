@@ -114,16 +114,27 @@ fn render_with(
             quote_systemd_environment(CONFIG_ENV, &path.display().to_string())?
         ));
     }
+    let exec_start = format!(
+        "{} daemon serve --home {}",
+        quote_systemd_argument(&bin.display().to_string(), false)?,
+        quote_systemd_argument(&home.display().to_string(), true)?,
+    );
+    Ok(unit_text(&exec_start, &env_lines))
+}
+
+/// The unit template; `exec_start` and `env_lines` are the install-time
+/// choices, everything else belongs to the release
+fn unit_text(exec_start: &str, env_lines: &str) -> String {
     // `OOMPolicy=stop`, the default, stops the daemon whenever the kernel
     // OOM-kills any task in its cgroup, and every running task then waits for a
     // restart to be adopted again; the task that was killed already ends alone
-    Ok(format!(
+    format!(
         "[Unit]\n\
          Description=homebased task supervisor\n\
          After=default.target\n\
          \n\
          [Service]\n\
-         ExecStart={} daemon serve --home {}\n\
+         ExecStart={exec_start}\n\
          KillMode=process\n\
          OOMPolicy=continue\n\
          Restart=on-failure\n\
@@ -131,10 +142,137 @@ fn render_with(
          {env_lines}\
          \n\
          [Install]\n\
-         WantedBy=default.target\n",
-        quote_systemd_argument(&bin.display().to_string(), false)?,
-        quote_systemd_argument(&home.display().to_string(), true)?,
-    ))
+         WantedBy=default.target\n"
+    )
+}
+
+/// What an installed unit becomes under this release's template
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UnitRefresh {
+    /// The unit already matches the template
+    Current,
+    /// The template text to write, and the installed lines it drops
+    Stale { text: String, dropped: Vec<String> },
+}
+
+/// Re-render an installed unit with this release's template, keeping its
+/// `ExecStart` and `[Service]` `Environment=` lines verbatim, since those were
+/// chosen at install time from the installing shell
+///
+/// `None` when the unit is not one homebased generated: no single daemon
+/// invocation, or a line continuation this reader does not follow
+pub(crate) fn refresh_unit_text(installed: &str) -> Option<UnitRefresh> {
+    parse_unit_home(installed)?;
+    let mut exec_start = None;
+    let mut env_lines = String::new();
+    let mut in_service = false;
+    for line in installed.lines() {
+        let line = line.trim();
+        if line.ends_with('\\') {
+            return None;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_service = line == "[Service]";
+            continue;
+        }
+        if !in_service {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("ExecStart=") {
+            exec_start = Some(value);
+        } else if line.starts_with("Environment=") {
+            env_lines.push_str(line);
+            env_lines.push('\n');
+        }
+    }
+    let text = unit_text(exec_start?, &env_lines);
+    if text == installed {
+        return Some(UnitRefresh::Current);
+    }
+    let kept: std::collections::HashSet<&str> = text.lines().collect();
+    let dropped = installed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']))
+        .filter(|line| !kept.contains(line))
+        .map(str::to_owned)
+        .collect();
+    Some(UnitRefresh::Stale { text, dropped })
+}
+
+/// Rewrite the installed unit from this release's template when it serves
+/// `home` and differs, then `daemon-reload` so systemd applies it
+///
+/// Drop-ins in `homebased.service.d/` are the user's and are left alone. The
+/// running daemon picks up directives such as `OOMPolicy` at the reload;
+/// `ExecStart` and `Environment=` are kept, so nothing else changes until the
+/// next restart. Failures are logged and leave startup alone
+pub async fn refresh_installed_unit(home: &Home) {
+    let path = unit_path();
+    let installed = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!("read {}: {err}", path.display());
+            return;
+        }
+    };
+    if classify_configured_home(home, parse_unit_home(&installed)) != HostUnitState::SelectedHome {
+        return;
+    }
+    let Some(UnitRefresh::Stale { text, dropped }) = refresh_unit_text(&installed) else {
+        return;
+    };
+    if let Err(err) = write_unit_atomically(&path, &text) {
+        tracing::warn!("refresh {}: {err}", path.display());
+        return;
+    }
+    if !dropped.is_empty() {
+        tracing::warn!(
+            ?dropped,
+            "refreshed {} from this release's template; put custom settings in homebased.service.d/*.conf",
+            path.display()
+        );
+    }
+    match reload_with_timeout().await {
+        Ok(()) => tracing::info!("refreshed {} and reloaded systemd", path.display()),
+        // the next `daemon restart` or `update` reloads before restarting
+        Err(err) => tracing::warn!(
+            "refreshed {}, but daemon-reload failed: {err}",
+            path.display()
+        ),
+    }
+}
+
+fn write_unit_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    // a reader never sees half a unit; the name has no unit suffix, so
+    // systemd ignores it if a crash leaves it behind
+    let tmp = path.with_file_name(".homebased.service.refresh");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Bound on the startup `daemon-reload`, so a wedged user manager cannot
+/// hold the daemon's startup task
+const RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn reload_with_timeout() -> Result<(), String> {
+    let status = tokio::time::timeout(
+        RELOAD_TIMEOUT,
+        tokio::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| format!("timed out after {RELOAD_TIMEOUT:?}"))?
+    .map_err(|err| format!("systemctl: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("systemctl exited with {status}"))
+    }
 }
 
 /// Write, verify, enable, and start with an optional explicit config file.
@@ -368,8 +506,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        inspect_host_unit_at, installed_web_listen, parse_unit_home, quote_systemd_environment,
-        render_with,
+        UnitRefresh, inspect_host_unit_at, installed_web_listen, parse_unit_home,
+        quote_systemd_environment, refresh_unit_text, render_with,
     };
     use crate::config::CONFIG_ENV;
     use crate::home::Home;
@@ -392,6 +530,67 @@ mod tests {
              [Install]\n\
              WantedBy=default.target\n"
         )
+    }
+
+    #[test]
+    fn refresh_leaves_a_unit_this_release_rendered() {
+        let home = Home::resolve(Some(PathBuf::from("/tmp/hb-state"))).unwrap();
+        let config = Path::new("/tmp/config %i.toml");
+        let text = render_with(&home, Some(config), Some("127.0.0.1:9".into())).unwrap();
+
+        assert_eq!(refresh_unit_text(&text), Some(UnitRefresh::Current));
+    }
+
+    // the shape an October release installed: no `OOMPolicy`, so systemd's
+    // `stop` restarted the daemon on every task OOM kill
+    #[test]
+    fn refresh_adds_template_settings_and_keeps_install_choices() {
+        let installed = sample_unit(
+            r#""/home/u/.local/bin/homebased""#,
+            r#""/home/u/.local/state/homebased""#,
+        )
+        .replace(
+            "TimeoutStopSec=15\n",
+            "TimeoutStopSec=15\nExecStop=/bin/true\n",
+        );
+
+        let Some(UnitRefresh::Stale { text, dropped }) = refresh_unit_text(&installed) else {
+            panic!("{installed}");
+        };
+
+        assert_eq!(
+            text,
+            "[Unit]\n\
+             Description=homebased task supervisor\n\
+             After=default.target\n\
+             \n\
+             [Service]\n\
+             ExecStart=\"/home/u/.local/bin/homebased\" daemon serve --home \"/home/u/.local/state/homebased\"\n\
+             KillMode=process\n\
+             OOMPolicy=continue\n\
+             Restart=on-failure\n\
+             TimeoutStopSec=15\n\
+             Environment=PATH=/usr/bin\n\
+             Environment=HOMEBASED_WEB_LISTEN=127.0.0.1:9\n\
+             \n\
+             [Install]\n\
+             WantedBy=default.target\n"
+        );
+        assert_eq!(dropped, ["ExecStop=/bin/true"]);
+        assert_eq!(refresh_unit_text(&text), Some(UnitRefresh::Current));
+    }
+
+    #[test]
+    fn refresh_refuses_units_it_did_not_generate() {
+        assert_eq!(
+            refresh_unit_text("[Service]\nExecStart=/usr/bin/sleep 10\n"),
+            None
+        );
+        let continued = sample_unit("/opt/homebased", "/tmp/hb-state").replace(
+            "Environment=PATH=/usr/bin\n",
+            "Environment=PATH=/usr/bin \\\n  FOO=1\n",
+        );
+        assert_eq!(refresh_unit_text(&continued), None);
     }
 
     #[test]
