@@ -84,7 +84,7 @@ pub(crate) async fn run(state: AppState) {
                         error
                     }
                     Unsettled::Later(error) => {
-                        entry.deferred_since.get_or_insert_with(Utc::now);
+                        entry.deferred_since.get_or_insert_with(|| state.clock.now());
                         error
                     }
                 };
@@ -124,7 +124,7 @@ async fn schedule(
         // wait ends at the limit task callbacks have
         let waited_out = memory
             .and_then(|memory| memory.deferred_since)
-            .is_some_and(|since| Utc::now() - since >= THREAD_WAIT_LIMIT);
+            .is_some_and(|since| state.clock.now() - since >= THREAD_WAIT_LIMIT);
         let state = state.clone();
         workers.spawn(async move {
             let result = std::panic::AssertUnwindSafe(deliver(&state, &record, last, waited_out))
