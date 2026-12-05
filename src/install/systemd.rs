@@ -373,6 +373,12 @@ pub async fn keep_task_oom_kills_from_the_daemon() {
             return;
         }
         OomPolicyRepair::RemoveDropIn { chosen } => std::fs::remove_file(&ours).map(|()| {
+            if chosen != "continue" {
+                warn!(
+                    "homebased.service sets OOMPolicy={chosen}, so a task killed at its \
+                     memory cap stops the daemon; set OOMPolicy=continue"
+                );
+            }
             format!(
                 "removed {}: the unit sets OOMPolicy={chosen}",
                 ours.display()
