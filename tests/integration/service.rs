@@ -322,6 +322,146 @@ fn matching_home_restart_uses_supervisor() {
     assert_eq!(h.socket_pid(), before_pid);
 }
 
+/// The `systemctl` call that lists the loaded unit's files
+#[cfg(target_os = "linux")]
+const UNIT_FILES_SHOW: &str = "--user show homebased.service -p FragmentPath -p DropInPaths";
+
+/// Start the daemon of a home whose installed unit, as the fake supervisor's
+/// `show` reports it, was loaded from the unit file plus `drop_ins`, and
+/// return the supervisor calls its startup made
+#[cfg(target_os = "linux")]
+fn start_with_loaded_unit(h: &mut Harness, drop_ins: &[&PathBuf]) -> Vec<String> {
+    h.install_fake_supervisor();
+    h.clear_supervisor_log();
+    let drop_ins: Vec<String> = drop_ins.iter().map(|p| p.display().to_string()).collect();
+    let show = format!(
+        "FragmentPath={}\nDropInPaths={}",
+        h.host_unit_path().display(),
+        drop_ins.join(" ")
+    );
+    h.restart_daemon_with_env(&[("HARNESS_SYSTEMCTL_SHOW", &show)]);
+    h.supervisor_calls()
+}
+
+/// A drop-in under the harness's unit directory
+#[cfg(target_os = "linux")]
+fn write_drop_in(h: &Harness, name: &str, text: &str) -> PathBuf {
+    let path = h.host_unit_path().with_extension("service.d").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    path
+}
+
+// a unit from a release before `OOMPolicy=continue` leaves systemd's default
+// `stop`, under which one task killed at `MemoryMax` stopped the daemon on
+// every kill; the daemon adds the drop-in that makes it `continue` when it
+// starts, so the first start of a new release repairs it whichever binary
+// ran `update`
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_adds_oom_policy_drop_in_to_a_unit_without_one() {
+    let mut h = Harness::new();
+    h.write_host_unit(&h.home);
+    // systemd ignores OOMPolicy outside [Service]
+    let memory_cap = write_drop_in(
+        &h,
+        "memory-cap.conf",
+        "[Service]\nMemoryMax=1G\n[Install]\nOOMPolicy=kill\n",
+    );
+
+    let calls = start_with_loaded_unit(&mut h, &[&memory_cap]);
+
+    let drop_in = memory_cap.with_file_name("homebased-oom-policy.conf");
+    let text = fs::read_to_string(&drop_in).unwrap();
+    assert!(
+        text.lines().any(|line| line == "OOMPolicy=continue"),
+        "{text}"
+    );
+    assert!(text.lines().any(|line| line == "[Service]"), "{text}");
+    // the reload after the write is what makes systemd apply it
+    assert_eq!(calls, [UNIT_FILES_SHOW, "--user daemon-reload +oom-policy"]);
+    assert_eq!(
+        fs::read_to_string(&memory_cap).unwrap(),
+        "[Service]\nMemoryMax=1G\n[Install]\nOOMPolicy=kill\n"
+    );
+
+    // a second start finds its own drop-in and changes nothing
+    let calls = start_with_loaded_unit(&mut h, &[&memory_cap, &drop_in]);
+    assert_eq!(calls, [UNIT_FILES_SHOW]);
+    assert!(drop_in.exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_keeps_an_oom_policy_a_drop_in_chose() {
+    let mut h = Harness::new();
+    h.write_host_unit(&h.home);
+    // systemd allows spaces around `=`
+    let chosen = write_drop_in(&h, "mine.conf", "[Service]\nOOMPolicy = kill\n");
+
+    let calls = start_with_loaded_unit(&mut h, &[&chosen]);
+
+    assert!(!chosen.with_file_name("homebased-oom-policy.conf").exists());
+    assert_eq!(calls, [UNIT_FILES_SHOW]);
+}
+
+// homebased's drop-in sorts after the unit and would override a policy the
+// user sets there later, so it goes once anything else sets one
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_removes_its_drop_in_once_another_file_sets_a_policy() {
+    let mut h = Harness::new();
+    h.write_host_unit(&h.home);
+    let memory_cap = write_drop_in(&h, "memory-cap.conf", "[Service]\nMemoryMax=1G\n");
+    start_with_loaded_unit(&mut h, &[&memory_cap]);
+    let ours = memory_cap.with_file_name("homebased-oom-policy.conf");
+    assert!(ours.exists());
+
+    fs::write(&memory_cap, "[Service]\nMemoryMax=1G\nOOMPolicy=kill\n").unwrap();
+    let calls = start_with_loaded_unit(&mut h, &[&memory_cap, &ours]);
+
+    assert!(!ours.exists());
+    assert_eq!(calls, [UNIT_FILES_SHOW, "--user daemon-reload"]);
+}
+
+// a reload that failed after the write leaves the drop-in on disk but not
+// loaded, so the next start reloads instead of trusting the file
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_reloads_its_drop_in_when_systemd_has_not_loaded_it() {
+    let mut h = Harness::new();
+    h.write_host_unit(&h.home);
+    let memory_cap = write_drop_in(&h, "memory-cap.conf", "[Service]\nMemoryMax=1G\n");
+    start_with_loaded_unit(&mut h, &[&memory_cap]);
+    let ours = memory_cap.with_file_name("homebased-oom-policy.conf");
+    assert!(ours.exists());
+
+    let calls = start_with_loaded_unit(&mut h, &[&memory_cap]);
+
+    assert_eq!(calls, [UNIT_FILES_SHOW, "--user daemon-reload +oom-policy"]);
+}
+
+// a file at homebased's drop-in path with other text is the user's
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_never_replaces_a_drop_in_it_did_not_write() {
+    let mut h = Harness::new();
+    h.write_host_unit(&h.home);
+    let theirs = write_drop_in(
+        &h,
+        "homebased-oom-policy.conf",
+        "[Service]\nOOMScoreAdjust=100\n",
+    );
+
+    let calls = start_with_loaded_unit(&mut h, &[&theirs]);
+
+    assert_eq!(
+        fs::read_to_string(&theirs).unwrap(),
+        "[Service]\nOOMScoreAdjust=100\n"
+    );
+    assert_eq!(calls, [UNIT_FILES_SHOW]);
+}
+
 #[test]
 fn update_dry_run_json() {
     let hb = assert_cmd::cargo::cargo_bin("homebased");
