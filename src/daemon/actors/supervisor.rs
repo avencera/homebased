@@ -755,6 +755,7 @@ async fn spawn_task_actor(
     let actor = TaskActor {
         home: state.home.clone(),
         store: state.store.clone(),
+        clock: Clock::System,
     };
     let (task_ref, _handle) =
         TaskActor::spawn_linked(Some(task_name(id)), actor, id, supervisor.get_cell())
