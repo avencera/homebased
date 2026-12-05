@@ -516,7 +516,7 @@ pub(super) async fn submit_value(
     }
     let (spec, after) = JobSpec::parse_submission(&value)?;
     let after = merge_after(after, after_flags)?;
-    origin.check(spec.thread, flags.allow_other_thread)?;
+    origin.check_queued(spec.thread, flags.allow_other_thread)?;
     // a build holds the GPU idle while other jobs wait; refuse it before
     // anything is sent, unless the submitter says the build needs the GPU
     // CI slots are where builds belong

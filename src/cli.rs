@@ -206,9 +206,10 @@ pub enum Command {
     /// follows its continuation and keeps the tasks and jobs it parked on, so
     /// only the chain's final event wakes the thread. A connected wait still
     /// takes the events first. A sleeping thread compacts when idle from 60K
-    /// context tokens instead of 175K. A T3 subagent (a `delegate_task` child),
-    /// which T3 reports done when its turn ends, cannot sleep: `--long` waits up
-    /// to 115 minutes there, and long work belongs in a child thread.
+    /// context tokens instead of 175K. A Claude T3 subagent (a `delegate_task`
+    /// child), which T3 reports done when its turn ends, cannot sleep: `--long`
+    /// waits up to 115 minutes there, and long work belongs in a child thread.
+    /// A Codex or Antigravity T3 subagent is refused with `subagent_cannot_wait`.
     Wait(wait::WaitArgs),
     /// Prune the output of finished tasks, jobs, service runs, and idle CI
     /// slot clones now, as the daemon does on `retention.interval`

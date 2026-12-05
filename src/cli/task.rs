@@ -501,7 +501,7 @@ async fn submit_normalized(
     if normalized.machine.is_none() {
         spec::check_spec_host(&normalized)?;
     }
-    origin.check(normalized.thread, allow_other_thread)?;
+    origin.check_queued(normalized.thread, allow_other_thread)?;
     let thread = normalized.thread;
     let env = crate::domain::TaskEnv::capture();
     let callback_cwd = std::env::current_dir()?;

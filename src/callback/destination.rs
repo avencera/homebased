@@ -20,6 +20,7 @@ use crate::domain::{TaskId, ThreadId, session_thread};
 use crate::error::AppError;
 use crate::home::Home;
 use crate::store::Store;
+use crate::t3::ProviderThread;
 
 /// Env var that marks the submitter as a Homebased worker
 const TASK_ID_ENV: &str = crate::run_env::TASK_ID;
@@ -52,7 +53,8 @@ pub enum ThreadDestination {
 }
 
 impl ThreadDestination {
-    fn label(self) -> &'static str {
+    /// Name of the session kind for messages
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::ClaudeSession => "Claude Code session",
             Self::CodexThread => "Codex thread",
@@ -175,6 +177,43 @@ impl SubmitOrigin {
         }
 
         Err(self.unknown_thread(thread, &known))
+    }
+
+    /// Check `thread` for a task or queue job, whose events arrive after the
+    /// turn that submits it
+    ///
+    /// Adds to [`Self::check`] a refusal for a Codex or Antigravity session
+    /// that T3 runs as a subagent. T3 reports a subagent to its parent once a
+    /// turn ends with no wait running, and neither provider can keep one
+    /// running, so the events would reach the subagent after its report. A
+    /// Claude subagent keeps a background wait instead, and a service ends
+    /// with the turn that uses it, so neither is refused. T3 state that cannot
+    /// be read lets the work through, since a wrong refusal would block every
+    /// Codex thread
+    pub(crate) fn check_queued(
+        &self,
+        thread: ThreadId,
+        allow_other_thread: bool,
+    ) -> Result<ThreadDestination, AppError> {
+        let destination = self.check(thread, allow_other_thread)?;
+        let session = match destination {
+            ThreadDestination::CodexThread => ProviderThread::Codex(thread),
+            ThreadDestination::AntigravitySession => ProviderThread::Antigravity(thread),
+            ThreadDestination::ClaudeSession | ThreadDestination::Detached => {
+                return Ok(destination);
+            }
+        };
+        match crate::t3::runs_delegated_session(&self.t3_userdata, session) {
+            Ok(false) => Ok(destination),
+            Ok(true) => Err(AppError::SubagentCannotWait {
+                thread,
+                destination,
+            }),
+            Err(detail) => {
+                tracing::debug!(%detail, "T3 subagent check skipped");
+                Ok(destination)
+            }
+        }
     }
 
     fn unknown_thread(
@@ -630,6 +669,97 @@ mod tests {
         assert_eq!(
             origin.check(thread(DELETED), false).unwrap_err().code(),
             "unknown_thread"
+        );
+    }
+
+    #[test]
+    fn queued_work_is_refused_only_for_a_codex_or_antigravity_subagent() {
+        const TOP_CODEX: &str = "4a7e2c10-5b3d-4e8f-9a61-0c2d3e4f5a6b";
+        const SUB_AGENT: &str = "5b8f3d21-6c4e-4f90-8b72-1d3e4f5a6b7c";
+        let parent = ParentTask {
+            origin_here: true,
+            task: TaskId(Uuid::now_v7()),
+            thread: thread(CLAUDE),
+        };
+        let (dir, origin) = origin(None);
+        let (_worker_dir, worker) = self::origin(Some(parent));
+        let worker = SubmitOrigin {
+            t3_userdata: dir.path().join(".t3/userdata"),
+            ..worker
+        };
+        let day = dir.path().join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&day).unwrap();
+        fs::write(
+            day.join(format!("rollout-2026-12-05T10-00-00-{TOP_CODEX}.jsonl")),
+            "",
+        )
+        .unwrap();
+        let userdata = dir.path().join(".t3/userdata");
+        fs::create_dir_all(&userdata).unwrap();
+        let subagent = serde_json::json!({
+            "lineage": { "parentThreadId": "root", "relationshipToParent": "subagent" }
+        });
+        let state = crate::t3::test_support::V2State::create(&userdata.join("statev2.sqlite"))
+            .thread("root", "Orchestrate", false)
+            .native(
+                "claudeAgent",
+                "6c9a4e32-7d5f-4a01-9c83-2e4f5a6b7c8d",
+                "root",
+            )
+            .thread("t3-codex-sub", "Review the change", false)
+            .payload("t3-codex-sub", &subagent)
+            // T3 names the configured instance as provider and the driver apart
+            .instance("codexProxy", "codex", CODEX, "t3-codex-sub")
+            .thread("t3-codex-top", "Fix the build", false)
+            .native("codex", TOP_CODEX, "t3-codex-top")
+            .thread("t3-claude-sub", "Port the renderer", false)
+            .payload("t3-claude-sub", &subagent)
+            .native("claudeAgent", CLAUDE, "t3-claude-sub")
+            .thread("t3-ag-sub", "Read the docs", false)
+            .payload("t3-ag-sub", &subagent)
+            .native("antigravity", SUB_AGENT, "t3-ag-sub");
+        drop(state);
+
+        let codex = origin.check_queued(thread(CODEX), false).unwrap_err();
+        assert_eq!(codex.code(), "subagent_cannot_wait");
+        assert_eq!(codex.exit_code(), 2);
+        assert_eq!(codex.input()["destination"], "codex_thread");
+        assert!(
+            codex.to_string().contains("homebased t3 launch --child"),
+            "{codex}"
+        );
+        assert_eq!(
+            origin
+                .check_queued(thread(SUB_AGENT), false)
+                .unwrap_err()
+                .code(),
+            "subagent_cannot_wait"
+        );
+        // a service ends with the turn that uses it, so the plain check passes
+        assert_eq!(
+            origin.check(thread(CODEX), false).unwrap(),
+            ThreadDestination::CodexThread
+        );
+        assert_eq!(
+            origin.check_queued(thread(TOP_CODEX), false).unwrap(),
+            ThreadDestination::CodexThread
+        );
+        // a Claude subagent keeps a background wait running, and so do the
+        // workers that report to it
+        assert_eq!(
+            origin.check_queued(thread(CLAUDE), false).unwrap(),
+            ThreadDestination::ClaudeSession
+        );
+        assert_eq!(
+            worker.check_queued(thread(CLAUDE), false).unwrap(),
+            ThreadDestination::ClaudeSession
+        );
+
+        // unreadable T3 state must not block every Codex thread
+        fs::write(userdata.join("statev2.sqlite"), "not a database").unwrap();
+        assert_eq!(
+            origin.check_queued(thread(CODEX), false).unwrap(),
+            ThreadDestination::CodexThread
         );
     }
 

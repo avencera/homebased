@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::callback::destination::ThreadSuggestion;
+use crate::callback::destination::{ThreadDestination, ThreadSuggestion};
 use crate::child_thread::{LinkId, OpenWork, ReportConflict, ReportStageKind};
 use crate::dependency::{Dependency, DependencyId, DependencyOutcome};
 use crate::domain::{AgentKind, ProcessStatus, TaskId, ThreadId};
@@ -306,6 +306,17 @@ pub enum AppError {
         parent_task: TaskId,
         /// Thread that receives the parent task's events
         parent_thread: ThreadId,
+    },
+    /// A Codex or Antigravity T3 subagent submitted work that reports later
+    #[error(
+        "thread {thread} is a {} that T3 runs as a subagent: T3 reports a subagent to its parent once a turn ends with no wait running, which this provider cannot keep, so homebased events would arrive after that report. Run short local commands in the turn, or finish and ask the caller to run the work in a child thread (`homebased t3 launch --child`)",
+        destination.label()
+    )]
+    SubagentCannotWait {
+        /// The subagent's own provider session
+        thread: ThreadId,
+        /// Session kind of `thread`
+        destination: ThreadDestination,
     },
     /// Agent-specific child configuration could not be built safely
     #[error("{agent} child configuration: {message}")]
@@ -926,6 +937,7 @@ impl AppError {
             Self::InvalidSpec { .. } => "invalid_spec",
             Self::UnknownThread { .. } => "unknown_thread",
             Self::ThreadMismatch { .. } => "thread_mismatch",
+            Self::SubagentCannotWait { .. } => "subagent_cannot_wait",
             Self::AgentConfiguration { .. } => "agent_configuration",
             Self::DaemonAlreadyRunning => "daemon_already_running",
             Self::LockHeld { .. } => "lock_held",
@@ -1005,6 +1017,7 @@ impl AppError {
             | Self::InvalidCwd { .. }
             | Self::UnknownThread { .. }
             | Self::ThreadMismatch { .. }
+            | Self::SubagentCannotWait { .. }
             | Self::SummaryTooLong { .. }
             | Self::MessageInvalid { .. }
             | Self::Usage { .. }
@@ -1086,6 +1099,7 @@ impl AppError {
             | Self::InvalidCwd { .. }
             | Self::UnknownThread { .. }
             | Self::ThreadMismatch { .. }
+            | Self::SubagentCannotWait { .. }
             | Self::SummaryTooLong { .. }
             | Self::MessageInvalid { .. }
             | Self::Usage { .. }
@@ -1363,6 +1377,10 @@ impl AppError {
                 "parent_task": parent_task,
                 "parent_thread": parent_thread,
             }),
+            Self::SubagentCannotWait {
+                thread,
+                destination,
+            } => json!({ "pointer": "/thread", "value": thread, "destination": destination }),
             Self::AgentConfiguration { agent, message } => {
                 json!({ "agent": agent, "message": message })
             }

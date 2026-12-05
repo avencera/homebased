@@ -688,6 +688,26 @@ pub(super) fn provider_context_usage(
     }))
 }
 
+// whether one thread runs a task another delegated to it, as `delegate_task`
+// children do; T3 records that only in the thread's own lineage
+const DELEGATED_THREAD_SQL: &str = "
+    SELECT CASE WHEN json_valid(payload_json)
+               THEN COALESCE(json_extract(payload_json, '$.lineage.relationshipToParent')
+                             = 'subagent', 0)
+               ELSE 0 END
+    FROM orchestration_v2_projection_threads
+    WHERE thread_id = ?1 AND deleted_at IS NULL";
+
+/// Whether T3 thread `t3_thread` runs a delegated task; a missing or deleted
+/// thread runs none
+pub(super) fn is_delegated_thread(path: &Path, t3_thread: &str) -> Result<bool, String> {
+    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
+    db.query_row(DELEGATED_THREAD_SQL, [t3_thread], |row| row.get(0))
+        .optional()
+        .map(|delegated| delegated.unwrap_or(false))
+        .map_err(|_| "statev2.sqlite delegated thread lookup failed".to_string())
+}
+
 /// Active provider thread of T3 thread `t3_thread`: its driver, its native id
 /// once it has one, and whether it is of the instance the thread selects
 pub(super) fn active_thread(path: &Path, t3_thread: &str) -> Result<Option<ActiveThread>, String> {

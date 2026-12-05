@@ -111,7 +111,7 @@ impl T3Env {
         }
     }
 
-    fn userdata(&self) -> PathBuf {
+    pub(crate) fn userdata(&self) -> PathBuf {
         self.home.join(".t3/userdata")
     }
 }
@@ -518,6 +518,26 @@ pub(crate) fn runs_delegated_task(env: &T3Env, t3_thread: &str) -> bool {
         .map_or(true, |rows| {
             rows.iter().any(|row| row.id == t3_thread && row.delegate)
         })
+}
+
+/// Whether `session` is the provider session of a T3 subagent, a thread that
+/// runs a task another thread delegated to it
+///
+/// Reads only T3's state database, so the answer holds while the server is
+/// slow or restarting. A missing database or a session no T3 thread owns
+/// answers `false`
+///
+/// # Errors
+///
+/// When the state database exists but cannot be read
+pub(crate) fn runs_delegated_session(
+    userdata: &Path,
+    session: ProviderThread,
+) -> Result<bool, String> {
+    let Some(t3_thread) = find_thread(userdata, session)? else {
+        return Ok(false);
+    };
+    v2::is_delegated_thread(&state_path(userdata), &t3_thread)
 }
 
 /// Whether T3's state maps a non-deleted T3 thread to `thread`, without asking

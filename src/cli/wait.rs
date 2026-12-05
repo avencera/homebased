@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use uuid::Uuid;
 
+use crate::callback::destination::ThreadDestination;
 use crate::cli::Ctx;
 use crate::client::{Client, LineStream};
 use crate::domain::ThreadId;
 use crate::error::AppError;
-use crate::t3::T3Env;
+use crate::t3::{ProviderThread, T3Env};
 use crate::task_wait::{
     SLEEP_ROUTE, SleepRequest, SleepResponse, WAIT_ACK_ROUTE, WAIT_ROUTE, WaitAck, WaitFrame,
     WaitIds, WaitKey, WaitKeys, WaitRequest, WaitSet, WaiterId, wakes_final_only,
@@ -80,8 +81,9 @@ pub struct WaitArgs {
     /// For work expected to take over an hour: hold the targets and exit at
     /// once, so the turn can end. The daemon then wakes this thread only with
     /// each target's final event, which lists the progress events it held, or
-    /// with an alert. A T3 subagent, which T3 reports done when its turn
-    /// ends, waits up to 115m instead
+    /// with an alert. A Claude T3 subagent, which T3 reports done when its
+    /// turn ends, waits up to 115m instead; a Codex or Antigravity one is
+    /// refused
     #[arg(long, conflicts_with = "timeout")]
     long: bool,
 }
@@ -92,7 +94,7 @@ enum LongWait {
     /// Hold the targets and exit, so the turn ends and the daemon wakes the
     /// thread for a final event or an alert
     Sleep,
-    /// Wait in the turn for up to [`LONG_LIMIT`], as a T3 subagent must
+    /// Wait in the turn for up to [`LONG_LIMIT`], as a Claude T3 subagent must
     Bounded,
 }
 
@@ -101,18 +103,52 @@ impl LongWait {
     ///
     /// # Errors
     ///
-    /// Refuses a homebased worker, whose run ends with its turn
+    /// Refuses a homebased worker, whose run ends with its turn, and a Codex
+    /// or Antigravity T3 subagent, which cannot wait in the turn
     fn of(thread: ThreadId) -> Result<Self, AppError> {
-        if std::env::var_os("HOMEBASED_TASK_ID").is_some() {
+        Self::decide(
+            &T3Env::from_env(),
+            thread,
+            std::env::var_os("HOMEBASED_TASK_ID").is_some(),
+            Caller::t3_thread_from_env(),
+        )
+    }
+
+    /// [`Self::of`] for a caller that is a homebased worker when `worker`,
+    /// and that T3 runs as `t3_thread` when its environment says so
+    fn decide(
+        env: &T3Env,
+        thread: ThreadId,
+        worker: bool,
+        t3_thread: Option<String>,
+    ) -> Result<Self, AppError> {
+        if worker {
             return Err(AppError::Usage {
                 message: "--long ends the turn, which ends a homebased worker's run; park with `homebased task report --outcome waiting --on <id>` instead".into(),
             });
         }
-        let env = T3Env::from_env();
-        let t3_thread =
-            Caller::t3_thread_from_env().or_else(|| crate::t3::owning_thread(&env, thread));
+        // neither provider can keep a wait running, so a subagent of theirs
+        // could only end its turn, and T3 would report it to its parent first
+        for (session, destination) in [
+            (
+                ProviderThread::Codex(thread),
+                ThreadDestination::CodexThread,
+            ),
+            (
+                ProviderThread::Antigravity(thread),
+                ThreadDestination::AntigravitySession,
+            ),
+        ] {
+            if crate::t3::runs_delegated_session(&env.userdata(), session) == Ok(true) {
+                return Err(AppError::SubagentCannotWait {
+                    thread,
+                    destination,
+                });
+            }
+        }
+        let t3_thread = t3_thread.or_else(|| crate::t3::owning_thread(env, thread));
         let subagent =
-            t3_thread.is_some_and(|t3_thread| crate::t3::runs_delegated_task(&env, &t3_thread));
+            t3_thread.is_some_and(|t3_thread| crate::t3::runs_delegated_task(env, &t3_thread));
         Ok(if subagent { Self::Bounded } else { Self::Sleep })
     }
 }
@@ -519,4 +555,47 @@ async fn confirm(client: &Client, waiter: WaiterId, key: WaitKey, seq: u64) {
         return;
     };
     let _ = tokio::time::timeout(ACK_TIMEOUT, client.post(WAIT_ACK_ROUTE, &body)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LongWait;
+    use crate::domain::ThreadId;
+    use crate::t3::test_support::{Fixture, live_pid};
+
+    #[test]
+    fn long_wait_sleeps_waits_in_the_turn_or_refuses_by_caller() {
+        const CODEX_SUB: &str = "7d0b5f43-8e6a-4b12-ad94-3f5a6b7c8d9e";
+        const CODEX_TOP: &str = "8e1c6054-9f7b-4c23-be05-4a6b7c8d9eaf";
+        const CLAUDE_SUB: &str = "9f2d7165-a08c-4d34-8f16-5b7c8d9eafb0";
+        let fixture = Fixture::empty(None, live_pid());
+        let subagent = serde_json::json!({
+            "lineage": { "parentThreadId": "root", "relationshipToParent": "subagent" }
+        });
+        fixture
+            .v2_state()
+            .thread("t3-codex-sub", "Review the change", false)
+            .payload("t3-codex-sub", &subagent)
+            .instance("codexProxy", "codex", CODEX_SUB, "t3-codex-sub")
+            .thread("t3-codex-top", "Fix the build", false)
+            .native("codex", CODEX_TOP, "t3-codex-top")
+            .thread("t3-claude-sub", "Port the renderer", false)
+            .payload("t3-claude-sub", &subagent)
+            .native("claudeAgent", CLAUDE_SUB, "t3-claude-sub");
+        let decide = |thread: &str, worker: bool| {
+            LongWait::decide(
+                &fixture.env,
+                thread.parse::<ThreadId>().unwrap(),
+                worker,
+                None,
+            )
+        };
+
+        let refused = decide(CODEX_SUB, false).unwrap_err();
+        assert_eq!(refused.code(), "subagent_cannot_wait");
+        assert_eq!(refused.input()["destination"], "codex_thread");
+        assert_eq!(decide(CODEX_TOP, false).unwrap(), LongWait::Sleep);
+        assert_eq!(decide(CLAUDE_SUB, false).unwrap(), LongWait::Bounded);
+        assert_eq!(decide(CODEX_TOP, true).unwrap_err().code(), "usage");
+    }
 }
