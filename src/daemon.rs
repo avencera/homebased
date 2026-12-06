@@ -178,6 +178,8 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     // held until serve returns, so the host stays awake exactly while this
     // daemon runs
     let _awake = config.sleep.apply();
+    #[cfg(target_os = "linux")]
+    keep_task_oom_kills_from_the_daemon(&home).await;
     // the lock is held, so no earlier boot of this installation is still serving
     let machine = LocalMachine {
         identity: LocalIdentity::start(&home)?,
@@ -528,6 +530,20 @@ async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
     // a closed channel means the signal task is gone, which only happens at
     // process exit; treating it as shutdown is correct either way
     let _ = shutdown.wait_for(|requested| *requested).await;
+}
+
+/// Repair the installed unit's `OOMPolicy` when that unit serves this home
+///
+/// Each `systemctl` call is killed after a few seconds, so a hung one delays
+/// startup only that long
+#[cfg(target_os = "linux")]
+async fn keep_task_oom_kills_from_the_daemon(home: &Home) {
+    if matches!(
+        crate::install::inspect_host_unit(home),
+        Ok(crate::install::HostUnitState::SelectedHome)
+    ) {
+        crate::install::systemd::keep_task_oom_kills_from_the_daemon().await;
+    }
 }
 
 fn acquire_daemon_lock(home: &Home) -> Result<File, AppError> {

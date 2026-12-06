@@ -68,7 +68,7 @@ homebased --json update --dry-run       # inspect without installing
 
 From a local rebuild: `just web-build && cargo install --path /home/praveen/code/homebased && homebased --json daemon restart`.
 
-`update` and `daemon restart` restart only `serve`: running workers and services survive and are reconciled on startup. Never use raw `systemctl restart`. Opening a DB from a newer schema fails with `schema_too_new`. (Upgrading from legacy builds that used `homebased.sqlite` instead of `homebased_v1.sqlite` starts a fresh DB; upgrade only with nothing in flight.)
+`update` and `daemon restart` restart only `serve`: running workers and services survive and are reconciled on startup. On Linux the daemon, at each start, adds `homebased.service.d/homebased-oom-policy.conf` (`OOMPolicy=continue`) when neither its unit nor a drop-in sets `OOMPolicy`, since under systemd's default `stop` one task killed at `MemoryMax` stops the daemon; it removes that drop-in once another file sets a policy, and logs a warning when that policy is not `continue`. Never use raw `systemctl restart`. Opening a DB from a newer schema fails with `schema_too_new`. (Upgrading from legacy builds that used `homebased.sqlite` instead of `homebased_v1.sqlite` starts a fresh DB; upgrade only with nothing in flight.)
 
 ## Stop, uninstall, and foreground debugging
 
