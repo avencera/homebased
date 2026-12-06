@@ -109,6 +109,8 @@ pub struct AppState {
     pub(crate) message_receiver: message_receiver::MessageReceiver,
     /// Per-key locks that serialize idempotent daemon sections
     pub(crate) locks: DaemonLocks,
+    /// Wall-clock time for the daemon's own decisions; see [`crate::clock`]
+    pub(crate) clock: crate::clock::Clock,
     /// Agent stores that name the threads on this machine, when `HOME` is known
     pub thread_titles: Option<TitleSources>,
     /// Connected `homebased wait` streams, shared with the callback actor
@@ -153,6 +155,9 @@ pub(crate) struct DaemonLocks {
     pub(crate) pool_bundles: KeyedLocks<crate::pool::PoolName>,
     /// A temporary machine's bundle downloads, by commit
     pub(crate) bundle_fetches: KeyedLocks<crate::queue::ci::CommitId>,
+    /// A coordinator's CI placement and pool sizing, so sizing never reads
+    /// a placement half done
+    pub(crate) ci_placement: pools::PlacementGate,
 }
 
 /// Where slot clones get CI commits: a temporary machine has no git
@@ -260,6 +265,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
         presence: Presence::start(config.waiting_tasks),
         message_receiver: message_receiver::MessageReceiver::default(),
         locks: DaemonLocks::default(),
+        clock: crate::clock::Clock::System,
         thread_titles: TitleSources::from_env(),
         waiters,
         shutdown: shutdown_rx.clone(),
