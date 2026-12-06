@@ -167,6 +167,10 @@ not reported. A done thread never fires, and neither does a child thread that ha
 fires once; a turn, a wait, or new activity re-arms it.
 It only notifies, so `--action compact` is refused, and each watch takes one
 condition, so a context watch and a stall watch on one thread are two watches.
+`t3 launch --child` arms the launching thread's stall watch on the child,
+`--stalled-after 20m`, and for a child that runs Claude a `--context-above
+250k --action compact` watch, unless given `--no-watch`; see
+[T3](t3.md#launch-a-thread-on-any-machine).
 A T3 subagent's stall watch ends with `finished` an hour after its task ends,
 and a child thread's as soon as it has reported and is settled. A top-level
 thread that is not a child thread and sent its last report looks like a

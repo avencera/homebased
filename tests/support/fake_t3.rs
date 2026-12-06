@@ -155,7 +155,8 @@ impl Server {
         let reply = match request["tag"].as_str() {
             Some("server.getConfig") => Some(success(json!({ "providers": [
                 { "instanceId": "codex", "driver": "codex", "enabled": true },
-                { "instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": false }
+                { "instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": false },
+                { "instanceId": "claudeGmail", "driver": "claudeAgent", "enabled": true }
             ]}))),
             Some("orchestration.launchThread") => {
                 if self.behavior.drop_launch_replies.load(Ordering::Relaxed) {

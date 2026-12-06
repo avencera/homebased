@@ -92,6 +92,10 @@ pub enum Threshold {
 }
 
 impl Threshold {
+    /// Limit of the compacting context watch `t3 launch --child` arms for the
+    /// parent on a child that runs Claude
+    pub const CHILD_LAUNCH: Self = Self::Tokens(250_000);
+
     /// Token limit for a thread with `window`, `None` when a percent has no window
     #[must_use]
     pub fn limit(self, window: Option<u64>) -> Option<u64> {
@@ -161,6 +165,9 @@ impl StallAfter {
 
     /// Longest grace a watch takes
     pub const MAX_MINUTES: u32 = 24 * 60;
+
+    /// Grace of the stall watch `t3 launch --child` arms for the parent
+    pub const CHILD_LAUNCH: Self = Self(20);
 
     /// The grace in whole minutes
     #[must_use]

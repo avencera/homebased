@@ -140,7 +140,7 @@ fn launch_starts_a_t3_thread_on_the_named_machine_with_a_reply_route_only_when_a
         .iter()
         .filter_map(|provider| provider["id"].as_str())
         .collect();
-    assert_eq!(providers, ["codex"]);
+    assert_eq!(providers, ["claudeGmail", "codex"]);
 
     let (code, missing) = run_json(
         &origin,
@@ -860,4 +860,116 @@ fn a_parent_hears_of_a_question_its_child_on_another_machine_waits_on_and_stops_
     let (code, found) = run_as(&origin, &parent, &["thread", "context"]);
     assert_eq!(code, 0, "{found}");
     assert_eq!(found["threads"][0]["state"], "idle", "{found}");
+}
+
+#[test]
+fn a_child_launch_arms_the_parents_watches_on_the_child_by_the_agent_it_runs() {
+    if which::which("curl").is_err() {
+        return;
+    }
+    let origin = Daemon::start("watch-origin", true);
+    let executor = Daemon::start("watch-executor", true);
+    add_peer(&origin, &executor);
+    add_peer(&executor, &origin);
+    let origin_t3 = FakeT3::start(Some(state_path(&origin)));
+    install_t3(&origin.user_home, &origin_t3.origin);
+    let executor_t3 = FakeT3::start(Some(state_path(&executor)));
+    install_t3(&executor.user_home, &executor_t3.origin);
+    // the tables the executor's T3 adds the launched threads to
+    let _child_state = open_state(&state_path(&executor));
+    let parent_state = open_state(&state_path(&origin));
+    parent_state
+        .execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, title) VALUES (?1, 'parent')",
+            [PARENT],
+        )
+        .unwrap();
+    set_session(&parent_state, PARENT, PARENT_SESSION);
+    codex_rollout(&origin.user_home, PARENT_SESSION);
+    let parent = [
+        ("T3CODE_THREAD_ID", PARENT),
+        ("CODEX_THREAD_ID", PARENT_SESSION),
+    ];
+    let launch = |message: &str, extra: &[&str]| {
+        let mut args = vec![
+            "t3",
+            "launch",
+            "--machine",
+            "watch-executor",
+            "--project",
+            "app",
+            "--message",
+            message,
+            "--child",
+        ];
+        args.extend_from_slice(extra);
+        let (code, launched) = run_as(&origin, &parent, &args);
+        assert_eq!(code, 0, "{launched}");
+        launched
+    };
+    // (condition, action) of each armed watch, in order
+    let armed = |launched: &Value| -> Vec<(Value, String)> {
+        assert_eq!(launched["watches"]["failed"], json!([]), "{launched}");
+        launched["watches"]["armed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|watch| {
+                assert_eq!(watch["created"], true, "{watch}");
+                (
+                    watch["condition"].clone(),
+                    watch["action"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let stall = (json!({ "stalled_after": 20 }), "notify".to_owned());
+    let context = (
+        json!({ "context_above": { "unit": "tokens", "value": 250_000 } }),
+        "compact".to_owned(),
+    );
+
+    // the instance id is user-named; its driver says the child runs Claude
+    let claude = launch(
+        "Port the parser",
+        &["--provider", "claudeGmail", "--model", "claude-opus-5-5"],
+    );
+    assert_eq!(claude["thread"]["driver"], "claudeAgent");
+    assert_eq!(armed(&claude), [stall.clone(), context]);
+    let codex = launch("Fix the flaky upload test", &[]);
+    assert_eq!(codex["thread"]["driver"], "codex");
+    assert_eq!(armed(&codex), [stall]);
+    let unwatched = launch("Write the changelog", &["--no-watch"]);
+    assert!(unwatched.get("watches").is_none(), "{unwatched}");
+
+    // the manual command finds the watch the launch armed
+    let child = claude["thread"]["thread_id"].as_str().unwrap();
+    let (code, repeated) = run_as(
+        &origin,
+        &parent,
+        &[
+            "thread",
+            "watch",
+            &format!("thread_{child}"),
+            "--stalled-after",
+            "20m",
+        ],
+    );
+    assert_eq!(code, 0, "{repeated}");
+    assert_eq!(repeated["watches"].as_array().unwrap().len(), 1);
+    assert_eq!(repeated["watches"][0]["created"], false);
+    assert_eq!(
+        repeated["watches"][0]["watch"],
+        claude["watches"]["armed"][0]["watch"]
+    );
+    let (code, listed) = run_as(&origin, &parent, &["thread", "watches"]);
+    assert_eq!(code, 0, "{listed}");
+    let targets: Vec<&str> = listed["watches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|watch| watch["target"]["t3_thread"].as_str().unwrap())
+        .collect();
+    let codex_child = codex["thread"]["thread_id"].as_str().unwrap();
+    assert_eq!(targets, [child, child, codex_child]);
 }

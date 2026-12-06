@@ -3,8 +3,10 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Subcommand};
+use serde::Serialize;
 use serde_json::{Value, to_value};
 use uuid::Uuid;
 
@@ -13,14 +15,17 @@ use crate::daemon::t3_launch::{
     T3LaunchRequest, T3LaunchResponse, T3ProjectAddRequest, T3ProjectAddResponse, T3ProjectsBody,
     T3ProjectsRequest,
 };
-use crate::domain::{API_VERSION, THREAD_ENV_VARS, ThreadId};
+use crate::domain::{API_VERSION, THREAD_ENV_VARS, TaskEnv, ThreadId};
 use crate::error::{AppError, LocalBase};
 use crate::t3::{
     CloneSpec, IconChange, IconColor, InteractionMode, LaunchSpec, ModelChoice, ModelOption,
     OptionValue, ProbeReport, ProbeStatus, ProjectIcon, ProjectSpec, RepoKey, RuntimeMode, T3Env,
     Workspace, probe,
 };
-use crate::thread_ref::Caller;
+use crate::thread_ref::{Caller, ThreadSelector};
+use crate::thread_watch::{
+    StallAfter, Threshold, WatchAction, WatchCondition, WatchId, WatchRequest, WatchesResponse,
+};
 
 use super::{Ctx, OutputMode};
 
@@ -39,7 +44,10 @@ pub enum T3Command {
     /// thread of the calling T3 thread: homebased records the link, lists the
     /// child under `thread context --children`, keeps the parent `waiting`
     /// until the child reports with `homebased thread report`, and settles
-    /// the child after it reports
+    /// the child after it reports. A child launch also arms the parent's
+    /// watches on the child, as `thread watch` would: a stall watch after 20m,
+    /// and for a child that runs Claude, a context watch that compacts it above
+    /// 250k; --no-watch skips them
     Launch(Box<LaunchArgs>),
     /// List the T3 Code projects on this or another Fleet machine
     Projects {
@@ -198,9 +206,15 @@ pub struct LaunchArgs {
     source_thread: Option<ThreadId>,
     /// Launch a child thread of the calling T3 thread, which reports back to
     /// it with `homebased thread report`; implies --reply-route and
-    /// needs a first message
+    /// needs a first message. Arms the calling thread's watches on the child:
+    /// `--stalled-after 20m`, and for a Claude child `--context-above 250k
+    /// --action compact`. A watch that cannot be armed leaves the launch
+    /// standing and prints the command that arms it
     #[arg(long, conflicts_with = "source_thread")]
     child: bool,
+    /// With --child, arm no watches on the child
+    #[arg(long, requires = "child")]
+    no_watch: bool,
 }
 
 /// Run one T3 Code command
@@ -303,6 +317,7 @@ async fn launch(ctx: &Ctx, args: LaunchArgs) -> Result<ExitCode, AppError> {
         ),
         (false, false, thread) => (thread, None),
     };
+    let watcher = child_of.clone().filter(|_| !args.no_watch);
     if child_of.is_some() && message.is_none() {
         return Err(AppError::Usage {
             message: "--child needs --message or --message-file, the work the child thread owns"
@@ -368,8 +383,19 @@ async fn launch(ctx: &Ctx, args: LaunchArgs) -> Result<ExitCode, AppError> {
             },
             error => error,
         })?;
+    // the launch stands whatever happens to its watches
+    let watches = match (&response.lineage, watcher) {
+        (Some(_), Some(parent)) => Some(arm_child_watches(ctx, &parent, &response).await),
+        _ => None,
+    };
     match ctx.output {
-        OutputMode::Json => ctx.print_json(to_value(&response)?)?,
+        OutputMode::Json => {
+            let mut value = to_value(&response)?;
+            if let (Some(object), Some(watches)) = (value.as_object_mut(), &watches) {
+                object.insert("watches".into(), to_value(watches)?);
+            }
+            ctx.print_json(value)?;
+        }
         OutputMode::Quiet => println!("{}", response.thread.thread_id),
         OutputMode::Human => {
             let verb = if response.thread.resumed {
@@ -393,9 +419,232 @@ async fn launch(ctx: &Ctx, args: LaunchArgs) -> Result<ExitCode, AppError> {
                     lineage.parent.t3_thread
                 );
             }
+            if let Some(watches) = watches.as_ref().filter(|watches| !watches.armed.is_empty()) {
+                let armed: Vec<String> = watches
+                    .armed
+                    .iter()
+                    .map(|watch| {
+                        let action = match watch.action {
+                            WatchAction::Notify => "notify",
+                            WatchAction::Compact => "compact",
+                        };
+                        format!("{} {} ({action})", watch.watch, watch.condition)
+                    })
+                    .collect();
+                println!("watches: {}", armed.join(", "));
+            }
+        }
+    }
+    // JSON carries the failures under `watches.failed`
+    if let Some(watches) = &watches
+        && !matches!(ctx.output, OutputMode::Json)
+    {
+        for failed in &watches.failed {
+            eprintln!(
+                "warning: watch not armed ({}); run: {}",
+                failed.error.message, failed.command
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// A watch `t3 launch --child` arms for the parent on the child, the same
+/// watch, by its identity, as the `thread watch` command [`Self::command`] names
+#[derive(Debug, Clone, Copy)]
+enum ChildWatch {
+    /// Tell the parent once the child stalls
+    Stall,
+    /// Compact a child that runs Claude once its context passes the limit
+    Context,
+}
+
+impl ChildWatch {
+    fn condition(self) -> WatchCondition {
+        match self {
+            Self::Stall => WatchCondition::StalledAfter(StallAfter::CHILD_LAUNCH),
+            Self::Context => WatchCondition::ContextAbove(Threshold::CHILD_LAUNCH),
+        }
+    }
+
+    const fn action(self) -> WatchAction {
+        match self {
+            Self::Stall => WatchAction::Notify,
+            Self::Context => WatchAction::Compact,
+        }
+    }
+
+    /// The command that arms the same watch by hand
+    fn command(self, reference: &str, machine: &str) -> String {
+        let condition = match self {
+            Self::Stall => format!("--stalled-after {}", StallAfter::CHILD_LAUNCH),
+            Self::Context => format!(
+                "--context-above {} --action compact",
+                Threshold::CHILD_LAUNCH
+            ),
+        };
+        format!("homebased --json thread watch {reference} --machine {machine} {condition}")
+    }
+}
+
+/// Which agent a launched child runs, by its provider instance's driver,
+/// since instance ids are user-named, such as `claudeGmail`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildAgent {
+    Claude,
+    Other,
+    /// T3 did not say, or the launching peer predates the driver
+    Unknown,
+}
+
+impl ChildAgent {
+    fn from_driver(driver: Option<&str>) -> Self {
+        match driver {
+            Some("claudeAgent") => Self::Claude,
+            Some(_) => Self::Other,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// The watches a child launch armed, and those it could not
+#[derive(Debug, Serialize)]
+struct ChildWatches {
+    armed: Vec<ArmedWatch>,
+    failed: Vec<FailedWatch>,
+}
+
+/// A watch the launch armed; `created` is false when the caller already had it
+#[derive(Debug, Serialize)]
+struct ArmedWatch {
+    watch: WatchId,
+    condition: WatchCondition,
+    action: WatchAction,
+    created: bool,
+}
+
+/// A watch the launch could not arm, with the command that arms it
+#[derive(Debug, Serialize)]
+struct FailedWatch {
+    condition: WatchCondition,
+    action: WatchAction,
+    error: WatchError,
+    command: String,
+}
+
+/// Why a watch was not armed, as `--json` errors name it
+#[derive(Debug, Serialize)]
+struct WatchError {
+    code: &'static str,
+    message: String,
+}
+
+impl From<&AppError> for WatchError {
+    fn from(error: &AppError) -> Self {
+        Self {
+            code: error.code(),
+            message: error.to_string(),
+        }
+    }
+}
+
+/// How often a watch is tried while the child's thread is not found yet
+const WATCH_ATTEMPTS: u32 = 3;
+const WATCH_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Arm the parent's watches on the launched child through the daemon's watch
+/// route, as `thread watch` does, so a later manual watch finds them
+async fn arm_child_watches(
+    ctx: &Ctx,
+    parent: &Caller,
+    response: &T3LaunchResponse,
+) -> ChildWatches {
+    let reference = format!("thread_{}", response.thread.thread_id);
+    let machine = response.machine_name.to_string();
+    let agent = ChildAgent::from_driver(response.thread.driver.as_deref());
+    let mut watches = ChildWatches {
+        armed: Vec::new(),
+        failed: Vec::new(),
+    };
+    let fail = |watch: ChildWatch, error: &AppError| FailedWatch {
+        condition: watch.condition(),
+        action: watch.action(),
+        error: error.into(),
+        command: watch.command(&reference, &machine),
+    };
+    let planned: &[ChildWatch] = match agent {
+        ChildAgent::Claude => &[ChildWatch::Stall, ChildWatch::Context],
+        ChildAgent::Other => &[ChildWatch::Stall],
+        ChildAgent::Unknown => {
+            watches.failed.push(fail(
+                ChildWatch::Context,
+                &AppError::Usage {
+                    message: "T3 did not say which agent the child runs; if it runs Claude, arm its context watch".into(),
+                },
+            ));
+            &[ChildWatch::Stall]
+        }
+    };
+    for watch in planned {
+        match arm_child_watch(ctx, parent, &reference, response, *watch).await {
+            Ok(armed) => watches.armed.push(armed),
+            Err(error) => watches.failed.push(fail(*watch, &error)),
+        }
+    }
+    watches
+}
+
+async fn arm_child_watch(
+    ctx: &Ctx,
+    parent: &Caller,
+    reference: &str,
+    response: &T3LaunchResponse,
+    watch: ChildWatch,
+) -> Result<ArmedWatch, AppError> {
+    let caller = parent.session.ok_or_else(|| AppError::Usage {
+        message: "the calling thread names no agent session to receive watch events".into(),
+    })?;
+    let request = WatchRequest {
+        api_version: API_VERSION,
+        caller,
+        caller_ids: parent.clone(),
+        env: TaskEnv::capture(),
+        callback_cwd: std::env::current_dir()?,
+        threads: vec![ThreadSelector::Reference {
+            text: reference.to_owned(),
+        }],
+        children: false,
+        machine: Some(response.machine.to_string()),
+        condition: watch.condition(),
+        action: watch.action(),
+        once: false,
+    };
+    let client = Client::new(ctx.home.sock_path());
+    let mut attempt = 1;
+    let answer: WatchesResponse = loop {
+        match client.post_json("/v1/threads/watches", &request).await {
+            // T3 adds the thread before its launch replies, but a projection
+            // that lags must not cost the parent its watch
+            Err(AppError::ThreadNotFound { .. }) if attempt < WATCH_ATTEMPTS => {
+                attempt += 1;
+                tokio::time::sleep(WATCH_RETRY_DELAY).await;
+            }
+            answer => break answer?,
+        }
+    };
+    let view = answer
+        .watches
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::Internal {
+            message: "the daemon saved no watch for the child".into(),
+        })?;
+    Ok(ArmedWatch {
+        watch: view.watch,
+        condition: view.condition,
+        action: view.action,
+        created: view.created,
+    })
 }
 
 async fn list_projects(ctx: &Ctx, machine: Option<String>) -> Result<ExitCode, AppError> {

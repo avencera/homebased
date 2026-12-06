@@ -301,6 +301,10 @@ pub struct LaunchedThread {
     pub workspace_root: String,
     /// Model selection the thread runs, as T3 stores it
     pub model: Value,
+    /// Driver of the provider instance the thread runs, such as `claudeAgent`
+    /// or `codex`; absent when T3 could not say, or from a peer that predates it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
     /// Whether an earlier call with the same request id already launched it
     pub resumed: bool,
     /// Link that opens the thread in T3 Code on any machine connected to this
@@ -767,6 +771,17 @@ pub fn launch_thread(env: &T3Env, spec: &LaunchSpec) -> Result<LaunchedThread, L
         .filter(|selection| is_model_selection(selection))
         .cloned()
         .unwrap_or(model);
+    // instance ids are user-named, such as `claudeGmail`, so only the driver
+    // says which agent runs the thread
+    let driver = model
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .and_then(|instance| {
+            enabled_providers(&server.origin, &token.value)?
+                .into_iter()
+                .find(|provider| provider.id == instance)
+        })
+        .map(|provider| provider.driver);
 
     Ok(LaunchedThread {
         link: environment
@@ -776,6 +791,7 @@ pub fn launch_thread(env: &T3Env, spec: &LaunchSpec) -> Result<LaunchedThread, L
         project_title: project.title.clone(),
         workspace_root: project.workspace_root.clone(),
         model,
+        driver,
         resumed: reply
             .get("resumed")
             .and_then(Value::as_bool)
@@ -1412,14 +1428,28 @@ mod tests {
             "model": "claude-opus-5-5",
             "options": [{ "id": "effort", "value": "max" }, { "id": "contextWindow", "value": "1m" }]
         });
+        // instance ids are user-named, so the driver comes from T3's config
+        let config = || {
+            FakeResponse::WebSocket(vec![rpc_exit(json!({
+                "_tag": "Success",
+                "value": { "providers": [
+                    { "instanceId": "codex", "driver": "codex", "enabled": true },
+                    { "instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true }
+                ] }
+            }))])
+        };
         let server = FakeT3Server::start(
             Some(2),
             vec![
                 ticket(),
                 launched(&thread, false, &first_model),
                 ticket(),
+                config(),
+                ticket(),
                 // T3 answers a repeated request with the thread the first one made
                 launched(&thread, true, &first_model),
+                ticket(),
+                config(),
             ],
         );
         let fixture = Fixture::empty(Some(&server), live_pid());
@@ -1454,15 +1484,17 @@ mod tests {
         assert_eq!(retry.thread_id, first.thread_id);
         // the retry reports the model T3 launched, not the one it asked for
         assert_eq!(retry.model, first_model);
+        assert_eq!(first.driver.as_deref(), Some("claudeAgent"));
+        assert_eq!(retry.driver.as_deref(), Some("claudeAgent"));
         assert_eq!(first.project_id, "project-app");
         assert_eq!(
             first.link.as_deref(),
             Some(format!("t3code://threads/env-1/{thread}").as_str())
         );
         let requests = server.requests();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 8);
         let rpc: Value = serde_json::from_str(&requests[1].body).unwrap();
-        let retried: Value = serde_json::from_str(&requests[3].body).unwrap();
+        let retried: Value = serde_json::from_str(&requests[5].body).unwrap();
         assert_eq!(rpc["tag"], "orchestration.launchThread");
         assert_eq!(rpc["payload"]["commandId"], retried["payload"]["commandId"]);
         assert_eq!(rpc["payload"]["threadId"], retried["payload"]["threadId"]);
