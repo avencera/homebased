@@ -566,20 +566,25 @@ async fn arm_child_watches(
         armed: Vec::new(),
         failed: Vec::new(),
     };
-    let fail = |watch: ChildWatch, error: &AppError| FailedWatch {
+    let fail = |watch: ChildWatch, error: WatchError| FailedWatch {
         condition: watch.condition(),
         action: watch.action(),
-        error: error.into(),
+        error,
         command: watch.command(&reference, &machine),
     };
     let planned: &[ChildWatch] = match agent {
         ChildAgent::Claude => &[ChildWatch::Stall, ChildWatch::Context],
         ChildAgent::Other => &[ChildWatch::Stall],
         ChildAgent::Unknown => {
+            // a context watch must not reach a Codex child, so it is left to
+            // the caller, who knows which agent it asked for
             watches.failed.push(fail(
                 ChildWatch::Context,
-                &AppError::Usage {
-                    message: "T3 did not say which agent the child runs; if it runs Claude, arm its context watch".into(),
+                WatchError {
+                    code: "driver_unknown",
+                    message:
+                        "T3 did not say which agent the child runs; run this only if it runs Claude"
+                            .into(),
                 },
             ));
             &[ChildWatch::Stall]
@@ -588,7 +593,7 @@ async fn arm_child_watches(
     for watch in planned {
         match arm_child_watch(ctx, parent, &reference, response, *watch).await {
             Ok(armed) => watches.armed.push(armed),
-            Err(error) => watches.failed.push(fail(*watch, &error)),
+            Err(error) => watches.failed.push(fail(*watch, (&error).into())),
         }
     }
     watches
