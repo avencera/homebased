@@ -110,10 +110,10 @@ pub(crate) async fn run(state: AppState) {
 /// archived T3 thread. Its T3 thread lives on this machine, so this reads it as
 /// it is now, which covers events that were pending when it was archived or
 /// deleted, whatever ended the watch. A watch the scan ended as `caller_gone`
-/// counts too, since a caller done and quiet for an hour is still neither. The
-/// events stay in the store, where `thread watches` reads them. A watch from
-/// before `caller_t3` finds its caller by the session, since an ended watch is
-/// never scanned again to learn it
+/// counts too, since a caller whose work ended and stayed quiet for an hour
+/// is still neither. The events stay in the store, where `thread watches`
+/// reads them. A watch from before `caller_t3` finds its caller by the
+/// session, since an ended watch is never scanned again to learn it
 async fn caller_put_away(state: &AppState, watch: &ThreadWatch) -> Result<bool, AppError> {
     let caller_t3 = match watch.caller_t3.clone() {
         Some(thread) => Some(thread),
