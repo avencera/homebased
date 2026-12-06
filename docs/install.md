@@ -219,6 +219,14 @@ homebased --json update --tag v0.2.0
 
 Update every Fleet machine to the same version. Machines must run the same homebased version to see held tasks across the Fleet: until an older machine updates, it reports a newer peer that has held tasks as unavailable.
 
+`--fleet` does that from one machine. It updates this machine, then sends every other Fleet machine a task that runs `homebased update --tag <tag>` there, with the same tag:
+
+```sh
+homebased --json update --fleet
+```
+
+`--machine <name>` (repeatable) sends the update to just those machines and leaves this one alone. Each task waits while its machine is unreachable, so a laptop that is asleep updates when it wakes, and a newer update replaces one still waiting (coalesce key `homebased-update`). A machine whose last check-in already reported the tag is skipped, as is one whose cluster protocol this machine cannot speak: update that one by hand. `--dry-run` lists the machines it would reach. The JSON `fleet` array reports each machine as `submitted`, `skipped` with a `reason`, `would_send`, or `failed`, and any failure exits non-zero after the rest are sent.
+
 ## Build from this repository
 
 ```sh

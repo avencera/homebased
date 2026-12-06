@@ -51,7 +51,7 @@ Run `homebased daemon install` from a shell where your agents (`codex`, `claude`
 
 The skill is how agents learn to use homebased. Claude Code needs it in `~/.claude/skills/homebased` too, or pass `-a claude-code` to `npx skills add`.
 
-To update later, run `homebased update`.
+To update later, run `homebased update`, or `homebased update --fleet` to update every Fleet machine to the same release.
 
 ## Quick start
 

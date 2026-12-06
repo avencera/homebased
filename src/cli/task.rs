@@ -349,18 +349,7 @@ async fn submit_value(
     allow_other_thread: bool,
 ) -> Result<ExitCode, AppError> {
     let origin = SubmitOrigin::capture(&ctx.home)?;
-    if let Some(thread) = origin.default_thread()? {
-        spec::fill_missing_thread(&mut value, thread);
-    }
-    let spec = spec::parse_spec_value(&value)?;
-    let normalized = spec::normalize(&spec)?;
-    let submission = Submission {
-        spec: normalized,
-        after: spec.after,
-        machine_wait: spec.machine_wait,
-        mem_peak: spec.mem_peak,
-        priority: spec.priority,
-    };
+    let submission = parse_submission(&origin, &mut value)?;
     submit_normalized(
         ctx,
         &origin,
@@ -370,6 +359,32 @@ async fn submit_value(
         allow_other_thread,
     )
     .await
+}
+
+/// Parse a decoded spec into one submission, filling in the calling session's thread when it has none
+fn parse_submission(origin: &SubmitOrigin, value: &mut Value) -> Result<Submission, AppError> {
+    if let Some(thread) = origin.default_thread()? {
+        spec::fill_missing_thread(value, thread);
+    }
+    let spec = spec::parse_spec_value(value)?;
+    let normalized = spec::normalize(&spec)?;
+    Ok(Submission {
+        spec: normalized,
+        after: spec.after,
+        machine_wait: spec.machine_wait,
+        mem_peak: spec.mem_peak,
+        priority: spec.priority,
+    })
+}
+
+/// Submit a decoded spec as `task submit` would and return the daemon's
+/// response, printing nothing
+pub(super) async fn submit_spec_value(ctx: &Ctx, mut value: Value) -> Result<Value, AppError> {
+    let origin = SubmitOrigin::capture(&ctx.home)?;
+    let submission = parse_submission(&origin, &mut value)?;
+    let (body, remote) = submission_body(&origin, submission, None, false)?;
+    let client = Client::new(ctx.home.sock_path());
+    post_submit(&client, &body, remote, false).await
 }
 
 /// `task run` flags that shape the spec
@@ -491,43 +506,8 @@ async fn submit_normalized(
     request_id: Option<uuid::Uuid>,
     allow_other_thread: bool,
 ) -> Result<ExitCode, AppError> {
-    let Submission {
-        spec: normalized,
-        after,
-        machine_wait,
-        mem_peak,
-        priority,
-    } = submission;
-    if normalized.machine.is_none() {
-        spec::check_spec_host(&normalized)?;
-    }
-    origin.check_queued(normalized.thread, allow_other_thread)?;
-    let thread = normalized.thread;
-    let env = crate::domain::TaskEnv::capture();
-    let callback_cwd = std::env::current_dir()?;
-    let remote = normalized.machine.is_some();
-    let request_id = request_id.map(RequestId).unwrap_or_default();
-    let mut body = json!({
-        "spec": normalized,
-        "env": env,
-        "callback_cwd": callback_cwd,
-        "request_id": request_id,
-    });
-    if let Some(after) = after {
-        body["after"] = json!(after);
-    }
-    if let Some(wait) = machine_wait {
-        body["wait_for_machine"] = json!(true);
-        if let Some(key) = wait.coalesce {
-            body["coalesce"] = json!(key);
-        }
-    }
-    if let Some(peak) = mem_peak {
-        body["mem_peak"] = json!(peak);
-    }
-    if let Some(priority) = priority {
-        body["priority"] = json!(priority);
-    }
+    let thread = submission.spec.thread;
+    let (body, remote) = submission_body(origin, submission, request_id, allow_other_thread)?;
 
     let client = Client::new(ctx.home.sock_path());
     if dry_run {
@@ -557,6 +537,52 @@ async fn submit_normalized(
 
     print_t3_wait_hint(&id, thread);
     Ok(ExitCode::SUCCESS)
+}
+
+/// The `/v1/tasks` request body for one submission, and whether it runs on another machine
+fn submission_body(
+    origin: &SubmitOrigin,
+    submission: Submission,
+    request_id: Option<uuid::Uuid>,
+    allow_other_thread: bool,
+) -> Result<(Value, bool), AppError> {
+    let Submission {
+        spec: normalized,
+        after,
+        machine_wait,
+        mem_peak,
+        priority,
+    } = submission;
+    if normalized.machine.is_none() {
+        spec::check_spec_host(&normalized)?;
+    }
+    origin.check_queued(normalized.thread, allow_other_thread)?;
+    let env = crate::domain::TaskEnv::capture();
+    let callback_cwd = std::env::current_dir()?;
+    let remote = normalized.machine.is_some();
+    let request_id = request_id.map(RequestId).unwrap_or_default();
+    let mut body = json!({
+        "spec": normalized,
+        "env": env,
+        "callback_cwd": callback_cwd,
+        "request_id": request_id,
+    });
+    if let Some(after) = after {
+        body["after"] = json!(after);
+    }
+    if let Some(wait) = machine_wait {
+        body["wait_for_machine"] = json!(true);
+        if let Some(key) = wait.coalesce {
+            body["coalesce"] = json!(key);
+        }
+    }
+    if let Some(peak) = mem_peak {
+        body["mem_peak"] = json!(peak);
+    }
+    if let Some(priority) = priority {
+        body["priority"] = json!(priority);
+    }
+    Ok((body, remote))
 }
 
 /// Print how to wait on work this session just submitted, when T3 owns it

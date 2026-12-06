@@ -64,7 +64,11 @@ From GitHub releases (replaces binary and restarts daemon/dashboard):
 homebased --json update                 # latest release
 homebased --json update --tag v0.40.5   # pin tag
 homebased --json update --dry-run       # inspect without installing
+homebased --json update --fleet         # this machine, then every Fleet machine
+homebased --json update --machine mba   # only that Fleet machine (repeatable)
 ```
+
+`--fleet` and `--machine` resolve one tag (latest unless `--tag`) and send each Fleet machine a task running `homebased update --tag <tag>` there, with `wait_for_machine` and coalesce key `homebased-update`: an asleep machine updates when it comes back, and a newer send replaces one still waiting. The JSON `fleet` array has one entry per machine, `outcome` `submitted` (with `task` and `status`, `held` while away), `skipped` (`reason`: `already_on_tag`, `protocol_incompatible`, `duplicate_machine_identity`, `name_conflict`), `would_send` (dry run), or `failed` (with `error`); any `failed` exits 1. Machines skipped as `protocol_incompatible` need a manual `homebased update` there. `--fleet` updates this machine first; `--machine` leaves it alone.
 
 From a local rebuild: `just web-build && cargo install --path /home/praveen/code/homebased && homebased --json daemon restart`.
 

@@ -139,7 +139,7 @@ fn endpoint_id(ctx: &Ctx) -> Result<ExitCode, AppError> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn decode<T: DeserializeOwned>(value: Value) -> Result<T, AppError> {
+pub(super) fn decode<T: DeserializeOwned>(value: Value) -> Result<T, AppError> {
     if value.get("api_version").and_then(Value::as_u64) != Some(u64::from(API_VERSION)) {
         return Err(AppError::Internal {
             message: "unexpected fleet API version".into(),
@@ -150,7 +150,10 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, AppError> {
     })
 }
 
-fn resolve_peer<'a>(inventory: &'a MachinesBody, target: &str) -> Result<&'a PeerView, AppError> {
+pub(super) fn resolve_peer<'a>(
+    inventory: &'a MachinesBody,
+    target: &str,
+) -> Result<&'a PeerView, AppError> {
     let matches: Vec<_> = inventory
         .machines
         .iter()

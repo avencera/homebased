@@ -557,5 +557,7 @@ mod submission;
 mod t3_launch;
 #[path = "fleet/threads.rs"]
 mod threads;
+#[path = "fleet/update.rs"]
+mod update;
 #[path = "support/worker_cleanup.rs"]
 mod worker_cleanup;
