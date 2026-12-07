@@ -240,16 +240,34 @@ impl FileVersion {
     }
 }
 
+/// What one read of a file made of it
+#[derive(Debug)]
+pub(crate) enum Reading<T> {
+    /// All the file says, worth keeping until the file changes
+    Whole(Option<T>),
+    /// What a read an I/O error cut short still found, used once and read
+    /// again next time, as a passing error leaves the file as it was
+    Partial(Option<T>, io::Error),
+}
+
+impl<T> From<io::Result<Option<T>>> for Reading<T> {
+    fn from(read: io::Result<Option<T>>) -> Self {
+        match read {
+            Ok(value) => Self::Whole(value),
+            Err(error) => Self::Partial(None, error),
+        }
+    }
+}
+
 /// What `read` makes of the file at `path`, read again only once the file
 /// changed; `kind` tells apart reads of one file that differ
 ///
 /// The value must hold no time but what the file says, since a caller judges
-/// it at its own time. A read that fails answers `None` and is not kept, as a
-/// passing error leaves the file as it was and the next read may succeed
+/// it at its own time. A [`Reading::Partial`] is answered but not kept
 pub(crate) fn read_cached<T: Clone + Send + 'static>(
     path: &Path,
     kind: &'static str,
-    read: impl FnOnce(&Path) -> io::Result<Option<T>>,
+    read: impl FnOnce(&Path) -> Reading<T>,
 ) -> Option<T> {
     type Entries = HashMap<(PathBuf, &'static str), (FileVersion, Box<dyn std::any::Any + Send>)>;
     static CACHE: OnceLock<Mutex<Entries>> = OnceLock::new();
@@ -262,10 +280,10 @@ pub(crate) fn read_cached<T: Clone + Send + 'static>(
         return value.clone();
     }
     let value = match read(path) {
-        Ok(value) => value,
-        Err(error) => {
+        Reading::Whole(value) => value,
+        Reading::Partial(value, error) => {
             tracing::debug!("read {kind} from {}: {error}", path.display());
-            return None;
+            return value;
         }
     };
     // a file that changed while it was read is read again next time
@@ -283,7 +301,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Missing, claude_transcript, codex_rollouts, read_cached};
+    use super::{Missing, Reading, claude_transcript, codex_rollouts, read_cached};
     use crate::domain::ThreadId;
 
     const SESSION: &str = "0199aaaa-1111-7000-8000-000000000001";
@@ -356,7 +374,7 @@ mod tests {
         let reads = AtomicUsize::new(0);
         let lines = |path: &std::path::Path| {
             reads.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(fs::read_to_string(path).unwrap().lines().count()))
+            Reading::Whole(Some(fs::read_to_string(path).unwrap().lines().count()))
         };
 
         assert_eq!(read_cached(&path, "lines", lines), Some(1));
@@ -381,5 +399,25 @@ mod tests {
         // another kind of read of the same file is its own entry
         assert_eq!(read_cached(&path, "other", lines), Some(2));
         assert_eq!(reads.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn a_read_cut_short_is_answered_but_read_again() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("transcript.jsonl");
+        fs::write(&path, "one\n").unwrap();
+        let reads = AtomicUsize::new(0);
+        let read = |_: &std::path::Path| {
+            if reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                Reading::Partial(Some(1), std::io::Error::other("history read failed"))
+            } else {
+                Reading::Whole(Some(2))
+            }
+        };
+
+        assert_eq!(read_cached(&path, "partial", read), Some(1));
+        assert_eq!(read_cached(&path, "partial", read), Some(2));
+        assert_eq!(read_cached(&path, "partial", read), Some(2));
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 }

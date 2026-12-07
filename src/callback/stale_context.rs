@@ -38,7 +38,7 @@ use std::path::Path;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 
-use super::session_files::{Missing, claude_transcript, read_cached};
+use super::session_files::{Missing, Reading, claude_transcript, read_cached};
 use crate::domain::ThreadId;
 use crate::t3::{NextSession, ProviderThread, T3Env, TurnStart, next_session};
 
@@ -240,7 +240,9 @@ impl ContextUse {
     pub(crate) fn read_claude(home: &Path, thread: ThreadId, missing: Missing) -> Option<Self> {
         let path = claude_transcript(&home.join(".claude/projects"), thread, missing)?;
         read_cached(&path, "claude context", |path| {
-            Ok(last_in_tail(path, Self::from_tail)?.map(|(found, _)| found))
+            Reading::from(
+                last_in_tail(path, Self::from_tail).map(|found| found.map(|(found, _)| found)),
+            )
         })
     }
 
@@ -255,11 +257,14 @@ impl ContextUse {
         missing: Missing,
     ) -> Option<Self> {
         let path = claude_transcript(&home.join(".claude/projects"), thread, missing)?;
-        read_cached(&path, "claude context and compaction", |path| {
-            last_in_tail(path, Self::from_tail)?
-                .map(|found| look_back(path, found, last_boundary))
-                .transpose()
-        })
+        read_cached(
+            &path,
+            "claude context and compaction",
+            |path| match last_in_tail(path, Self::from_tail) {
+                Ok(Some(found)) => look_back(path, found, last_boundary),
+                read => Reading::from(read.map(|_| None)),
+            },
+        )
     }
 
     /// How a T3 thread takes a message for this session at `now`
@@ -398,28 +403,37 @@ fn last_boundary(tail: &[u8]) -> Option<DateTime<Utc>> {
 /// showed none
 ///
 /// Only the thread API pays for this: the dashboard reads every open thread
-/// and shows no compaction time
+/// and shows no compaction time. A failed look back keeps the request
+/// reading, with no compaction, as a [`Reading::Partial`]
 fn look_back(
     path: &Path,
     (mut found, start): (ContextUse, u64),
     last: impl Fn(&[u8]) -> Option<DateTime<Utc>>,
-) -> io::Result<ContextUse> {
+) -> Reading<ContextUse> {
     if found.compacted_at.is_some() || start == 0 {
-        return Ok(found);
+        return Reading::Whole(Some(found));
     }
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let from = len.saturating_sub(TAIL_SCAN_BYTES);
-    if from >= start {
-        return Ok(found);
+    let read = || -> io::Result<Option<Vec<u8>>> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let from = len.saturating_sub(TAIL_SCAN_BYTES);
+        if from >= start {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(from))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        Ok(Some(tail))
+    };
+    match read() {
+        // the longer suffix holds the shorter one, so its newest marker is
+        // the newest the file shows
+        Ok(tail) => {
+            found.compacted_at = tail.and_then(|tail| last(&tail));
+            Reading::Whole(Some(found))
+        }
+        Err(error) => Reading::Partial(Some(found), error),
     }
-    file.seek(SeekFrom::Start(from))?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail)?;
-    // the longer suffix holds the shorter one, so its newest marker is the
-    // newest the file shows
-    found.compacted_at = last(&tail);
-    Ok(found)
 }
 
 /// Whether `haystack` holds `needle`

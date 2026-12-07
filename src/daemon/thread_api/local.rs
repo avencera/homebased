@@ -553,8 +553,13 @@ impl LocalIndex {
             worker.is_some_and(|worker| worker.running)
                 || match session {
                     ProviderThread::Claude(id) => {
+                        // the read above just probed, so its finding stands
                         usage.is_some()
-                            || ContextUse::claude_transcript_exists(self.home(), id, Missing::Probe)
+                            || ContextUse::claude_transcript_exists(
+                                self.home(),
+                                id,
+                                Missing::Recent,
+                            )
                     }
                     ProviderThread::Codex(id) => {
                         usage.is_some() || self.rollouts().ids().any(|known| known == id)

@@ -28,7 +28,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::{ContextUse, contains, last_in_tail, look_back};
-use crate::callback::session_files::{codex_rollouts, read_cached};
+use crate::callback::session_files::{Reading, codex_rollouts, read_cached};
 use crate::domain::ThreadId;
 
 /// Rollout files under one Codex sessions directory, by thread id
@@ -65,7 +65,7 @@ impl CodexRollouts {
     /// `None` when it has no rollout or the rollout's tail has no request
     pub(crate) fn context(&self, thread: ThreadId) -> Option<ContextUse> {
         read_cached(self.0.get(&thread)?, "codex context", |path| {
-            Ok(last_in_tail(path, from_tail)?.map(|(found, _)| found))
+            Reading::from(last_in_tail(path, from_tail).map(|found| found.map(|(found, _)| found)))
         })
     }
 
@@ -75,10 +75,9 @@ impl CodexRollouts {
         read_cached(
             self.0.get(&thread)?,
             "codex context and compaction",
-            |path| {
-                last_in_tail(path, from_tail)?
-                    .map(|found| look_back(path, found, last_compaction))
-                    .transpose()
+            |path| match last_in_tail(path, from_tail) {
+                Ok(Some(found)) => look_back(path, found, last_compaction),
+                read => Reading::from(read.map(|_| None)),
             },
         )
     }
