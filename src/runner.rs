@@ -132,6 +132,143 @@ pub(crate) fn spawned_worker_exit(id: TaskId) -> Option<(u32, tokio::sync::watch
         .map(|worker| (worker.pid, worker.exited.clone()))
 }
 
+/// Outcome of attempting to signal a task's `task-run` worker on cancellation
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalWorkerOutcome {
+    /// Task is already terminal or was cancelled while queued; no worker to signal
+    NotRunning,
+    /// Running row has no recorded worker PID yet; durable cancel marker remains in SQLite
+    MissingPid,
+    /// Target PID matched this task's `task-run` worker and received `SIGTERM`
+    Signalled(Pid),
+    /// Target PID had already exited (`ESRCH`)
+    AlreadyExited(Pid),
+    /// Target PID could not be verified as this task's `task-run` worker (for
+    /// example, PID reuse after a crash or reboot); no signal was sent and the
+    /// durable cancel marker remains in SQLite
+    IdentityMismatch(Pid),
+    /// Sending `SIGTERM` to a verified worker failed with an OS error
+    SignalFailed {
+        /// Verified worker PID
+        pid: Pid,
+        /// Kernel error returned when sending `SIGTERM`
+        error: Errno,
+    },
+}
+
+/// Signal the worker of a committed cancellation only after verifying its identity
+#[must_use]
+pub fn signal_cancel_worker(result: &store::CancelResult) -> SignalWorkerOutcome {
+    match result {
+        store::CancelResult::AlreadyTerminal(_) | store::CancelResult::CancelledQueued(_) => {
+            SignalWorkerOutcome::NotRunning
+        }
+        store::CancelResult::SignalWorker(row) => match row.pid() {
+            Some(pid) => signal_task_worker(row.id, pid),
+            None => SignalWorkerOutcome::MissingPid,
+        },
+    }
+}
+
+/// Send `SIGTERM` to `raw_pid` only if the kernel confirms it is the live
+/// `task-run` worker for `id`
+///
+/// On Linux the process is pinned with `pidfd_open` before verifying its
+/// identity and argv and signalled through `pidfd_send_signal`, preventing a
+/// PID-reuse race between verification and signaling. Elsewhere, process
+/// identity is verified before and after checking argv
+#[must_use]
+pub fn signal_task_worker(id: TaskId, raw_pid: i32) -> SignalWorkerOutcome {
+    let pid = Pid::from_raw(raw_pid);
+    if raw_pid <= 0 {
+        return SignalWorkerOutcome::IdentityMismatch(pid);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match pin_and_signal_task_worker_linux(id, pid) {
+            Ok(outcome) => return outcome,
+            // fall back to double-checked kill only when the kernel lacks pidfd syscalls
+            Err(Errno::ENOSYS) => {}
+            Err(_) => return SignalWorkerOutcome::IdentityMismatch(pid),
+        }
+    }
+
+    signal_task_worker_verified_kill(id, pid)
+}
+
+#[cfg(target_os = "linux")]
+fn pin_and_signal_task_worker_linux(id: TaskId, pid: Pid) -> Result<SignalWorkerOutcome, Errno> {
+    // SAFETY: pidfd_open takes a positive PID and flags and returns an O_CLOEXEC fd or -1
+    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0) };
+    if raw_fd < 0 {
+        let err = Errno::last();
+        if err == Errno::ESRCH {
+            return Ok(SignalWorkerOutcome::AlreadyExited(pid));
+        }
+        return Err(err);
+    }
+    let Ok(fd) = i32::try_from(raw_fd) else {
+        return Err(Errno::EBADF);
+    };
+    // SAFETY: kernel just returned this descriptor and nothing else owns it
+    let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+
+    match cleanup::process_identity(pid) {
+        Ok(_) => {}
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+            return Ok(SignalWorkerOutcome::AlreadyExited(pid));
+        }
+        Err(_) => return Ok(SignalWorkerOutcome::IdentityMismatch(pid)),
+    }
+    if !cleanup::is_task_worker(pid, id) {
+        return Ok(SignalWorkerOutcome::IdentityMismatch(pid));
+    }
+
+    // SAFETY: pidfd is a valid open pidfd and siginfo is null with flags 0
+    let status = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            Signal::SIGTERM as libc::c_int,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if status < 0 {
+        let error = Errno::last();
+        if error == Errno::ESRCH {
+            return Ok(SignalWorkerOutcome::AlreadyExited(pid));
+        }
+        if error == Errno::ENOSYS {
+            return Err(Errno::ENOSYS);
+        }
+        return Ok(SignalWorkerOutcome::SignalFailed { pid, error });
+    }
+    Ok(SignalWorkerOutcome::Signalled(pid))
+}
+
+fn signal_task_worker_verified_kill(id: TaskId, pid: Pid) -> SignalWorkerOutcome {
+    let before = match cleanup::process_identity(pid) {
+        Ok(identity) => identity,
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+            return SignalWorkerOutcome::AlreadyExited(pid);
+        }
+        Err(_) => return SignalWorkerOutcome::IdentityMismatch(pid),
+    };
+    if !cleanup::is_task_worker(pid, id) {
+        return SignalWorkerOutcome::IdentityMismatch(pid);
+    }
+    if cleanup::process_identity(pid).ok() != Some(before) {
+        return SignalWorkerOutcome::IdentityMismatch(pid);
+    }
+    match kill(pid, Signal::SIGTERM) {
+        Ok(()) => SignalWorkerOutcome::Signalled(pid),
+        Err(Errno::ESRCH) => SignalWorkerOutcome::AlreadyExited(pid),
+        Err(error) => SignalWorkerOutcome::SignalFailed { pid, error },
+    }
+}
+
 /// Spawn `homebased task-run` with an inherited exclusive flock
 pub fn spawn_task_run(home: &Home, id: TaskId, lock: File) -> Result<u32, AppError> {
     let exe = task_run_executable()?;
@@ -1775,6 +1912,107 @@ mod tests {
         assert_eq!(
             super::pending_cancellation(&store, id, &mut sigterm).await,
             Some(ExitReason::Signal { signal: 15 })
+        );
+    }
+
+    #[tokio::test]
+    async fn signal_task_worker_refuses_unrelated_pid_and_signals_verified_worker() {
+        use nix::unistd::Pid;
+
+        let target_id = TaskId::new();
+        let other_id = TaskId::new();
+
+        // non-positive PIDs are never signalled
+        assert_eq!(
+            super::signal_task_worker(target_id, 0),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(0))
+        );
+        assert_eq!(
+            super::signal_task_worker(target_id, -1),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(-1))
+        );
+
+        // unrelated process must not be signalled
+        let mut unrelated = TokioCommand::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let unrelated_pid = i32::try_from(unrelated.id().unwrap()).unwrap();
+        assert_eq!(
+            super::signal_task_worker(target_id, unrelated_pid),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(unrelated_pid))
+        );
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "unrelated process must stay alive after identity mismatch"
+        );
+        let _ = unrelated.kill().await;
+        let _ = unrelated.wait().await;
+
+        // worker belonging to a different task must not be signalled
+        let mut other_worker = TokioCommand::new("/bin/sh")
+            .args([
+                "-c",
+                "read -r _",
+                "task-run",
+                "task-run",
+                "--id",
+                &other_id.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let _other_stdin = other_worker.stdin.take();
+        let other_pid = i32::try_from(other_worker.id().unwrap()).unwrap();
+        assert_eq!(
+            super::signal_task_worker(target_id, other_pid),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(other_pid))
+        );
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            other_worker.try_wait().unwrap().is_none(),
+            "worker for another task must not be signalled"
+        );
+        let _ = other_worker.kill().await;
+        let _ = other_worker.wait().await;
+
+        // verified worker for target_id receives SIGTERM and exits
+        let mut verified = TokioCommand::new("/bin/sh")
+            .args([
+                "-c",
+                "read -r _",
+                "task-run",
+                "task-run",
+                "--id",
+                &target_id.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let _verified_stdin = verified.stdin.take();
+        let verified_pid = i32::try_from(verified.id().unwrap()).unwrap();
+        assert_eq!(
+            super::signal_task_worker(target_id, verified_pid),
+            super::SignalWorkerOutcome::Signalled(Pid::from_raw(verified_pid))
+        );
+        let status = time::timeout(Duration::from_secs(2), verified.wait())
+            .await
+            .expect("verified worker must exit on SIGTERM")
+            .unwrap();
+        assert!(!status.success());
+
+        // already-exited PID reports AlreadyExited
+        assert_eq!(
+            super::signal_task_worker(target_id, verified_pid),
+            super::SignalWorkerOutcome::AlreadyExited(Pid::from_raw(verified_pid))
         );
     }
 }

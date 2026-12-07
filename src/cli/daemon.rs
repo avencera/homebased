@@ -7,7 +7,7 @@ use crate::client::Client;
 use crate::daemon::web::WebListen;
 use crate::error::AppError;
 use crate::install::{self, HostUnitState};
-use crate::store::{CancelResult, Store};
+use crate::store::Store;
 use clap::Subcommand;
 use serde_json::{Value, json};
 
@@ -332,18 +332,20 @@ async fn cancel_in_flight(ctx: &Ctx, store: &Store, socket_up: bool) -> Result<(
     }
 
     for row in tasks {
-        match store.request_cancel(row.id)? {
-            CancelResult::AlreadyTerminal(_) => {}
-            CancelResult::CancelledQueued(_) => {}
-            CancelResult::SignalWorker(row) => {
-                if let Some(pid) = row.pid()
-                    && let Err(err) = nix::sys::signal::kill(
-                        nix::unistd::Pid::from_raw(pid),
-                        nix::sys::signal::Signal::SIGTERM,
-                    )
-                {
-                    eprintln!("warning: SIGTERM worker {pid}: {err}");
-                }
+        let id = row.id;
+        let result = store.request_cancel(id)?;
+        match result.signal_worker() {
+            crate::runner::SignalWorkerOutcome::NotRunning
+            | crate::runner::SignalWorkerOutcome::MissingPid
+            | crate::runner::SignalWorkerOutcome::Signalled(_)
+            | crate::runner::SignalWorkerOutcome::AlreadyExited(_) => {}
+            crate::runner::SignalWorkerOutcome::IdentityMismatch(pid) => {
+                eprintln!(
+                    "warning: skipped SIGTERM for task {id} pid {pid}: process is not this task's worker; cancel marker remains recorded"
+                );
+            }
+            crate::runner::SignalWorkerOutcome::SignalFailed { pid, error } => {
+                eprintln!("warning: SIGTERM worker {pid}: {error}");
             }
         }
     }
@@ -474,5 +476,59 @@ mod tests {
 
         wait_terminal_and_callback(&store, Duration::ZERO, false).unwrap();
         assert!(wait_terminal_and_callback(&store, Duration::ZERO, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn offline_cancel_leaves_durable_marker_without_signalling_unrelated_pid() {
+        let directory = tempdir().unwrap();
+        let cwd = directory.path().to_path_buf();
+        let mut unrelated = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let unrelated_pid = i32::try_from(unrelated.id().unwrap()).unwrap();
+
+        let id = TaskId::new();
+        let mut row = new_queued_task(NewTask {
+            id,
+            name: TaskName::parse("stale pid cancel").unwrap(),
+            thread: "01a0ab97-a7aa-7463-a5b0-8d500e40e431".parse().unwrap(),
+            workload: Workload::Task(TaskWorkload {
+                command: CommandLine::try_from_argv(vec!["/bin/true".into()]).unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd,
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: directory.path().display().to_string(),
+            },
+            binary: std::path::PathBuf::from("/bin/true"),
+        });
+        row.state = crate::domain::TaskState::Running {
+            pid: Some(unrelated_pid),
+        };
+        let store = Store::open(&directory.path().join("db")).unwrap();
+        store.insert_task(&row).unwrap();
+
+        let result = store.request_cancel(id).unwrap();
+        assert!(matches!(result, CancelResult::SignalWorker(_)));
+        assert_eq!(
+            result.signal_worker(),
+            crate::runner::SignalWorkerOutcome::IdentityMismatch(nix::unistd::Pid::from_raw(
+                unrelated_pid
+            ))
+        );
+        // durable cancellation marker is still saved in SQLite
+        let stored = store.require_task(id).unwrap();
+        assert!(stored.cancel_requested_at.is_some());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "unrelated PID must not be signalled on offline cancel"
+        );
+        let _ = unrelated.kill().await;
+        let _ = unrelated.wait().await;
     }
 }

@@ -11,15 +11,67 @@
 //! state that Homebased cannot prove keeps the evidence unconfirmed
 
 use std::future::Future;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tokio::time::{self, Instant};
 
 use super::docker::{append_note, container_name};
 use crate::domain::{ContainerExitEvidence, ContainerId, ExitReason, TaskId};
 use crate::error::AppError;
+
+/// File inside `tasks/<id>/` that durably records a container's observed exit
+/// before `docker rm` runs
+pub const OBSERVED_EXIT_FILE: &str = "container-exit.json";
+
+/// Observed container exit persisted before container removal starts
+///
+/// Persisting this record prior to `docker rm` guarantees that a worker crash
+/// after removal never loses the exit outcome and turns a completed container
+/// into `Lost`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedContainerExit {
+    /// Full container ID whose exit was observed
+    pub container_id: ContainerId,
+    /// Exit code reported by Docker Engine
+    pub exit_code: i32,
+    /// Task exit reason derived from the observation
+    pub reason: ExitReason,
+}
+
+/// Read an observed container exit file if present; corrupt JSON is logged and
+/// treated as absent so recovery never loops forever
+pub fn read_observed_exit(path: &Path) -> Result<Option<ObservedContainerExit>, io::Error> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(observed) => Ok(Some(observed)),
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "corrupt observed container exit file, ignoring: {error}"
+                );
+                Ok(None)
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Atomically persist an observed container exit with fsync before rename
+pub fn write_observed_exit(path: &Path, observed: &ObservedContainerExit) -> Result<(), AppError> {
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec_pretty(observed)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&body)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
 
 /// Why one Docker Engine call did not produce an answer
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -144,6 +196,10 @@ pub(crate) trait ContainerLedger {
     fn record_started(&self) -> Result<(), AppError>;
     /// Record that a worker reached the container, which ends an adoption streak
     fn record_observed(&self) -> Result<(), AppError>;
+    /// Read a container exit observed and persisted before container removal, if any
+    fn observed_exit(&self) -> Result<Option<ObservedContainerExit>, AppError>;
+    /// Persist the observed container exit before removing the container
+    fn save_observed_exit(&self, exit: &ObservedContainerExit) -> Result<(), AppError>;
 }
 
 /// Why the worker must stop supervising
@@ -330,6 +386,35 @@ where
             Ok(saved) => saved,
             Err(error) => return self.lost(format!("read saved container id: {error}")),
         };
+        match self.ledger.observed_exit() {
+            Ok(Some(observed))
+                if saved
+                    .as_ref()
+                    .is_none_or(|saved_id| *saved_id == observed.container_id) =>
+            {
+                if saved.is_none()
+                    && let Err(error) = self.ledger.save_container(&observed.container_id)
+                {
+                    tracing::warn!(task = %self.task, "save container id from observed exit: {error}");
+                }
+                self.note(&format!(
+                    "adopting container {} with persisted exit code {}",
+                    observed.container_id, observed.exit_code
+                ));
+                return self
+                    .confirm_removed(
+                        &observed.container_id,
+                        observed.exit_code,
+                        observed.reason,
+                        true,
+                    )
+                    .await;
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(task = %self.task, "read observed container exit: {error}");
+            }
+        }
         let id = match saved.or_else(|| read_cidfile(cidfile)) {
             Some(id) => id,
             None => match self.find_own_container().await {
@@ -406,6 +491,17 @@ where
             let found = match self.observe(id).await {
                 Ok(ContainerProbe::Present(found)) => found,
                 Ok(ContainerProbe::Absent) => {
+                    if let Ok(Some(observed)) = self.ledger.observed_exit()
+                        && observed.container_id == *id
+                    {
+                        return ContainerRunEnd::Finished {
+                            reason: observed.reason,
+                            evidence: ContainerExitEvidence::Confirmed {
+                                container_id: observed.container_id,
+                                exit_code: observed.exit_code,
+                            },
+                        };
+                    }
                     return self.lost(format!(
                         "container {id} no longer exists and its exit code is unknown"
                     ));
@@ -615,20 +711,58 @@ where
         }
     }
 
-    /// Remove an exited container and confirm that its ID is absent
+    /// Persist the observed exit before removing the container, then confirm
+    /// that its ID is absent
     async fn finish(
         &mut self,
         id: &ContainerId,
         exit_code: i32,
         reason: ExitReason,
     ) -> ContainerRunEnd {
+        let observed = ObservedContainerExit {
+            container_id: id.clone(),
+            exit_code,
+            reason: reason.clone(),
+        };
+        if let Err(error) = self.ledger.save_observed_exit(&observed) {
+            // keep the stopped container in Docker if the exit could not be
+            // persisted first, so a crash before SQLite commit never loses it
+            self.note(&format!(
+                "could not persist observed exit for container {id} (code {exit_code}): {error}"
+            ));
+            return ContainerRunEnd::Finished {
+                reason,
+                evidence: ContainerExitEvidence::Unconfirmed,
+            };
+        }
+        self.confirm_removed(id, exit_code, reason, false).await
+    }
+
+    /// Remove an exited container (if still present) and confirm that its ID is absent
+    async fn confirm_removed(
+        &mut self,
+        id: &ContainerId,
+        exit_code: i32,
+        reason: ExitReason,
+        resuming_adoption: bool,
+    ) -> ContainerRunEnd {
         let deadline = Instant::now() + self.timing.unavailable_budget;
+        let mut need_probe_first = resuming_adoption;
+        let mut observed_recorded = false;
         let gap = loop {
-            if let Err(EngineError::Unavailable(message)) = self.engine.remove(id).await {
+            if !need_probe_first
+                && let Err(EngineError::Unavailable(message)) = self.engine.remove(id).await
+            {
                 self.note(&format!("docker rm {id} failed: {message}"));
             }
             match self.engine.probe_id(id).await {
                 Ok(ContainerProbe::Absent) => {
+                    if resuming_adoption
+                        && !observed_recorded
+                        && let Err(error) = self.ledger.record_observed()
+                    {
+                        tracing::warn!(task = %self.task, "record container observation: {error}");
+                    }
                     return ContainerRunEnd::Finished {
                         reason,
                         evidence: ContainerExitEvidence::Confirmed {
@@ -639,14 +773,38 @@ where
                 }
                 // something started the exact container again after it exited
                 Ok(ContainerProbe::Present(found)) if found.status.is_live() => {
+                    if resuming_adoption
+                        && !observed_recorded
+                        && let Err(error) = self.ledger.record_observed()
+                    {
+                        tracing::warn!(task = %self.task, "record container observation: {error}");
+                    }
                     break format!("container {id} started again after it exited with {exit_code}");
                 }
-                Ok(ContainerProbe::Present(_)) | Err(_) if Instant::now() >= deadline => {
+                Ok(ContainerProbe::Present(_)) => {
+                    if resuming_adoption && !observed_recorded {
+                        observed_recorded = true;
+                        if let Err(error) = self.ledger.record_observed() {
+                            tracing::warn!(task = %self.task, "record container observation: {error}");
+                        }
+                    }
+                    if need_probe_first {
+                        need_probe_first = false;
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        break format!(
+                            "container {id} exited with {exit_code}, but its removal is not confirmed"
+                        );
+                    }
+                    time::sleep(self.timing.poll).await;
+                }
+                Err(_) if Instant::now() >= deadline => {
                     break format!(
                         "container {id} exited with {exit_code}, but its removal is not confirmed"
                     );
                 }
-                Ok(ContainerProbe::Present(_)) | Err(_) => time::sleep(self.timing.poll).await,
+                Err(_) => time::sleep(self.timing.poll).await,
             }
         };
         self.note(&gap);

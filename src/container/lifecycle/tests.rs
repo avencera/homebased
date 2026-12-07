@@ -11,7 +11,7 @@ use tokio::sync::{Notify, mpsc};
 use super::{
     ContainerEngine, ContainerLedger, ContainerObservation, ContainerProbe, ContainerRun,
     ContainerRunEnd, ContainerStatus, ContainerTiming, EngineError, Interrupt, Interrupts,
-    LogFollower,
+    LogFollower, ObservedContainerExit,
 };
 use crate::container::docker::container_name;
 use crate::domain::{ContainerExitEvidence, ContainerId, ExitReason, TaskId};
@@ -282,9 +282,11 @@ impl ContainerEngine for FakeDocker {
 #[derive(Default)]
 struct FakeLedger {
     saved: Mutex<Option<ContainerId>>,
+    observed_exit: Mutex<Option<ObservedContainerExit>>,
     started: AtomicBool,
     observed: AtomicBool,
     refuse_save: bool,
+    refuse_save_observed_exit: bool,
     calls: Calls,
 }
 
@@ -322,6 +324,25 @@ impl ContainerLedger for FakeLedger {
 
     fn record_observed(&self) -> Result<(), AppError> {
         self.observed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn observed_exit(&self) -> Result<Option<ObservedContainerExit>, AppError> {
+        Ok(self.observed_exit.lock().unwrap().clone())
+    }
+
+    fn save_observed_exit(&self, exit: &ObservedContainerExit) -> Result<(), AppError> {
+        self.calls.lock().unwrap().push(format!(
+            "save_exit {} {}",
+            &exit.container_id.as_str()[..2],
+            exit.exit_code
+        ));
+        if self.refuse_save_observed_exit {
+            return Err(AppError::Internal {
+                message: "disk is full".into(),
+            });
+        }
+        *self.observed_exit.lock().unwrap() = Some(exit.clone());
         Ok(())
     }
 }
@@ -512,6 +533,7 @@ async fn normal_exit_saves_the_id_before_start_and_confirms_removal() {
             format!("save {short}"),
             format!("start {short}"),
             format!("logs {short}"),
+            format!("save_exit {short} 0"),
             format!("rm {short}"),
         ]
     );
@@ -1003,4 +1025,121 @@ async fn container_exit_after_stop_stays_cancelled() {
         let end = run.cancel(&id, None).await;
         assert_eq!(end, confirmed(ExitReason::Cancelled, &id, code));
     }
+}
+
+#[tokio::test]
+async fn observed_exit_persisted_before_removal_survives_crash_after_remove() {
+    for code in [0, 42] {
+        let mut harness = Harness::new();
+        let id = ContainerId::parse(&format!("{:02x}", (code + 1) as u8).repeat(32)).unwrap();
+        // simulate worker 1 saving the container id, persisting observed exit,
+        // removing the container from Docker, and dying before writing exit.json
+        *harness.ledger.saved.lock().unwrap() = Some(id.clone());
+        *harness.ledger.observed_exit.lock().unwrap() = Some(ObservedContainerExit {
+            container_id: id.clone(),
+            exit_code: code,
+            reason: ExitReason::Exit { code },
+        });
+
+        let end = harness.adopt().await;
+
+        assert_eq!(end, confirmed(ExitReason::Exit { code }, &id, code));
+        assert!(harness.ledger.observed.load(Ordering::SeqCst));
+        assert!(
+            !harness.calls().iter().any(|call| call.starts_with("rm")),
+            "already-removed container should confirm via probe without spurious rm"
+        );
+    }
+}
+
+#[tokio::test]
+async fn observed_exit_adoption_removes_container_when_crash_preceded_remove() {
+    let mut harness = Harness::new();
+    let id = harness.docker.add(
+        &harness.name(),
+        ContainerStatus::Exited { exit_code: 7 },
+        harness.label(),
+    );
+    *harness.ledger.saved.lock().unwrap() = Some(id.clone());
+    *harness.ledger.observed_exit.lock().unwrap() = Some(ObservedContainerExit {
+        container_id: id.clone(),
+        exit_code: 7,
+        reason: ExitReason::Exit { code: 7 },
+    });
+
+    let end = harness.adopt().await;
+
+    assert_eq!(end, confirmed(ExitReason::Exit { code: 7 }, &id, 7));
+    assert_eq!(harness.docker.status(&id), None);
+    assert!(harness.ledger.observed.load(Ordering::SeqCst));
+    assert!(
+        harness
+            .calls()
+            .contains(&format!("rm {}", &id.as_str()[..2]))
+    );
+}
+
+#[tokio::test]
+async fn observed_exit_adoption_preserves_exit_code_when_docker_is_down() {
+    let mut harness = Harness::new();
+    let id = ContainerId::parse(&"cd".repeat(32)).unwrap();
+    *harness.ledger.saved.lock().unwrap() = Some(id.clone());
+    *harness.ledger.observed_exit.lock().unwrap() = Some(ObservedContainerExit {
+        container_id: id,
+        exit_code: 0,
+        reason: ExitReason::Exit { code: 0 },
+    });
+    harness.docker.state().down = true;
+
+    let end = harness.adopt().await;
+
+    assert_eq!(
+        end,
+        ContainerRunEnd::Finished {
+            reason: ExitReason::Exit { code: 0 },
+            evidence: ContainerExitEvidence::Unconfirmed,
+        }
+    );
+}
+
+#[tokio::test]
+async fn failed_observed_exit_persistence_leaves_container_unremoved() {
+    let mut harness = Harness::new();
+    harness.ledger.refuse_save_observed_exit = true;
+    harness.exit_later(ContainerStatus::Exited { exit_code: 0 });
+
+    let end = harness.launch().await;
+
+    let id = saved(&harness);
+    assert_eq!(
+        end,
+        ContainerRunEnd::Finished {
+            reason: ExitReason::Exit { code: 0 },
+            evidence: ContainerExitEvidence::Unconfirmed,
+        }
+    );
+    assert_eq!(
+        harness.docker.status(&id),
+        Some(ContainerStatus::Exited { exit_code: 0 }),
+        "container must not be removed when observed exit persistence fails"
+    );
+    assert!(!harness.calls().iter().any(|call| call.starts_with("rm")));
+}
+
+#[test]
+fn observed_exit_file_roundtrips_and_ignores_corrupt_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(super::OBSERVED_EXIT_FILE);
+    assert_eq!(super::read_observed_exit(&path).unwrap(), None);
+
+    let observed = ObservedContainerExit {
+        container_id: ContainerId::parse(&"ef".repeat(32)).unwrap(),
+        exit_code: 0,
+        reason: ExitReason::Exit { code: 0 },
+    };
+    super::write_observed_exit(&path, &observed).unwrap();
+    assert_eq!(super::read_observed_exit(&path).unwrap(), Some(observed));
+
+    std::fs::write(&path, "{ corrupt").unwrap();
+    assert_eq!(super::read_observed_exit(&path).unwrap(), None);
 }

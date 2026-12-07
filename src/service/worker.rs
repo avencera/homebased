@@ -7,8 +7,10 @@
 //! the readiness timeout and any `--max` lifetime, stops the group when asked,
 //! and records how the service ended exactly once
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
@@ -17,7 +19,7 @@ use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::unistd::Pid;
 use regex::Regex;
@@ -50,15 +52,50 @@ const STOP_FALLBACK_POLL: Duration = Duration::from_secs(5);
 /// How long one port probe may take
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Chunk size read per iteration when scanning output for a readiness line
+const LINE_SCAN_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes buffered for one unterminated output line during readiness scanning
+const LINE_SCAN_MAX_PARTIAL_BYTES: usize = 1024 * 1024;
+
+/// Create the service directory and take its exclusive `runner.lock`
+///
+/// Acquiring the lock before inserting the service row ensures a live row never
+/// exists without a lock holder: an in-flight start holds the lock until
+/// [`spawn_with_lock`] hands it to the worker across `exec`, while a daemon crash
+/// or cancelled start releases it immediately for startup recovery
+pub fn acquire_lock(home: &Home, id: ServiceId) -> Result<File, AppError> {
+    let paths = home.service_paths(id);
+    std::fs::create_dir_all(&paths.dir)?;
+    home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking)
+}
+
 /// Spawn the `service-run` worker of `id` with the caller's environment
 ///
 /// The environment goes to the worker process and from there to the
 /// service; it is never written to disk. The worker inherits the service's
 /// lock, taken here before the spawn, so the service is never unwatched
 pub fn spawn(home: &Home, id: ServiceId, env: &BTreeMap<String, String>) -> Result<u32, AppError> {
+    let lock = acquire_lock(home, id)?;
+    let pid = spawn_with_lock(home, id, env, &lock)?;
+    // the worker inherited the open file description, so closing the parent fd
+    // keeps runner.lock held for the worker's lifetime
+    drop(lock);
+    Ok(pid)
+}
+
+/// Spawn the `service-run` worker of `id`, inheriting a `runner.lock` already
+/// acquired with [`acquire_lock`]
+///
+/// The caller must drop `lock` after `Ok(pid)` so only the worker holds the
+/// lock, and may keep `lock` held across cleanup if `Err` is returned
+pub fn spawn_with_lock(
+    home: &Home,
+    id: ServiceId,
+    env: &BTreeMap<String, String>,
+    lock: &File,
+) -> Result<u32, AppError> {
     let paths = home.service_paths(id);
-    std::fs::create_dir_all(&paths.dir)?;
-    let lock = home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking)?;
     let fd = lock.as_raw_fd();
     let worker_stderr = match OpenOptions::new()
         .create(true)
@@ -98,8 +135,6 @@ pub fn spawn(home: &Home, id: ServiceId, env: &BTreeMap<String, String>) -> Resu
         let pid = child.id().ok_or_else(|| AppError::Internal {
             message: "spawned service-run exited before pid was read".into(),
         })?;
-        // the worker holds the same open file description, so the lock stays held
-        drop(lock);
         handle.spawn(async move {
             // reap on Tokio's SIGCHLD driver instead of a dedicated OS thread
             if let Err(err) = child.wait().await {
@@ -113,7 +148,6 @@ pub fn spawn(home: &Home, id: ServiceId, env: &BTreeMap<String, String>) -> Resu
         message: format!("spawn service-run: {err}"),
     })?;
     let pid = child.id();
-    drop(lock);
     std::thread::spawn(move || {
         let mut child = child;
         if let Err(err) = child.wait() {
@@ -238,29 +272,49 @@ async fn supervise(
     stop_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut stop_check: Option<tokio::task::JoinHandle<bool>> = None;
 
-    // phase 1: poll readiness every 250ms only until the service is ready
+    // phase 1: poll readiness every 250ms until readiness is both observed and
+    // durably persisted in SQLite; once observed, retries persist without re-probing
+    let mut readiness = ReadinessPhase::Probing;
     let mut ready_tick = time::interval(READY_TICK);
     ready_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let early_stop = loop {
+        let deadline = matches!(readiness, ReadinessPhase::Probing).then_some(ready_deadline);
         tokio::select! {
             status = child.wait() => {
                 let exit = runner::status_to_reason(status).ok();
                 // the leader is gone, but what it started may still hold the port
                 runner::cleanup_process_group(pgid).await;
+                if let ReadinessPhase::ObservedPendingPersist { at } = readiness
+                    && record_ready(store, service.id, at).await
+                {
+                    return ending(ServiceEnd::Exited, exit, None);
+                }
                 return ending(ServiceEnd::NotReady, exit, Some("exited before it was ready".into()));
             }
             _ = sigterm.recv() => break Some(Stop::Signalled),
             () = sleep_deadline(max_deadline) => break Some(Stop::MaxElapsed),
-            () = time::sleep_until(ready_deadline) => {
-                if probe.ready().await {
-                    record_ready(store, service.id).await;
+            () = sleep_deadline(deadline) => {
+                if advance_readiness(
+                    &mut readiness,
+                    || probe.ready(),
+                    |at| record_ready(store, service.id, at),
+                )
+                .await
+                {
                     break None;
                 }
-                break Some(Stop::NotReady);
+                if matches!(readiness, ReadinessPhase::Probing) {
+                    break Some(Stop::NotReady);
+                }
             }
             _ = ready_tick.tick() => {
-                if probe.ready().await {
-                    record_ready(store, service.id).await;
+                if advance_readiness(
+                    &mut readiness,
+                    || probe.ready(),
+                    |at| record_ready(store, service.id, at),
+                )
+                .await
+                {
                     break None;
                 }
             }
@@ -328,6 +382,56 @@ async fn supervise(
     }
 }
 
+/// Readiness observation and SQLite persistence state for one service worker
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadinessPhase {
+    /// Probing the service until readiness is observed or `ready_deadline` passes
+    Probing,
+    /// Readiness was observed at `at`, retrying `ready_at` persistence without re-probing
+    ObservedPendingPersist { at: DateTime<Utc> },
+    /// `ready_at` has been durably persisted in SQLite
+    Persisted,
+}
+
+/// Advance the readiness state machine once, returning `true` only after SQLite
+/// confirms `ready_at` persistence
+async fn advance_readiness<ProbeFn, ProbeFut, PersistFn, PersistFut>(
+    phase: &mut ReadinessPhase,
+    probe: ProbeFn,
+    persist: PersistFn,
+) -> bool
+where
+    ProbeFn: FnOnce() -> ProbeFut,
+    ProbeFut: Future<Output = bool>,
+    PersistFn: FnOnce(DateTime<Utc>) -> PersistFut,
+    PersistFut: Future<Output = bool>,
+{
+    match *phase {
+        ReadinessPhase::Persisted => true,
+        ReadinessPhase::Probing => {
+            if !probe().await {
+                return false;
+            }
+            let at = Utc::now();
+            if persist(at).await {
+                *phase = ReadinessPhase::Persisted;
+                true
+            } else {
+                *phase = ReadinessPhase::ObservedPendingPersist { at };
+                false
+            }
+        }
+        ReadinessPhase::ObservedPendingPersist { at } => {
+            if persist(at).await {
+                *phase = ReadinessPhase::Persisted;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 async fn sleep_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(at) => time::sleep_until(at).await,
@@ -335,15 +439,20 @@ async fn sleep_deadline(deadline: Option<Instant>) {
     }
 }
 
-async fn record_ready(store: &Arc<Mutex<Store>>, id: ServiceId) {
+async fn record_ready(store: &Arc<Mutex<Store>>, id: ServiceId, at: DateTime<Utc>) -> bool {
     let store = store.clone();
-    let now = Utc::now();
-    match tokio::task::spawn_blocking(move || runner::lock_store(&store).set_service_ready(id, now))
+    match tokio::task::spawn_blocking(move || runner::lock_store(&store).set_service_ready(id, at))
         .await
     {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => warn!(%id, "record service ready: {err}"),
-        Err(err) => warn!(%id, "record service ready task: {err}"),
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            warn!(%id, "record service ready: {err}");
+            false
+        }
+        Err(err) => {
+            warn!(%id, "record service ready task: {err}");
+            false
+        }
     }
 }
 
@@ -422,12 +531,10 @@ impl Probe {
             Readiness::Spawned => Self::Spawned(started),
             Readiness::Port { port } => Self::Port(*port),
             // validated at start; an invalid pattern never matches
-            Readiness::Line { pattern } => Self::Line(LineScan {
-                path: output.to_path_buf(),
-                pattern: Regex::new(pattern).ok(),
-                offset: 0,
-                partial: String::new(),
-            }),
+            Readiness::Line { pattern } => Self::Line(LineScan::new(
+                output.to_path_buf(),
+                Regex::new(pattern).ok(),
+            )),
         }
     }
 
@@ -443,15 +550,51 @@ impl Probe {
     }
 }
 
-/// Reads the output log from where it last stopped and matches each line
+/// Bounded buffering state for an unterminated output line
+enum PartialLine {
+    /// Accumulating bytes of the current line up to `max_partial_bytes`
+    Buffering(Vec<u8>),
+    /// Current line exceeded `max_partial_bytes`; discard remaining bytes until `\n`
+    DiscardingUntilNewline,
+}
+
+/// Reads the output log in bounded chunks from where it last stopped and
+/// matches each line without O(n^2) front-draining or unbounded buffering
 struct LineScan {
     path: PathBuf,
     pattern: Option<Regex>,
     offset: u64,
-    partial: String,
+    partial: PartialLine,
+    chunk_bytes: usize,
+    max_partial_bytes: usize,
 }
 
 impl LineScan {
+    fn new(path: PathBuf, pattern: Option<Regex>) -> Self {
+        Self::with_limits(
+            path,
+            pattern,
+            LINE_SCAN_CHUNK_BYTES,
+            LINE_SCAN_MAX_PARTIAL_BYTES,
+        )
+    }
+
+    fn with_limits(
+        path: PathBuf,
+        pattern: Option<Regex>,
+        chunk_bytes: usize,
+        max_partial_bytes: usize,
+    ) -> Self {
+        Self {
+            path,
+            pattern,
+            offset: 0,
+            partial: PartialLine::Buffering(Vec::new()),
+            chunk_bytes: chunk_bytes.max(1),
+            max_partial_bytes: max_partial_bytes.max(1),
+        }
+    }
+
     /// Whether a line written since the last call matches
     fn matched(&mut self) -> io::Result<bool> {
         let Some(pattern) = &self.pattern else {
@@ -462,25 +605,109 @@ impl LineScan {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
         };
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut bytes = Vec::new();
-        self.offset += file.read_to_end(&mut bytes)? as u64;
-        self.partial.push_str(&String::from_utf8_lossy(&bytes));
-
-        let mut found = false;
-        while let Some(end) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=end).collect();
-            let line = line.trim_end_matches(['\n', '\r']);
-            found |= pattern.is_match(&strip_ansi(line));
+        let file_len = file.metadata()?.len();
+        if file_len < self.offset {
+            self.offset = 0;
+            self.partial = PartialLine::Buffering(Vec::new());
+        }
+        if file_len > self.offset {
+            file.seek(SeekFrom::Start(self.offset))?;
+            let mut remaining = file_len - self.offset;
+            let mut chunk = vec![0_u8; self.chunk_bytes];
+            while remaining > 0 {
+                let to_read = usize::try_from(remaining)
+                    .unwrap_or(self.chunk_bytes)
+                    .min(self.chunk_bytes);
+                let read_len = file.read(&mut chunk[..to_read])?;
+                if read_len == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(read_len as u64);
+                let mut cursor = 0;
+                while cursor < read_len {
+                    let slice = &chunk[cursor..read_len];
+                    match slice.iter().position(|&byte| byte == b'\n') {
+                        Some(rel_nl) => {
+                            let segment = &slice[..rel_nl];
+                            cursor += rel_nl + 1;
+                            match &mut self.partial {
+                                PartialLine::Buffering(pending) => {
+                                    let matched = if pending.is_empty() {
+                                        let capped =
+                                            &segment[..segment.len().min(self.max_partial_bytes)];
+                                        line_matches(pattern, capped)
+                                    } else {
+                                        let room =
+                                            self.max_partial_bytes.saturating_sub(pending.len());
+                                        pending
+                                            .extend_from_slice(&segment[..segment.len().min(room)]);
+                                        let matched = line_matches(pattern, pending);
+                                        pending.clear();
+                                        matched
+                                    };
+                                    if matched {
+                                        self.offset += cursor as u64;
+                                        return Ok(true);
+                                    }
+                                }
+                                PartialLine::DiscardingUntilNewline => {
+                                    self.partial = PartialLine::Buffering(Vec::new());
+                                }
+                            }
+                        }
+                        None => {
+                            let segment = slice;
+                            cursor = read_len;
+                            match &mut self.partial {
+                                PartialLine::Buffering(pending) => {
+                                    if pending.len().saturating_add(segment.len())
+                                        <= self.max_partial_bytes
+                                    {
+                                        pending.extend_from_slice(segment);
+                                    } else {
+                                        // match the bounded prefix once before dropping the rest
+                                        // of an oversized unterminated line
+                                        let room =
+                                            self.max_partial_bytes.saturating_sub(pending.len());
+                                        pending.extend_from_slice(&segment[..room]);
+                                        let matched = line_matches(pattern, pending);
+                                        self.partial = PartialLine::DiscardingUntilNewline;
+                                        if matched {
+                                            self.offset += cursor as u64;
+                                            return Ok(true);
+                                        }
+                                    }
+                                }
+                                PartialLine::DiscardingUntilNewline => {}
+                            }
+                        }
+                    }
+                }
+                self.offset += read_len as u64;
+            }
         }
         // a prompt such as `Ready >` may never end its line
-        Ok(found || pattern.is_match(&strip_ansi(&self.partial)))
+        Ok(match &self.partial {
+            PartialLine::Buffering(pending) if !pending.is_empty() => {
+                line_matches(pattern, pending)
+            }
+            PartialLine::Buffering(_) | PartialLine::DiscardingUntilNewline => false,
+        })
     }
+}
+
+fn line_matches(pattern: &Regex, bytes: &[u8]) -> bool {
+    let trimmed = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let text = String::from_utf8_lossy(trimmed);
+    pattern.is_match(&strip_ansi(&text))
 }
 
 /// `text` without terminal color and cursor sequences, which dev servers
 /// print around the words a ready pattern names
-fn strip_ansi(text: &str) -> String {
+fn strip_ansi(text: &str) -> Cow<'_, str> {
+    if !text.contains('\u{1b}') {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -499,7 +726,7 @@ fn strip_ansi(text: &str) -> String {
             }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -510,12 +737,10 @@ mod tests {
     fn a_ready_line_matches_through_color_and_across_partial_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("output.log");
-        let mut scan = LineScan {
-            path: path.clone(),
-            pattern: Regex::new(r"^Ready on http://localhost:\d+$").ok(),
-            offset: 0,
-            partial: String::new(),
-        };
+        let mut scan = LineScan::new(
+            path.clone(),
+            Regex::new(r"^Ready on http://localhost:\d+$").ok(),
+        );
         assert!(!scan.matched().unwrap(), "no log yet");
 
         append(&path, "building...\n\u{1b}[32mReady on http://loc").unwrap();
@@ -525,5 +750,147 @@ mod tests {
         // the matched line is consumed, so later output alone does not match
         append(&path, "request served\n").unwrap();
         assert!(!scan.matched().unwrap());
+    }
+
+    #[tokio::test]
+    async fn advance_readiness_retries_failed_persist_without_reprobing() {
+        let mut phase = ReadinessPhase::Probing;
+        let mut probe_calls = 0_usize;
+        let mut persist_calls = 0_usize;
+        let mut persisted_timestamps = Vec::new();
+
+        // tick 1: not ready yet
+        let done = advance_readiness(
+            &mut phase,
+            || {
+                probe_calls += 1;
+                async { false }
+            },
+            |at| {
+                persist_calls += 1;
+                persisted_timestamps.push(at);
+                async { true }
+            },
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(phase, ReadinessPhase::Probing);
+        assert_eq!(probe_calls, 1);
+        assert_eq!(persist_calls, 0);
+
+        // tick 2: readiness observed, but SQLite write fails -> ObservedPendingPersist
+        let done = advance_readiness(
+            &mut phase,
+            || {
+                probe_calls += 1;
+                async { true }
+            },
+            |at| {
+                persist_calls += 1;
+                persisted_timestamps.push(at);
+                async { false }
+            },
+        )
+        .await;
+        assert!(!done);
+        let observed_at = match phase {
+            ReadinessPhase::ObservedPendingPersist { at } => at,
+            other => panic!("expected ObservedPendingPersist, got {other:?}"),
+        };
+        assert_eq!(probe_calls, 2);
+        assert_eq!(persist_calls, 1);
+
+        // tick 3: retries DB write WITHOUT calling probe again; fails again
+        let done = advance_readiness(
+            &mut phase,
+            || {
+                probe_calls += 1;
+                async { panic!("probe must not be called once readiness is observed") }
+            },
+            |at| {
+                persist_calls += 1;
+                persisted_timestamps.push(at);
+                async { false }
+            },
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(
+            phase,
+            ReadinessPhase::ObservedPendingPersist { at: observed_at }
+        );
+        assert_eq!(probe_calls, 2);
+        assert_eq!(persist_calls, 2);
+
+        // tick 4: retries DB write WITHOUT calling probe again; succeeds
+        let done = advance_readiness(
+            &mut phase,
+            || {
+                probe_calls += 1;
+                async { panic!("probe must not be called once readiness is observed") }
+            },
+            |at| {
+                persist_calls += 1;
+                persisted_timestamps.push(at);
+                async { true }
+            },
+        )
+        .await;
+        assert!(done);
+        assert_eq!(phase, ReadinessPhase::Persisted);
+        assert_eq!(probe_calls, 2);
+        assert_eq!(persist_calls, 3);
+        assert_eq!(persisted_timestamps, vec![observed_at; 3]);
+    }
+
+    #[test]
+    fn line_scan_bounds_huge_unterminated_output_and_matches_later_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.log");
+        let mut scan = LineScan::with_limits(
+            path.clone(),
+            Regex::new(r"^Ready on http://localhost:\d+$").ok(),
+            4 * 1024,
+            16 * 1024,
+        );
+
+        // write 256 KiB of unterminated progress output (16x the partial cap)
+        let huge = ".".repeat(256 * 1024);
+        append(&path, &huge).unwrap();
+        assert!(!scan.matched().unwrap());
+        assert!(
+            matches!(scan.partial, PartialLine::DiscardingUntilNewline),
+            "oversized unterminated line must drop its buffer instead of growing unbounded"
+        );
+
+        // more unterminated output stays in discarding mode
+        append(&path, &".".repeat(32 * 1024)).unwrap();
+        assert!(!scan.matched().unwrap());
+        assert!(matches!(scan.partial, PartialLine::DiscardingUntilNewline));
+
+        // once the oversized line terminates, the next line matches normally
+        append(&path, "\nReady on http://localhost:9000\n").unwrap();
+        assert!(scan.matched().unwrap());
+        assert!(!scan.matched().unwrap());
+
+        // default 1 MiB cap handles > 2 MiB unterminated line without unbounded buffering
+        let big_path = dir.path().join("big.log");
+        let mut default_scan =
+            LineScan::new(big_path.clone(), Regex::new(r"^Server listening$").ok());
+        let over_two_mib = vec![b'x'; 2 * 1024 * 1024 + 4096];
+        std::fs::write(&big_path, &over_two_mib).unwrap();
+        assert!(!default_scan.matched().unwrap());
+        assert!(matches!(
+            default_scan.partial,
+            PartialLine::DiscardingUntilNewline
+        ));
+        append(&big_path, "\nServer listening\n").unwrap();
+        assert!(default_scan.matched().unwrap());
+
+        // unterminated prompt still matches without trailing newline
+        let prompt_path = dir.path().join("prompt.log");
+        let mut prompt_scan = LineScan::new(prompt_path.clone(), Regex::new(r"^Ready >$").ok());
+        append(&prompt_path, "Ready >").unwrap();
+        assert!(prompt_scan.matched().unwrap());
     }
 }
