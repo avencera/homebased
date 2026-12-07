@@ -67,13 +67,6 @@ pub(super) async fn run(state: AppState) {
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        // one read of T3's latest commit, which every scan below shares
-        let t3_state = std::sync::Arc::clone(&state.t3_state);
-        if let Err(error) =
-            tokio::task::spawn_blocking(move || drop(t3_state.view(Freshness::Latest))).await
-        {
-            warn!("T3 state refresh join: {error}");
-        }
         // before the idle compactions, so no compaction adds a run ahead of a
         // child's settle, and before the watches, so a child it settles ends
         // its watch this scan
@@ -82,7 +75,9 @@ pub(super) async fn run(state: AppState) {
             Ok(sources) => {
                 let log = log.clone();
                 let scanned = tokio::task::spawn_blocking(move || {
-                    match LocalIndex::load(sources, Utc::now(), Freshness::Recent) {
+                    // after the child scan, whose settles a compaction must
+                    // not undo by reopening a child
+                    match LocalIndex::load(sources, Utc::now(), Freshness::Latest) {
                         Ok(index) => scan(&index, attempts, &log),
                         Err(error) => {
                             warn!("idle compaction scan cannot read T3 threads: {error}");
@@ -98,7 +93,8 @@ pub(super) async fn run(state: AppState) {
             }
             Err(error) => warn!("idle compaction scan: {error}"),
         }
-        // after the idle compactions, so a watch reads a size they already changed
+        // after the idle compactions, so a watch reads a size they already
+        // changed, and from the T3 snapshot they just read
         watch_scan::scan(&state, &mut watches, Utc::now()).await;
         service_api::scan(&state, &mut owners).await;
     }

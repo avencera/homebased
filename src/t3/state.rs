@@ -544,6 +544,7 @@ macro_rules! thread_sql {
                                       = 'settled', 0)
                         ELSE 0 END,
                     CASE WHEN json_valid(t.payload_json)
+                          AND json_type(t.payload_json, '$.lineage.parentThreadId') = 'text'
                         THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
                     CASE WHEN json_valid(t.payload_json)
                         THEN COALESCE(json_extract(t.payload_json,
@@ -1237,6 +1238,30 @@ mod tests {
         );
         let snapshot = assert_matches_full_read(&state, &userdata);
         assert!(!snapshot.thread(PARENT).unwrap().settled);
+    }
+
+    #[test]
+    fn a_malformed_thread_hides_only_its_own_fields() {
+        let home = TempDir::new().unwrap();
+        let userdata = userdata(&home);
+        let fixture = V2State::create(&state_path(&userdata))
+            .thread(PARENT, "Parent", false)
+            .native("claudeAgent", SESSION, PARENT)
+            .thread(CHILD, "Child", false);
+        fixture.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET payload_json = '{\"lineage\":{\"parentThreadId\":42}}',
+                 deleted_at = '2026-10-04T00:00:00.000Z'
+             WHERE thread_id = ?1",
+            [CHILD],
+        );
+        let state = T3State::install_with(&userdata, Duration::ZERO, Duration::from_secs(3600));
+        let snapshot = ready(state.view(Freshness::Latest));
+        assert_eq!(
+            snapshot.find_thread(ProviderThread::Claude(SESSION.parse().unwrap())),
+            Some(PARENT)
+        );
+        assert_eq!(state.tables().unwrap().threads[CHILD].parent, None);
     }
 
     #[test]

@@ -132,8 +132,8 @@ pub struct AppState {
     /// Standing services config.toml declared when the daemon started
     pub(crate) standing: standing::StandingServices,
     /// This machine's T3 state, which every read of it in the daemon shares
-    /// while this lives
-    pub(crate) t3_state: std::sync::Arc<crate::t3::T3State>,
+    /// while this holds it; reads find it by path, so nothing reads the field
+    _t3_state: std::sync::Arc<crate::t3::T3State>,
 }
 
 /// Per-key locks this daemon holds while it resolves or sends one saved route
@@ -274,7 +274,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
         fleet_link: link.clone(),
         temporary: temporary::Member::new(config.temporary.is_some()),
         standing: standing::StandingServices::new(&config.services),
-        t3_state: crate::t3::T3State::install(&crate::t3::T3Env::from_env().userdata()),
+        _t3_state: crate::t3::T3State::install(&crate::t3::T3Env::from_env().userdata()),
     };
     let sender = tokio::spawn(event_sender::run(
         state.store.clone(),
