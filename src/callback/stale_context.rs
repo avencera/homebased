@@ -38,7 +38,7 @@ use std::path::Path;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 
-use super::claude_inbox::transcript_path;
+use super::session_files::{Missing, claude_transcript, read_cached};
 use crate::domain::ThreadId;
 use crate::t3::{NextSession, ProviderThread, T3Env, TurnStart, next_session};
 
@@ -214,13 +214,15 @@ impl ContextUse {
     /// Whether the Claude session `thread` has a transcript under `home`, with
     /// or without a request
     pub(crate) fn claude_transcript_exists(home: &Path, thread: ThreadId) -> bool {
-        transcript_path(&home.join(".claude/projects"), thread).is_some()
+        claude_transcript(&home.join(".claude/projects"), thread, Missing::Recent).is_some()
     }
 
     /// Read the Claude session `thread` from its transcript under `home`
     pub(crate) fn read_claude(home: &Path, thread: ThreadId) -> Option<Self> {
-        let path = transcript_path(&home.join(".claude/projects"), thread)?;
-        last_in_tail(&path, Self::from_tail).map(|(found, _)| found)
+        let path = claude_transcript(&home.join(".claude/projects"), thread, Missing::Recent)?;
+        read_cached(&path, "claude context", |path| {
+            last_in_tail(path, Self::from_tail).map(|(found, _)| found)
+        })
     }
 
     /// [`Self::read_claude`], with the last compaction looked up as far back
@@ -229,9 +231,11 @@ impl ContextUse {
     /// The tail read for the last request is often far shorter than the turns
     /// since a compaction, which T3 runs in the same session
     pub(crate) fn read_claude_with_compaction(home: &Path, thread: ThreadId) -> Option<Self> {
-        let path = transcript_path(&home.join(".claude/projects"), thread)?;
-        let found = last_in_tail(&path, Self::from_tail)?;
-        Some(look_back(&path, found, last_boundary))
+        let path = claude_transcript(&home.join(".claude/projects"), thread, Missing::Recent)?;
+        read_cached(&path, "claude context and compaction", |path| {
+            let found = last_in_tail(path, Self::from_tail)?;
+            Some(look_back(path, found, last_boundary))
+        })
     }
 
     /// How a T3 thread takes a message for this session at `now`

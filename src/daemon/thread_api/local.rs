@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 
@@ -17,8 +17,7 @@ use crate::domain::ThreadId;
 use crate::machine::MachineId;
 use crate::store::{OwedTarget, WorkerThread};
 use crate::t3::{
-    ProviderThread, T3Env, T3Thread, completion_wakes_due, environment_id, owning_thread,
-    thread_index,
+    Freshness, ProviderThread, T3Env, T3Snapshot, T3Thread, environment_id, thread_index,
 };
 use crate::thread_ref::{
     ACTIVE_WITHOUT_T3, Caller, Provider, ThreadContext, ThreadHost, ThreadRef, ThreadState, t3_link,
@@ -49,9 +48,7 @@ pub(crate) struct LocalSources {
 pub(crate) struct LocalIndex {
     sources: LocalSources,
     environment: Option<String>,
-    t3: Vec<T3Thread>,
-    /// T3 threads here that T3 is due to wake with a delegated task's report
-    delegate_wakes: HashSet<String>,
+    t3: Arc<T3Snapshot>,
     /// T3 threads here whose earlier session homebased work still owes
     /// events, as for a thread imported with a session it no longer runs
     owed_earlier: HashSet<String>,
@@ -72,17 +69,22 @@ enum Found {
 }
 
 impl LocalIndex {
-    /// Read T3's thread index once
+    /// Read T3's thread index once, as fresh as `freshness` asks
     ///
     /// # Errors
     ///
     /// When T3's state exists but cannot be read now. Without its threads a
     /// lookup would report T3 threads as gone, which ends their watches
-    pub(crate) fn load(sources: LocalSources, now: DateTime<Utc>) -> Result<Self, String> {
-        let t3 = thread_index(&sources.env)?;
+    pub(crate) fn load(
+        sources: LocalSources,
+        now: DateTime<Utc>,
+        freshness: Freshness,
+    ) -> Result<Self, String> {
+        let t3 = thread_index(&sources.env, freshness)?;
         // a session a T3 thread runs now is matched directly, so only the
         // few others need a lookup of the thread that owns them
         let current: HashSet<ThreadId> = t3
+            .threads()
             .iter()
             .filter_map(|thread| thread.session.map(ProviderThread::id))
             .collect();
@@ -90,24 +92,24 @@ impl LocalIndex {
             .waiting
             .iter()
             .filter(|session| !current.contains(session))
-            .filter_map(|session| owning_thread(&sources.env, *session))
+            .filter_map(|session| t3.owning_thread(*session).map(str::to_owned))
             .collect();
         let sleeping = sources
             .sleeping
             .iter()
             .filter_map(|session| {
                 let current = t3
+                    .threads()
                     .iter()
                     .find(|thread| thread.session.map(ProviderThread::id) == Some(*session));
                 match current {
                     Some(thread) => Some(thread.id.clone()),
-                    None => owning_thread(&sources.env, *session),
+                    None => t3.owning_thread(*session).map(str::to_owned),
                 }
             })
             .collect();
         Ok(Self {
             environment: environment_id(&sources.env),
-            delegate_wakes: completion_wakes_due(&sources.env),
             owed_earlier,
             sleeping,
             sources,
@@ -185,14 +187,14 @@ impl LocalIndex {
                     return Vec::new();
                 }
                 let decoded = percent_decode(thread);
-                for (index, t3) in self.t3.iter().enumerate() {
+                for (index, t3) in self.t3.threads().iter().enumerate() {
                     if t3.id == *thread || decoded.as_deref() == Some(t3.id.as_str()) {
                         add(Found::T3(index));
                     }
                 }
             }
             ThreadRef::Id(id) => {
-                for (index, t3) in self.t3.iter().enumerate() {
+                for (index, t3) in self.t3.threads().iter().enumerate() {
                     if t3.id == *id {
                         add(Found::T3(index));
                     }
@@ -200,7 +202,7 @@ impl LocalIndex {
                 if let Some(uuid) = reference.uuid() {
                     let session = ThreadId(uuid);
                     let mut owned = false;
-                    for (index, t3) in self.t3.iter().enumerate() {
+                    for (index, t3) in self.t3.threads().iter().enumerate() {
                         if t3.session.map(ProviderThread::id) == Some(session) {
                             owned = true;
                             add(Found::T3(index));
@@ -233,7 +235,7 @@ impl LocalIndex {
                     let session_prefix = prefix.to_ascii_lowercase();
                     let session_prefix = session_prefix.as_str();
                     let mut owned = HashSet::new();
-                    for (index, t3) in self.t3.iter().enumerate() {
+                    for (index, t3) in self.t3.threads().iter().enumerate() {
                         let session = t3.session.map(ProviderThread::id);
                         owned.extend(session);
                         let session_matches =
@@ -288,6 +290,7 @@ impl LocalIndex {
         }
         let session = caller.session?;
         self.t3
+            .threads()
             .iter()
             .find(|t3| t3.session.map(ProviderThread::id) == Some(session))
             .map(|t3| t3.id.clone())
@@ -304,6 +307,7 @@ impl LocalIndex {
     pub(crate) fn children(&self, parent: &str, live: bool) -> Vec<ThreadContext> {
         let delegates = self
             .t3
+            .threads()
             .iter()
             .enumerate()
             .filter(|(_, t3)| t3.delegate && t3.parent.as_deref() == Some(parent))
@@ -318,6 +322,7 @@ impl LocalIndex {
             })
             .filter_map(|link| {
                 self.t3
+                    .threads()
                     .iter()
                     .position(|t3| t3.id == link.lineage.child.t3_thread)
             });
@@ -348,7 +353,7 @@ impl LocalIndex {
     /// The T3 thread here that runs as `caller`, if T3 has it
     pub(crate) fn caller_t3_here(&self, caller: &Caller) -> Option<&T3Thread> {
         let id = self.caller_t3(caller)?;
-        self.t3.iter().find(|t3| t3.id == id)
+        self.t3.thread(&id)
     }
 
     /// What keeps the T3 thread `t3` here from reporting to its parent, as
@@ -369,14 +374,13 @@ impl LocalIndex {
         for target in owed {
             let owed_here = *ours.entry(target.thread).or_insert_with(|| {
                 current == Some(target.thread)
-                    || owning_thread(&self.sources.env, target.thread).as_deref()
-                        == Some(t3.id.as_str())
+                    || self.t3.owning_thread(target.thread) == Some(t3.id.as_str())
             });
             if owed_here && !open.contains(&target.work) {
                 open.push(target.work.clone());
             }
         }
-        if self.delegate_wakes.contains(&t3.id) {
+        if self.t3.wakes_due().contains(&t3.id) {
             open.push(OpenWork::Subagent);
         }
 
@@ -400,6 +404,7 @@ impl LocalIndex {
             return false;
         }
         self.t3
+            .threads()
             .iter()
             .find(|t3| t3.id == link.lineage.child.t3_thread)
             .is_none_or(|t3| t3.archived || (t3.settled && !t3.running))
@@ -423,13 +428,13 @@ impl LocalIndex {
     /// The session T3 runs the thread in now counts too, since tasks submitted
     /// after a provider switch call back to that one
     pub(crate) fn wake_owed(&self, session: ThreadId, t3: Option<&str>) -> bool {
-        let current = t3.and_then(|id| self.t3.iter().find(|thread| thread.id == id)?.session);
+        let current = t3.and_then(|id| self.t3.thread(id)?.session);
         let owed_events = std::iter::once(session)
             .chain(current.map(ProviderThread::id))
             .any(|session| self.sources.waiting.contains(&session));
         owed_events
             || t3.is_some_and(|t3| {
-                self.delegate_wakes.contains(t3) || !self.open_children(t3).is_empty()
+                self.t3.wakes_due().contains(t3) || !self.open_children(t3).is_empty()
             })
     }
 
@@ -457,7 +462,7 @@ impl LocalIndex {
         // on its delegates or children is not idle
         let waiting = session.is_some_and(|id| self.sources.waiting.contains(&id))
             || self.owed_earlier.contains(&t3.id)
-            || self.delegate_wakes.contains(&t3.id)
+            || self.t3.wakes_due().contains(&t3.id)
             || !self.open_children(&t3.id).is_empty();
         if t3.archived {
             ThreadState::Archived
@@ -485,6 +490,7 @@ impl LocalIndex {
     /// lower size of a thread a sleep holds work for
     pub(crate) fn idle_compaction_due(&self) -> Vec<(ProviderThread, ContextUse)> {
         self.t3
+            .threads()
             .iter()
             .filter(|t3| match self.t3_state(t3) {
                 ThreadState::Waiting => true,
@@ -513,7 +519,10 @@ impl LocalIndex {
 
     fn context(&self, found: Found) -> ThreadContext {
         let (t3, session) = match found {
-            Found::T3(index) => (Some(&self.t3[index]), self.t3[index].session),
+            Found::T3(index) => (
+                Some(&self.t3.threads()[index]),
+                self.t3.threads()[index].session,
+            ),
             Found::Session(session) => (None, Some(session)),
         };
         let usage = session.and_then(|session| match session {
@@ -643,8 +652,8 @@ mod tests {
     use crate::domain::{TaskId, ThreadId};
     use crate::machine::MachineId;
     use crate::store::WorkerThread;
-    use crate::t3::T3Env;
     use crate::t3::test_support::V2State;
+    use crate::t3::{Freshness, T3Env};
     use crate::thread_ref::{Caller, Provider, ThreadContext, ThreadHost, ThreadRef, ThreadState};
 
     const A: &str = "0199aaaa-1111-7000-8000-000000000001";
@@ -750,7 +759,7 @@ mod tests {
             WORKER,
             &[token_count(Utc::now() - TimeDelta::hours(1), 5_000, 0)],
         );
-        LocalIndex::load(sources(home), Utc::now()).unwrap()
+        LocalIndex::load(sources(home), Utc::now(), Freshness::Latest).unwrap()
     }
 
     fn sources(home: &Path) -> LocalSources {
@@ -815,7 +824,7 @@ mod tests {
             running: true,
             provider: crate::thread_ref::Provider::Codex,
         });
-        let index = LocalIndex::load(sources, Utc::now()).unwrap();
+        let index = LocalIndex::load(sources, Utc::now(), Freshness::Latest).unwrap();
         assert_eq!(found(&index, A, false), t3(A, ThreadState::Running));
     }
 
@@ -982,7 +991,7 @@ mod tests {
             .into_iter()
             .map(|session| session.parse().unwrap())
             .collect();
-        let index = LocalIndex::load(sources, Utc::now()).unwrap();
+        let index = LocalIndex::load(sources, Utc::now(), Freshness::Latest).unwrap();
 
         let all: HashSet<(String, ThreadState, bool)> = index
             .children(A, false)
@@ -1015,7 +1024,7 @@ mod tests {
         let owed = |waiting: &[&str]| {
             let mut sources = sources(home);
             sources.waiting = waiting.iter().map(|id| id.parse().unwrap()).collect();
-            let index = LocalIndex::load(sources, Utc::now()).unwrap();
+            let index = LocalIndex::load(sources, Utc::now(), Freshness::Latest).unwrap();
             let owed = index.wake_owed(session, Some(A));
             // the wake shows in the root's own state too, so a stall watch
             // does not take a root waiting on a delegate for a stalled one
@@ -1080,7 +1089,7 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TABLE orchestration_v2_projection_subagents")
             .unwrap();
-        let index = LocalIndex::load(sources(home.path()), Utc::now()).unwrap();
+        let index = LocalIndex::load(sources(home.path()), Utc::now(), Freshness::Latest).unwrap();
         let live: HashSet<String> = index.children(A, true).iter().map(key).collect();
         assert!(live.contains(DONE), "{live:?}");
     }
@@ -1099,7 +1108,7 @@ mod tests {
                 [DONE],
             )
             .unwrap();
-        assert!(LocalIndex::load(sources(home.path()), Utc::now()).is_err());
+        assert!(LocalIndex::load(sources(home.path()), Utc::now(), Freshness::Latest).is_err());
     }
 
     #[test]
@@ -1112,7 +1121,7 @@ mod tests {
             .execute_batch("DROP TABLE orchestration_v2_projection_runs")
             .unwrap();
         // an empty index would report every T3 thread as deleted
-        assert!(LocalIndex::load(sources(home.path()), Utc::now()).is_err());
+        assert!(LocalIndex::load(sources(home.path()), Utc::now(), Freshness::Latest).is_err());
 
         // a schema without the provider-thread table fails the schema check itself
         std::fs::remove_file(state_path(home.path())).unwrap();
@@ -1121,11 +1130,11 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TABLE orchestration_v2_projection_provider_threads")
             .unwrap();
-        assert!(LocalIndex::load(sources(home.path()), Utc::now()).is_err());
+        assert!(LocalIndex::load(sources(home.path()), Utc::now(), Freshness::Latest).is_err());
 
         // without T3 at all, sessions outside it are still found
         std::fs::remove_file(state_path(home.path())).unwrap();
-        let index = LocalIndex::load(sources(home.path()), Utc::now()).unwrap();
+        let index = LocalIndex::load(sources(home.path()), Utc::now(), Freshness::Latest).unwrap();
         assert_eq!(found(&index, TERMINAL, false).len(), 1);
     }
 
@@ -1151,7 +1160,7 @@ mod tests {
         transcript(home, OLD, 5, 300_000);
         rollout(home, NEW, &[token_count(Utc::now(), 50_000, 0)]);
         transcript(home, PENDING_OLD, 5, 300_000);
-        let index = LocalIndex::load(sources(home), Utc::now()).unwrap();
+        let index = LocalIndex::load(sources(home), Utc::now(), Freshness::Latest).unwrap();
 
         let switched = index.find(&ThreadRef::parse(SWITCHED).unwrap(), false);
         assert_eq!(switched.len(), 1);
@@ -1188,7 +1197,7 @@ mod tests {
 
         let mut src = sources(home);
         src.waiting.insert(AG_CONV.parse().unwrap());
-        let index = LocalIndex::load(src, now).unwrap();
+        let index = LocalIndex::load(src, now, Freshness::Latest).unwrap();
 
         // lookup works by both T3 thread id and Antigravity conversation UUID
         let by_t3 = index.find(&ThreadRef::parse(T3_AG).unwrap(), false);
@@ -1261,7 +1270,7 @@ mod tests {
         .unwrap();
         drop(db);
 
-        let index = LocalIndex::load(sources(home), now).unwrap();
+        let index = LocalIndex::load(sources(home), now, Freshness::Latest).unwrap();
 
         // active session has no compaction of its own
         let active = index.find(&ThreadRef::parse(T3_AG).unwrap(), false);
@@ -1302,7 +1311,7 @@ mod tests {
                 .join(format!(".claude/projects/-work/{SESSION_B}.jsonl")),
         )
         .unwrap();
-        let index = LocalIndex::load(sources(home.path()), Utc::now()).unwrap();
+        let index = LocalIndex::load(sources(home.path()), Utc::now(), Freshness::Latest).unwrap();
         let gone = lookup(&index);
         assert_eq!(gone.session, Some(SESSION_B.parse().unwrap()));
         assert_eq!(gone.session_exists, Some(false));

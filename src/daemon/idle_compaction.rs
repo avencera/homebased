@@ -29,13 +29,13 @@ use super::thread_api::local_sources;
 use super::thread_api::watch_scan::{self, WatchMemory};
 use crate::callback::stale_context::ContextUse;
 use crate::domain::ThreadId;
-use crate::t3::{WakeOutcome, compact_thread};
+use crate::t3::{Freshness, WakeOutcome, compact_thread};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Seconds between scans instead of [`SCAN_INTERVAL`], so integration tests
 /// see several watch scans without waiting minutes
-const SCAN_SECS_ENV: &str = "HOMEBASED_TEST_SCAN_SECS";
+pub(crate) const SCAN_SECS_ENV: &str = "HOMEBASED_TEST_SCAN_SECS";
 
 /// Seconds a finished thread must stay quiet instead of
 /// [`watch_scan::QUIET_FINISHED`], for the same tests
@@ -67,6 +67,13 @@ pub(super) async fn run(state: AppState) {
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
+        // one read of T3's latest commit, which every scan below shares
+        let t3_state = std::sync::Arc::clone(&state.t3_state);
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || drop(t3_state.view(Freshness::Latest))).await
+        {
+            warn!("T3 state refresh join: {error}");
+        }
         // before the idle compactions, so no compaction adds a run ahead of a
         // child's settle, and before the watches, so a child it settles ends
         // its watch this scan
@@ -75,7 +82,7 @@ pub(super) async fn run(state: AppState) {
             Ok(sources) => {
                 let log = log.clone();
                 let scanned = tokio::task::spawn_blocking(move || {
-                    match LocalIndex::load(sources, Utc::now()) {
+                    match LocalIndex::load(sources, Utc::now(), Freshness::Recent) {
                         Ok(index) => scan(&index, attempts, &log),
                         Err(error) => {
                             warn!("idle compaction scan cannot read T3 threads: {error}");

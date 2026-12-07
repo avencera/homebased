@@ -56,6 +56,7 @@ use sha2::{Digest, Sha256};
 use uuid::{Builder, Uuid};
 
 use super::QUEUE_ATTEMPT_TIMEOUT;
+use super::session_files::{Missing, claude_transcript};
 use crate::domain::{ActiveTurn, ThreadId};
 
 /// Peer protocol version this sender speaks
@@ -142,7 +143,7 @@ impl ClaudeInbox {
     pub(crate) fn session_cwd(home: &Path, thread: ThreadId) -> Result<Option<PathBuf>, String> {
         let claude = home.join(".claude");
         let mut records = owning_records(&claude.join("sessions"), thread)?;
-        let transcript = transcript_path(&claude.join("projects"), thread);
+        let transcript = claude_transcript(&claude.join("projects"), thread, Missing::Probe);
         if transcript.is_none() && !records.iter().any(|record| process_alive(record.pid)) {
             return Ok(None);
         }
@@ -246,18 +247,11 @@ fn owning_records(sessions: &Path, thread: ThreadId) -> Result<Vec<SessionRecord
         .collect())
 }
 
-/// Claude Code keeps each session transcript at `projects/<cwd key>/<id>.jsonl`
+/// Claude Code keeps each session transcript at `projects/<cwd key>/<id>.jsonl`;
+/// a delivery may follow the session's start closely, so a missing one is
+/// looked for again
 fn has_transcript(projects: &Path, thread: ThreadId) -> bool {
-    transcript_path(projects, thread).is_some()
-}
-
-pub(super) fn transcript_path(projects: &Path, thread: ThreadId) -> Option<PathBuf> {
-    let entries = fs::read_dir(projects).ok()?;
-    let file = format!("{thread}.jsonl");
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path().join(&file))
-        .find(|path| path.is_file())
+    claude_transcript(projects, thread, Missing::Probe).is_some()
 }
 
 /// First absolute `cwd` field in the transcript prefix

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tungstenite::Message;
@@ -281,7 +281,8 @@ impl V2State {
                 provider_instance_id TEXT,
                 archived_at TEXT,
                 deleted_at TEXT,
-                payload_json TEXT NOT NULL DEFAULT '{}'
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              );
              CREATE TABLE projection_projects (
                 project_id TEXT PRIMARY KEY,
@@ -299,6 +300,25 @@ impl V2State {
                 driver TEXT,
                 provider_instance_id TEXT
              );
+             -- T3 moves a thread's `updated_at` with every write to it and its
+             -- provider threads, which a refresh of the shared snapshot relies on
+             CREATE TRIGGER thread_touched AFTER UPDATE ON orchestration_v2_projection_threads
+             WHEN NEW.updated_at IS OLD.updated_at BEGIN
+                UPDATE orchestration_v2_projection_threads
+                SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE rowid = NEW.rowid;
+             END;
+             CREATE TRIGGER provider_added AFTER INSERT
+             ON orchestration_v2_projection_provider_threads BEGIN
+                UPDATE orchestration_v2_projection_threads
+                SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE thread_id = NEW.thread_id;
+             END;
+             CREATE TRIGGER provider_changed AFTER UPDATE
+             ON orchestration_v2_projection_provider_threads BEGIN
+                UPDATE orchestration_v2_projection_threads
+                SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE thread_id IN (NEW.thread_id, OLD.thread_id);
+             END;
              CREATE TABLE orchestration_v2_projection_runs (
                 run_id TEXT PRIMARY KEY,
                 thread_id TEXT NOT NULL,
@@ -318,6 +338,11 @@ impl V2State {
         )
         .unwrap();
         Self(db)
+    }
+
+    /// Run `sql` on the state, for a change no builder makes
+    pub(crate) fn execute(&self, sql: &str, params: impl rusqlite::Params) {
+        self.0.execute(sql, params).unwrap();
     }
 
     pub(crate) fn thread(self, thread_id: &str, title: &str, archived: bool) -> Self {
@@ -632,6 +657,35 @@ pub(crate) fn add_task(
          );",
     )
     .unwrap();
+    // as T3 does, each write to a task moves its parent; a state without
+    // thread times, as some fixtures build, has nothing to move
+    let timed = db
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('orchestration_v2_projection_threads')
+             WHERE name = 'updated_at'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .unwrap()
+        .is_some();
+    if timed {
+        db.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS task_added AFTER INSERT
+             ON orchestration_v2_projection_subagents BEGIN
+                UPDATE orchestration_v2_projection_threads
+                SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE thread_id = NEW.thread_id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS task_changed AFTER UPDATE
+             ON orchestration_v2_projection_subagents BEGIN
+                UPDATE orchestration_v2_projection_threads
+                SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE thread_id = NEW.thread_id;
+             END;",
+        )
+        .unwrap();
+    }
     let completed_at = (status != "running").then_some(started_at);
     // the node payload names the parent only; the child is on the subagent row
     let node = json!({

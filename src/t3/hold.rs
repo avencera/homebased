@@ -20,19 +20,23 @@ use std::path::Path;
 use rusqlite::params;
 use serde_json::json;
 
+use super::state::with_db;
 use super::v2::dispatch;
-use super::{ApiFailure, deterministic_id, state_connection};
+use super::{ApiFailure, deterministic_id};
 
 /// Start of the placeholder message that marks a run as a homebased hold
 const HOLD_MARKER: &str = "Waiting on homebased";
 
-// placeholders that T3 has not ended; only `preparing` runs are ones it never started
-const LEFTOVER_SQL: &str = "
+// placeholders that T3 has not ended; only `preparing` runs are ones it never
+// started. The status list repeats the condition of T3's partial run recovery
+// index, so SQLite can search it rather than scan every run
+pub(super) const LEFTOVER_SQL: &str = "
     SELECT r.thread_id, r.run_id, r.ordinal, m.message_id
     FROM orchestration_v2_projection_runs r
     JOIN orchestration_v2_projection_messages m
       ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
     WHERE r.status = 'preparing'
+      AND r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
       AND substr(json_extract(m.payload_json, '$.text'), 1, length(?1)) = ?1
     ORDER BY r.thread_id, r.ordinal";
 
@@ -62,21 +66,22 @@ fn is_hold_message(thread: &str, ordinal: i64, message: &str) -> bool {
 
 /// Placeholder runs still waiting in T3's state database
 pub(super) fn leftover(state: &Path) -> Result<Vec<LeftoverHold>, String> {
-    let db = state_connection(state).map_err(|_| "T3 state cannot be read".to_string())?;
-    let mut statement = db
-        .prepare(LEFTOVER_SQL)
-        .map_err(|_| "T3 run query failed".to_string())?;
-    let candidates = statement
-        .query_map(params![HOLD_MARKER], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(|_| "T3 run query failed".to_string())?;
+    let candidates = with_db(state, |db| {
+        let mut statement = db
+            .prepare(LEFTOVER_SQL)
+            .map_err(|_| "T3 run query failed".to_string())?;
+        statement
+            .query_map(params![HOLD_MARKER], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(|_| "T3 run query failed".to_string())
+    })?;
     Ok(candidates
         .into_iter()
         .filter(|(thread, _, ordinal, message)| is_hold_message(thread, *ordinal, message))
