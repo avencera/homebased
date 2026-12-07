@@ -40,7 +40,7 @@ use crate::message::{
 };
 use crate::spec::NormalizedSpec;
 use crate::store::{
-    CancelResult, DataVersion, HeldCancel, IdentityError, LocalAdmission, OwedTarget, Store,
+    CancelResult, CommitWatch, HeldCancel, IdentityError, LocalAdmission, OwedTarget, Store,
     TaskPresentation, UnlaunchedTask,
 };
 use crate::submission::{
@@ -1134,12 +1134,13 @@ impl From<PathBuf> for StoreArgs {
 /// Longest a loop waiting on [`StoreChanges`] sleeps without a change
 ///
 /// Every commit wakes the loops, so this only bounds a wakeup that was missed
-pub(crate) const CHANGE_FALLBACK: Duration = Duration::from_secs(30);
+pub(crate) const CHANGE_FALLBACK: Duration = Duration::from_secs(60);
 
 /// How often the actor looks for commits other connections made
 ///
 /// A daemon message after such a commit finds it sooner: a task worker's exit
-/// releases its lock, and the task's watch then reads the task here
+/// releases its lock, and the task's watch then reads the task here. A look at
+/// an unchanged database is one `stat` of its WAL
 const FOREIGN_CHECK: Duration = Duration::from_secs(1);
 
 /// One loop's wakeup on committed store changes
@@ -1192,8 +1193,8 @@ pub(crate) struct StoreState {
     queue: Option<super::queue::QueueWake>,
     /// Loops waiting on [`StoreChanges`]; a dropped loop's entry goes at the next signal
     subscribers: Vec<Weak<Notify>>,
-    /// Other connections' commits as of the last check; `None` until one succeeds
-    seen: Option<DataVersion>,
+    /// Other connections' commits as of the last check
+    commits: CommitWatch,
 }
 
 impl StoreState {
@@ -1203,15 +1204,12 @@ impl StoreState {
     /// A read never signals, so a loop whose pass only reads goes back to sleep
     fn publish(&mut self, changes_before: u64) {
         let own = self.store.total_changes() != changes_before;
-        let foreign = match self.store.data_version() {
-            Ok(version) => self
-                .seen
-                .replace(version)
-                .is_some_and(|seen| seen != version),
+        let foreign = match self.commits.foreign_commit(&self.store) {
+            Ok(foreign) => foreign,
             // a check that keeps failing must not wake every loop on every
             // message, so the loops' fallback covers it
             Err(error) => {
-                tracing::warn!("store data version: {error}");
+                tracing::warn!("store commit check: {error}");
                 false
             }
         };
@@ -1256,14 +1254,14 @@ impl Actor for StoreActor {
         StoreArgs { path, clock }: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         let store = Store::open(&path)?.with_clock(clock);
-        let seen = store.data_version().ok();
+        let commits = CommitWatch::new(&store);
         // the interval ends with the actor, when its send fails
         myself.send_interval(FOREIGN_CHECK, || StoreMsg::CheckCommits);
         Ok(StoreState {
             store,
             queue: None,
             subscribers: Vec::new(),
-            seen,
+            commits,
         })
     }
 
