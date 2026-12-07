@@ -181,6 +181,11 @@ fn message_entry(facts: &RetentionFacts, id: Uuid, path: PathBuf) -> Option<Entr
         EntryState::Live {
             reason: LiveReason::Locked,
         }
+    } else if path.join("t3-pending").exists() {
+        // durable record of an uncertain T3 send; removing it would let a retry fall back and duplicate
+        EntryState::Live {
+            reason: LiveReason::UnsettledEvents,
+        }
     } else {
         match facts.messages.get(&id).copied() {
             Some(Standing::Live(reason)) => EntryState::Live { reason },

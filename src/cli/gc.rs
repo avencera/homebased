@@ -14,15 +14,20 @@ use crate::retention::{GcReport, OutputKind, T3Pass, T3Report};
 /// Largest pruned entries a human report lists
 const LISTED: usize = 15;
 
-/// Prune the output of finished tasks, jobs, service runs, and idle CI slot
-/// clones now, and delete idle T3 Code threads
+/// Prune the output of finished tasks, jobs, service runs, direct-message
+/// delivery directories, and idle CI slot clones now, rotate oversized
+/// append-only logs, prune old terminal database history, and delete idle T3
+/// Code threads
 ///
 /// The daemon also does this on `retention.interval`. Only output whose task,
-/// job, or service run has ended, whose events are settled, and that no
-/// waiting task, job, chain, or sleeping thread still needs is pruned. A
-/// pruned task keeps its row, events, and reports, and `task log` says when
-/// its output went. A pruned service run loses its row and log together, and
-/// each standing service keeps its newest 32 runs.
+/// job, service run, or message has ended, whose events are settled, and that
+/// no waiting task, job, chain, or sleeping thread still needs is pruned. A
+/// task whose output was pruned keeps its row, events, and reports until
+/// `retention.history_max_age` (90 days by default; `"off"` keeps rows
+/// indefinitely), while `task log` says when its output went. A pruned service
+/// run loses its row and log together, and each standing service keeps its
+/// newest 32 runs. Each applied pass also runs bounded incremental vacuum,
+/// passive WAL checkpoint, and `PRAGMA optimize`.
 ///
 /// T3 threads idle longer than `retention.t3.max_age` (7 days by default) are
 /// deleted through T3's own `thread.delete`, at most `retention.t3.batch_limit`

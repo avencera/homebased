@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use uuid::Uuid;
 
-pub(crate) use history::HistoryPruneReport;
+pub(crate) use history::{HistoryGuards, HistoryPruneReport};
 
 use super::{Store, fmt_time, parse_time};
 use crate::domain::ThreadId;
@@ -443,8 +443,14 @@ impl Store {
             return Ok(0);
         }
         let before = self.database_usage()?.0;
-        self.conn
-            .execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))?;
+        // SQLite yields one step per reclaimed page, so step until done rather than using execute_batch
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+        drop(rows);
+        drop(stmt);
         let after = self.database_usage()?.0;
         Ok(before.saturating_sub(after))
     }

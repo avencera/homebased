@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -1200,6 +1201,7 @@ pub(crate) enum StoreState {
     /// synchronous SQLite work never blocks Tokio async worker threads
     DedicatedThread {
         tx: Option<std::sync::mpsc::Sender<StoreMsg>>,
+        stopping: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     },
     /// Inline execution used only under simulated `Clock::Tokio` so paused-time
@@ -1209,8 +1211,9 @@ pub(crate) enum StoreState {
 
 impl Drop for StoreState {
     fn drop(&mut self) {
-        if let Self::DedicatedThread { tx, .. } = self {
-            // close the channel so the OS thread exits even if `post_stop` was skipped
+        if let Self::DedicatedThread { tx, stopping, .. } = self {
+            // signal stop before closing the channel so buffered requests are not executed
+            stopping.store(true, Ordering::Release);
             tx.take();
         }
     }
@@ -1277,6 +1280,7 @@ fn run_store_thread(
     path: PathBuf,
     clock: Clock,
     rx: std::sync::mpsc::Receiver<StoreMsg>,
+    stopping: Arc<AtomicBool>,
     ready: tokio::sync::oneshot::Sender<Result<(), AppError>>,
 ) {
     let store = match Store::open_daemon(&path) {
@@ -1298,9 +1302,15 @@ fn run_store_thread(
     };
     let mut next_foreign_check = std::time::Instant::now() + FOREIGN_CHECK;
     loop {
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
         let wait = next_foreign_check.saturating_duration_since(std::time::Instant::now());
         match rx.recv_timeout(wait) {
             Ok(message) => {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
                 // the periodic tick reads `data_version`, which no commit can slip past;
                 // between ticks, checking the WAL finds most commits sooner
                 let now = std::time::Instant::now();
@@ -1313,6 +1323,9 @@ fn run_store_thread(
                 worker.handle(message, look);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
                 let changes_before = worker.store.total_changes();
                 worker.publish(changes_before, Look::Version);
                 next_foreign_check = std::time::Instant::now() + FOREIGN_CHECK;
@@ -1345,13 +1358,16 @@ impl Actor for StoreActor {
             })));
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let thread_stopping = Arc::clone(&stopping);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("hb-store".into())
-            .spawn(move || run_store_thread(path, clock, rx, ready_tx))?;
+            .spawn(move || run_store_thread(path, clock, rx, thread_stopping, ready_tx))?;
         match ready_rx.await {
             Ok(Ok(())) => Ok(StoreState::DedicatedThread {
                 tx: Some(tx),
+                stopping,
                 thread: Some(thread),
             }),
             Ok(Err(error)) => {
@@ -1402,7 +1418,13 @@ impl Actor for StoreActor {
         _myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        if let StoreState::DedicatedThread { tx, thread } = state {
+        if let StoreState::DedicatedThread {
+            tx,
+            stopping,
+            thread,
+        } = state
+        {
+            stopping.store(true, Ordering::Release);
             tx.take();
             if let Some(thread) = thread.take() {
                 let _ = tokio::task::spawn_blocking(move || thread.join()).await;

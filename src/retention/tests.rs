@@ -1194,7 +1194,9 @@ fn history_pruning_deletes_old_terminal_rows_and_preserves_live_referenced_and_r
     assert!(exists("resource_jobs", "id", old_job));
 
     // DryRun counts eligible rows without deleting anything
-    let config = RetentionConfig::default();
+    let mut config = RetentionConfig::default();
+    config.tasks.keep_last = 0;
+    config.jobs.keep_last = 0;
     let dry = fixture.pass(&config, PassMode::DryRun);
     assert!(dry.database.history_pruned > 0);
     assert!(exists("tasks", "id", old_task));
@@ -1206,7 +1208,10 @@ fn history_pruning_deletes_old_terminal_rows_and_preserves_live_referenced_and_r
     // Apply prunes all old terminal rows cleanly and keeps all live/referenced/recent rows
     let applied = fixture.pass(&config, PassMode::Apply);
     assert!(applied.failures.is_empty(), "{:?}", applied.failures);
-    assert!(applied.database.history_pruned > 0);
+    assert_eq!(
+        dry.database.history_pruned, applied.database.history_pruned,
+        "dry-run history count must match applied deletions"
+    );
     assert!(applied.database.incremental_vacuum);
 
     // Old terminal rows and dependents are gone
@@ -1351,6 +1356,10 @@ fn messages_dirs_and_append_only_logs_are_pruned_and_rotated_safely() {
     let young_msg = Uuid::now_v7();
     write_dated(&msg_dir(young_msg).join("queue.log"), 4096, recent);
 
+    // 5b. Old message directory holding `t3-pending` (uncertain T3 send) -> kept live
+    let pending_t3_msg = Uuid::now_v7();
+    write_dated(&msg_dir(pending_t3_msg).join("t3-pending"), 64, old);
+
     // 6. Oversized callback-fallback.log and compactions.jsonl (>= 10 MiB)
     let fallback = fixture.home.fallback_log_path();
     let compaction = fixture.home.compaction_log_path();
@@ -1371,7 +1380,7 @@ fn messages_dirs_and_append_only_logs_are_pruned_and_rotated_safely() {
         .find(|k| k.kind == OutputKind::Message)
         .unwrap();
     assert_eq!(dry_msg.pruned, 2);
-    assert_eq!(dry_msg.kept_live, 2);
+    assert_eq!(dry_msg.kept_live, 3);
     assert_eq!(dry_msg.kept_young, 1);
     assert!(msg_dir(settled_old).exists());
     assert!(fallback.exists());
@@ -1384,6 +1393,7 @@ fn messages_dirs_and_append_only_logs_are_pruned_and_rotated_safely() {
     assert!(!msg_dir(unreferenced_old).exists());
     assert!(msg_dir(locked_msg).exists());
     assert!(msg_dir(waiting_msg).exists());
+    assert!(msg_dir(pending_t3_msg).exists());
     assert!(msg_dir(young_msg).exists());
 
     let fallback_rot = crate::daemon::compaction_log::rotated_path(&fallback);
@@ -1406,4 +1416,230 @@ fn messages_dirs_and_append_only_logs_are_pruned_and_rotated_safely() {
     assert!(compaction_rot.exists(), "fresh .1 backup stays");
 
     drop(lock);
+}
+
+#[test]
+fn history_retention_guards_remote_jobs_lineage_keep_last_clones_pagination_and_large_ttl() {
+    let fixture = Fixture::new();
+    let old = days_ago(120);
+    let old_s = stamp(old);
+    let thread = Uuid::now_v7();
+    let machine = Uuid::now_v7();
+
+    let exists = |table: &str, col: &str, id: Uuid| -> bool {
+        fixture
+            .conn
+            .query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {col} = ?1)"),
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    // 1. Accepted remote job route still owing a final event stays, and its `after` dependency stays
+    let remote_job_dep = fixture.ended_task(thread, old);
+    let _ = fs::remove_dir_all(fixture.task_dir(remote_job_dep));
+    let running_remote_job = Uuid::now_v7();
+    let remote_spec = crate::queue::spec::JobSpec::parse_value(&serde_json::json!({
+        "api_version": 1,
+        "thread": thread.to_string(),
+        "name": "remote-gpu",
+        "cwd": "/tmp",
+        "priority": "low",
+        "preempt": { "mode": "wait" },
+        "workload": { "type": "task", "command": ["/bin/true"] }
+    }))
+    .unwrap();
+    let remote_route = crate::queue::delivery::JobRoute {
+        job: crate::queue::JobId::from_uuid(running_remote_job),
+        origin: crate::machine::MachineId::from_uuid(machine),
+        authority: crate::machine::MachineId::from_uuid(machine),
+        thread: remote_spec.thread,
+        digest: remote_spec.digest().unwrap(),
+        spec: remote_spec,
+        callback: crate::submission::CallbackContext {
+            env: crate::domain::TaskEnv {
+                path: "/bin".into(),
+                home: "/tmp".into(),
+            },
+            cwd: "/tmp".into(),
+            codex: crate::submission::CallbackExecutable::available("/bin/true".into()),
+        },
+        target: None,
+        submission: crate::queue::delivery::JobSubmission::Accepted,
+        after: Some(
+            crate::dependency::Dependencies::new(vec![
+                crate::domain::TaskId(remote_job_dep).into(),
+            ])
+            .unwrap(),
+        ),
+        owes_final_event: true,
+        submitted_at: None,
+        placement: None,
+        rerun: None,
+        cancel_requested: false,
+    };
+    let remote_route_json = serde_json::to_string(&remote_route).unwrap();
+    fixture
+        .conn
+        .execute(
+            "INSERT INTO resource_job_routes (job_id, route_json, accepted_seq, settled_seq, created_at)
+             VALUES (?1, ?2, 0, 0, ?3)",
+            params![running_remote_job.to_string(), remote_route_json, old_s],
+        )
+        .unwrap();
+
+    // 2. Attached reported child-thread link keeps its link and latest report for follow-ups,
+    //    while pruning superseded older settled reports; detached link with unfinished report IS pruned
+    let attached_link = Uuid::now_v7();
+    let detached_link = Uuid::now_v7();
+    fixture
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO thread_lineage
+                 (id, parent_machine, parent_thread, child_machine, child_thread, report_message_id, created_at, detached_at)
+                 VALUES ('{attached_link}', '{machine}', 'p1', '{machine}', 'c1', '{}', '{old_s}', NULL),
+                        ('{detached_link}', '{machine}', 'p2', '{machine}', 'c2', '{}', '{old_s}', '{old_s}');
+             INSERT INTO thread_reports
+                 (link_id, seq, body, source_session, run_id, stage, created_at, sent_at, settled_at)
+                 VALUES ('{attached_link}', 0, 'first', '{thread}', 'run-0', 'settled', '{old_s}', '{old_s}', '{old_s}'),
+                        ('{attached_link}', 1, 'follow-up', '{thread}', 'run-1', 'settled', '{old_s}', '{old_s}', '{old_s}'),
+                        ('{detached_link}', 0, 'aborted', '{thread}', 'run-2', 'sending', '{old_s}', NULL, NULL);",
+            uuidv7_at(old, 100),
+            uuidv7_at(old, 101),
+        ))
+        .unwrap();
+
+    // 3. keep_last = 1 preserves BOTH disk dir and DB row for a thread's newest old task
+    let keep_thread = Uuid::now_v7();
+    let older_same_thread = fixture.ended_task(keep_thread, old);
+    let newest_same_thread = fixture.ended_task(keep_thread, old + chrono::Duration::hours(1));
+
+    // 4. CI slot clone with ci.max_age > history_max_age keeps its task row so clone stays tracked
+    let kept_clone = fixture
+        .checkouts()
+        .join("repo-0011223344556677")
+        .join("rust-keep");
+    write_dated(&kept_clone.join("Cargo.toml"), 128, days_ago(60));
+    let clone_task = fixture.task(Uuid::now_v7(), "succeeded", days_ago(60), &kept_clone);
+    let _ = fs::remove_dir_all(fixture.task_dir(clone_task));
+
+    // 5. 140 protected old tasks (> HISTORY_BATCH_SIZE = 128) must NOT starve 5 slightly newer eligible tasks
+    let dep_holder = Uuid::now_v7();
+    let mut protected_ids = Vec::new();
+    for i in 0..140_i64 {
+        let t = fixture.ended_task(Uuid::now_v7(), old - chrono::Duration::hours(200 - i));
+        let _ = fs::remove_dir_all(fixture.task_dir(t));
+        protected_ids.push(t);
+    }
+    let after_json = serde_json::to_string(&protected_ids).unwrap();
+    fixture
+        .conn
+        .execute(
+            "INSERT INTO origin_routes (request_id, task_id, route_json, after_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                Uuid::now_v7().to_string(),
+                dep_holder.to_string(),
+                format!("{{\"submission\":{{\"type\":\"held\",\"phase\":{{\"type\":\"waiting\"}}}},\"last_updated_at\":\"{old_s}\"}}"),
+                after_json,
+            ],
+        )
+        .unwrap();
+    let mut eligible_after_protected = Vec::new();
+    for i in 0..5_i64 {
+        let t = fixture.ended_task(Uuid::now_v7(), old + chrono::Duration::hours(10 + i));
+        let _ = fs::remove_dir_all(fixture.task_dir(t));
+        eligible_after_protected.push(t);
+    }
+
+    // Run pass with history_max_age = 30d, ci.max_age = 120d, tasks.keep_last = 1
+    let mut config = RetentionConfig {
+        history_max_age: Some(30 * DAY),
+        ..Default::default()
+    };
+    config.ci.max_age = 120 * DAY;
+    config.tasks.keep_last = 1;
+
+    let dry = fixture.pass(&config, PassMode::DryRun);
+    // verify DryRun takes no write lock on `homebased_v1.sqlite` (even while another connection holds BEGIN IMMEDIATE)
+    fixture.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let dry_while_locked = fixture.pass(&config, PassMode::DryRun);
+    fixture.conn.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        dry.database.history_pruned,
+        dry_while_locked.database.history_pruned
+    );
+    let applied = fixture.pass(&config, PassMode::Apply);
+    assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+    assert_eq!(dry.database.history_pruned, applied.database.history_pruned);
+
+    // Running remote job route + its `after` dependency stayed intact
+    assert!(exists("resource_job_routes", "job_id", running_remote_job));
+    assert!(exists("tasks", "id", remote_job_dep));
+
+    // Attached link kept its link and seq=1 report, while superseded seq=0 went
+    assert!(exists("thread_lineage", "id", attached_link));
+    let remaining_seqs: Vec<i64> = fixture
+        .conn
+        .prepare("SELECT seq FROM thread_reports WHERE link_id = ?1 ORDER BY seq")
+        .unwrap()
+        .query_map([attached_link.to_string()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(remaining_seqs, vec![1]);
+    // Detached link with unfinished report was pruned
+    assert!(!exists("thread_lineage", "id", detached_link));
+    assert!(!exists("thread_reports", "link_id", detached_link));
+
+    // keep_last preserved newest_same_thread's disk dir AND DB row; older_same_thread went
+    assert!(fixture.task_dir(newest_same_thread).exists());
+    assert!(exists("tasks", "id", newest_same_thread));
+    assert!(!fixture.task_dir(older_same_thread).exists());
+    assert!(!exists("tasks", "id", older_same_thread));
+
+    // Kept CI clone preserved its task row
+    assert!(kept_clone.exists());
+    assert!(exists("tasks", "id", clone_task));
+
+    // Pagination did not starve the 5 eligible tasks behind 140 protected tasks
+    for id in &protected_ids {
+        assert!(exists("tasks", "id", *id), "protected task {id} must stay");
+    }
+    for id in &eligible_after_protected {
+        assert!(
+            !exists("tasks", "id", *id),
+            "eligible task {id} must be pruned"
+        );
+    }
+
+    // Once the remote job gets a settled final event aged past history_max_age, both route and dep can prune
+    let final_ev = serde_json::json!({
+        "event": { "event": "JOB_SUCCEEDED", "at": old_s }
+    });
+    fixture
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO resource_job_inbox (job_id, seq, event_json)
+                 VALUES ('{running_remote_job}', 1, '{final_ev}');
+             UPDATE resource_job_routes SET accepted_seq = 1, settled_seq = 1
+                 WHERE job_id = '{running_remote_job}';"
+        ))
+        .unwrap();
+    let final_pass = fixture.pass(&config, PassMode::Apply);
+    assert!(final_pass.failures.is_empty(), "{:?}", final_pass.failures);
+    assert!(!exists("resource_job_routes", "job_id", running_remote_job));
+    assert!(!exists("tasks", "id", remote_job_dep));
+
+    // 6. Extreme history_max_age (100_000_000 days) must not panic in DryRun or Apply
+    let huge_ttl = RetentionConfig {
+        history_max_age: Some(Duration::from_secs(100_000_000 * 86_400)),
+        ..Default::default()
+    };
+    let huge_dry = fixture.pass(&huge_ttl, PassMode::DryRun);
+    assert_eq!(huge_dry.database.history_pruned, 0);
+    let huge_report = fixture.pass(&huge_ttl, PassMode::Apply);
+    assert_eq!(huge_report.database.history_pruned, 0);
 }

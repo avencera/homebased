@@ -1498,11 +1498,27 @@ fn auto_vacuum_incremental_upgrades_legacy_db_on_vacuum_and_reclaims_freed_pages
         .execute("DELETE FROM resource_operations", [])
         .unwrap();
     let (bytes_before_inc, free_before) = store.database_usage().unwrap();
-    assert!(free_before > 0, "deleting rows should leave free pages");
+    let page_size: u64 = store
+        .conn
+        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(
+        free_before >= 40 * page_size,
+        "expected at least 40 free pages, got {free_before} bytes"
+    );
 
-    let reclaimed = store.incremental_vacuum(1024).unwrap();
+    // requesting 32 pages must reclaim 32 pages in a single call, not just 1
+    let reclaimed_batch = store.incremental_vacuum(32).unwrap();
+    assert_eq!(reclaimed_batch, 32 * page_size);
+
+    let reclaimed_rest = store.incremental_vacuum(1024).unwrap();
     let (bytes_after_inc, free_after) = store.database_usage().unwrap();
-    assert!(reclaimed > 0, "incremental_vacuum must reclaim freed pages");
+    assert!(
+        reclaimed_rest > 0,
+        "remaining free pages should be reclaimed"
+    );
     assert!(bytes_after_inc < bytes_before_inc);
     assert!(bytes_after_inc < bytes_full);
     assert!(free_after < free_before);

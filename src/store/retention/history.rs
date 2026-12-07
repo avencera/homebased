@@ -2,7 +2,7 @@
 //!
 //! Each category runs in small `BEGIN IMMEDIATE` batches in strict foreign-key
 //! and logical-reference order:
-//! 1. `thread_lineage` + `thread_reports` (releases `report_message_id` refs)
+//! 1. `thread_lineage` + `thread_reports` (and superseded older `thread_reports`)
 //! 2. `thread_watches` + `thread_watch_events`
 //! 3. `task_chains` + `chain_runs` (atomic closed-chain cleanup before tasks)
 //! 4. `resource_jobs` + job child tables (releases `failed_run` FK to `tasks`)
@@ -13,16 +13,16 @@
 //! 9. `scheduled_messages`, `message_receipts`, `message_attempts`, `outbound_message_bindings`
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use uuid::{Uuid, Version};
 
-use super::{OPEN_CHAINS, TERMINAL_TASK, column, job_facts, job_route_facts, uuids_in};
+use super::{OPEN_CHAINS, TERMINAL_TASK, column, uuids_in};
 use crate::error::AppError;
 use crate::queue::delivery::{JobRoute, JobSubmission};
-use crate::store::identity::JOB_WAIT_LIMIT;
 use crate::store::schema::{
     OWED_JOB_ROUTE, OWED_ROUTE, PENDING_CANCELLATION_REQUEST, UNACKNOWLEDGED_JOB,
 };
@@ -34,6 +34,9 @@ const HISTORY_BATCH_SIZE: usize = 128;
 /// Maximum batches per category in one retention pass so large backlogs drain
 /// across passes without monopolizing the database
 const HISTORY_MAX_BATCHES: usize = 16;
+
+/// Maximum SQL pages scanned per batch while skipping Rust-filtered rows
+const MAX_SCAN_PAGES: usize = 32;
 
 /// Summary of one bounded history-pruning pass
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +54,28 @@ impl HistoryPruneReport {
     }
 }
 
+/// External facts from the disk and T3 halves of a retention pass that protect
+/// database rows from being pruned prematurely
+#[derive(Debug, Default)]
+pub(crate) struct HistoryGuards {
+    /// Task and job ids whose output directories were kept on disk (e.g. via
+    /// `keep_last`, `max_age > history_max_age`, or a failed removal)
+    pub(crate) kept_records: HashSet<Uuid>,
+    /// CI slot clone paths still kept on disk, whose newest task row must stay
+    /// so later passes can continue to date and prune each clone
+    pub(crate) kept_clones: Vec<PathBuf>,
+    /// Direct-message ids whose `messages/<id>` directory is still on disk
+    /// (young, locked, or holding `t3-pending`)
+    pub(crate) kept_messages: HashSet<Uuid>,
+    /// Local child-thread link ids whose child T3 thread is confirmed deleted
+    /// from local T3 state; attached reported links outside this set stay so
+    /// follow-up reports keep working
+    pub(crate) dead_local_child_links: HashSet<String>,
+    /// `(kind, id)` tombstones that an `Apply` pass would insert before
+    /// history pruning, so `--dry-run` counts the same `pruned_outputs` rows
+    pub(crate) planned_tombstones: HashSet<(&'static str, String)>,
+}
+
 /// Shared age cutoffs for one history-pruning pass
 struct Cutoffs {
     cutoff: DateTime<Utc>,
@@ -60,41 +85,42 @@ struct Cutoffs {
     /// Upper-bound canonical UUIDv7 string for `cutoff`, matching any UUIDv7
     /// created at or before `cutoff`
     v7_max: Option<String>,
-    /// Cutoff for accepted remote job routes that never received a final event
-    orphan_job_cutoff: DateTime<Utc>,
 }
 
 impl Cutoffs {
-    fn new(cutoff: DateTime<Utc>, now: DateTime<Utc>) -> Self {
+    fn new(cutoff: DateTime<Utc>) -> Self {
         Self {
             cutoff,
             sql: fmt_time(cutoff + TimeDelta::seconds(1)),
             v7_max: uuid_v7_max_at(cutoff),
-            orphan_job_cutoff: cutoff.min(now - JOB_WAIT_LIMIT),
         }
     }
 }
 
 /// One batch-pruning step returning `(deleted_rows, batch_was_full)`
-type BatchPruner = fn(&Connection, &Cutoffs, usize) -> Result<(usize, bool), AppError>;
+type BatchPruner =
+    fn(&Connection, &Cutoffs, &HistoryGuards, usize) -> Result<(usize, bool), AppError>;
 
 impl Store {
     /// Prune terminal, settled, unreferenced historical rows older than `cutoff`
     /// in bounded batches
     ///
     /// When `dry_run` is true, counts eligible rows inside a read transaction
-    /// without taking a write lock or deleting anything
+    /// without taking a write lock on the main database or deleting anything
     pub(crate) fn prune_history(
         &self,
         cutoff: DateTime<Utc>,
-        now: DateTime<Utc>,
+        guards: &HistoryGuards,
         dry_run: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<HistoryPruneReport, AppError> {
-        let cutoffs = Cutoffs::new(cutoff, now);
+        let cutoffs = Cutoffs::new(cutoff);
         if dry_run {
-            return self.plan_history_prune(&cutoffs, stop);
+            return self.plan_history_prune(&cutoffs, guards, stop);
         }
+
+        init_temp_tables(&self.conn)?;
+        clear_planned_tables(&self.conn)?;
 
         let mut report = HistoryPruneReport::default();
         let steps: [BatchPruner; 9] = [
@@ -118,7 +144,7 @@ impl Store {
                     break;
                 }
                 let (deleted, filled) =
-                    self.immediate(|| step(&self.conn, &cutoffs, HISTORY_BATCH_SIZE))?;
+                    self.immediate(|| step(&self.conn, &cutoffs, guards, HISTORY_BATCH_SIZE))?;
                 let hit_cap = filled && batch + 1 == HISTORY_MAX_BATCHES;
                 report.absorb(deleted, hit_cap);
                 if !filled {
@@ -132,46 +158,165 @@ impl Store {
     fn plan_history_prune(
         &self,
         cutoffs: &Cutoffs,
+        guards: &HistoryGuards,
         stop: &dyn Fn() -> bool,
     ) -> Result<HistoryPruneReport, AppError> {
+        // create private in-memory temp tables outside the main DB lock so
+        // dry-run never acquires a write lock on `homebased_v1.sqlite`
+        init_temp_tables(&self.conn)?;
         self.conn.execute_batch("BEGIN DEFERRED")?;
-        let planned = count_history_prune(&self.conn, cutoffs, stop);
+        let planned = count_history_prune(&self.conn, cutoffs, guards, stop);
         let end = if planned.is_ok() {
             "COMMIT"
         } else {
             "ROLLBACK"
         };
         self.conn.execute_batch(end)?;
+        clear_planned_tables(&self.conn)?;
         planned
     }
+}
+
+/// Private in-memory temp tables used to exclude protected IDs before SQL
+/// `LIMIT` and to track cascaded deletions accurately during `--dry-run`
+fn init_temp_tables(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _hb_prune_protected (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_prune_kept_messages (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_prune_dead_links (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_planned_lineage (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_planned_chains (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_planned_jobs (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_planned_tasks (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_planned_routes (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_planned_idents (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_planned_receipts (id TEXT PRIMARY KEY);",
+    )?;
+    Ok(())
+}
+
+fn clear_planned_tables(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "DELETE FROM _hb_planned_lineage;
+         DELETE FROM _hb_planned_chains;
+         DELETE FROM _hb_planned_jobs;
+         DELETE FROM _hb_planned_tasks;
+         DELETE FROM _hb_planned_routes;
+         DELETE FROM _hb_planned_idents;
+         DELETE FROM _hb_planned_receipts;",
+    )?;
+    Ok(())
+}
+
+/// Populate `_hb_prune_protected` with every task/job ID currently needed by
+/// live work or kept on disk, plus the latest task row per kept CI slot clone
+fn refresh_protected_table(conn: &Connection, guards: &HistoryGuards) -> Result<(), AppError> {
+    init_temp_tables(conn)?;
+    conn.execute("DELETE FROM _hb_prune_protected", [])?;
+    let mut protected = history_needed(conn)?;
+    protected.extend(guards.kept_records.iter().copied());
+
+    // protect the newest task referencing each kept CI clone so later passes
+    // can still find and date the clone until `ci.max_age` expires
+    if !guards.kept_clones.is_empty() {
+        let mut clone_stmt = conn.prepare(
+            "SELECT id FROM tasks
+             WHERE cwd = ?1 OR substr(cwd, 1, length(?1) + 1) = ?1 || '/'
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+        )?;
+        for clone in &guards.kept_clones {
+            let prefix = clone.to_string_lossy();
+            if let Ok(raw_id) =
+                clone_stmt.query_row([prefix.as_ref()], |row| row.get::<_, String>(0))
+                && let Ok(id) = Uuid::parse_str(&raw_id)
+            {
+                protected.insert(id);
+            }
+        }
+    }
+
+    let mut insert = conn.prepare("INSERT OR IGNORE INTO _hb_prune_protected (id) VALUES (?1)")?;
+    for id in protected {
+        insert.execute([id.to_string()])?;
+    }
+    Ok(())
+}
+
+fn refresh_message_and_link_guards(
+    conn: &Connection,
+    guards: &HistoryGuards,
+) -> Result<(), AppError> {
+    init_temp_tables(conn)?;
+    conn.execute("DELETE FROM _hb_prune_kept_messages", [])?;
+    let mut insert_msg =
+        conn.prepare("INSERT OR IGNORE INTO _hb_prune_kept_messages (id) VALUES (?1)")?;
+    for id in &guards.kept_messages {
+        insert_msg.execute([id.to_string()])?;
+    }
+
+    conn.execute("DELETE FROM _hb_prune_dead_links", [])?;
+    let mut insert_link =
+        conn.prepare("INSERT OR IGNORE INTO _hb_prune_dead_links (id) VALUES (?1)")?;
+    for id in &guards.dead_local_child_links {
+        insert_link.execute([id])?;
+    }
+    Ok(())
+}
+
+fn record_planned(conn: &Connection, table: &str, ids: &[String]) -> Result<(), AppError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let sql = format!("INSERT OR IGNORE INTO {table} (id) VALUES (?1)");
+    let mut stmt = conn.prepare(&sql)?;
+    for id in ids {
+        stmt.execute([id])?;
+    }
+    Ok(())
 }
 
 fn count_history_prune(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    guards: &HistoryGuards,
     stop: &dyn Fn() -> bool,
 ) -> Result<HistoryPruneReport, AppError> {
     let cap = HISTORY_BATCH_SIZE * HISTORY_MAX_BATCHES;
+    clear_planned_tables(conn)?;
+    refresh_protected_table(conn, guards)?;
+    refresh_message_and_link_guards(conn, guards)?;
     let mut report = HistoryPruneReport::default();
-    let needed = history_needed(conn)?;
 
+    // 1. thread_lineage + thread_reports (+ superseded reports on kept attached links)
     if !stop() {
         let ids = eligible_lineage_ids(conn, cutoffs, cap)?;
-        let count = ids.len() + count_child_rows(conn, "thread_reports", "link_id", &ids)?;
-        report.absorb(count, ids.len() >= cap);
+        record_planned(conn, "_hb_planned_lineage", &ids)?;
+        let superseded = eligible_superseded_thread_reports(conn, cutoffs, cap)?;
+        let count = ids.len()
+            + count_child_rows(conn, "thread_reports", "link_id", &ids)?
+            + superseded.len();
+        report.absorb(count, ids.len() >= cap || superseded.len() >= cap);
     }
+
+    // 2. thread_watches + thread_watch_events
     if !stop() {
         let ids = eligible_watch_ids(conn, cutoffs, cap)?;
         let count = ids.len() + count_child_rows(conn, "thread_watch_events", "watch_id", &ids)?;
         report.absorb(count, ids.len() >= cap);
     }
+
+    // 3. task_chains + chain_runs
     if !stop() {
-        let ids = eligible_chain_ids(conn, cutoffs, &needed, cap)?;
+        let ids = eligible_chain_ids(conn, cutoffs, cap)?;
+        record_planned(conn, "_hb_planned_chains", &ids)?;
         let count = ids.len() + count_child_rows(conn, "chain_runs", "chain_id", &ids)?;
         report.absorb(count, ids.len() >= cap);
     }
+
+    // 4. resource_jobs + job children
     if !stop() {
-        let ids = eligible_job_ids(conn, cutoffs, &needed, cap)?;
+        let ids = eligible_job_ids(conn, cutoffs, cap)?;
+        record_planned(conn, "_hb_planned_jobs", &ids)?;
         let mut count = ids.len();
         for (table, col) in [
             ("resource_job_events", "job_id"),
@@ -184,25 +329,40 @@ fn count_history_prune(
         ] {
             count += count_child_rows(conn, table, col, &ids)?;
         }
+        count += count_pruned_output_rows(conn, "job", &ids, &guards.planned_tombstones)?;
         report.absorb(count, ids.len() >= cap);
     }
+
+    // 5. resource_job_routes + resource_job_inbox
     if !stop() {
-        let ids = eligible_job_route_ids(conn, cutoffs, &needed, cap)?;
-        let count = ids.len() + count_child_rows(conn, "resource_job_inbox", "job_id", &ids)?;
+        let ids = eligible_job_route_ids(conn, cutoffs, cap)?;
+        let count = ids.len()
+            + count_child_rows(conn, "resource_job_inbox", "job_id", &ids)?
+            + count_pruned_output_rows_excluding_jobs(conn, &ids, &guards.planned_tombstones)?;
         report.absorb(count, ids.len() >= cap);
     }
+
+    // 6. resource_operations + orphaned queue timing/trip/timeout rows
     if !stop() {
         let ops = eligible_operation_ids(conn, cutoffs, cap)?;
-        report.absorb(ops.len(), ops.len() >= cap);
+        let timings = eligible_orphan_ci_timings(conn, cutoffs, cap)?;
+        let trips = eligible_orphan_lease_trips(conn, cutoffs, cap)?;
+        let timeouts = eligible_orphan_ci_timeouts(conn, cutoffs, cap)?;
+        let count = ops.len() + timings.len() + trips.len() + timeouts.len();
+        let hit =
+            ops.len() >= cap || timings.len() >= cap || trips.len() >= cap || timeouts.len() >= cap;
+        report.absorb(count, hit);
     }
+
+    // 7. tasks + task children
     if !stop() {
-        let ids = eligible_task_ids(conn, cutoffs, &needed, cap)?;
+        let ids = eligible_task_ids(conn, cutoffs, cap)?;
+        record_planned(conn, "_hb_planned_tasks", &ids)?;
         let mut count = ids.len();
         for (table, col) in [
             ("reports", "task_id"),
             ("task_containers", "task_id"),
             ("task_usage", "task_id"),
-            ("resource_gpu_idle_attempts", "task_id"),
             ("resource_run_history", "task_id"),
             ("executor_outbox", "task_id"),
             ("executor_event_cursors", "task_id"),
@@ -217,45 +377,82 @@ fn count_history_prune(
         ] {
             count += count_child_rows(conn, table, col, &ids)?;
         }
+        // exclude job-scoped child rows already counted under `_hb_planned_jobs`
+        count += count_task_rows_not_in_planned_jobs(conn, "resource_gpu_idle_attempts", &ids)?;
+        count += count_task_rows_not_in_planned_jobs(conn, "lease_idle_trips", &ids)?;
+        count += count_task_rows_not_in_planned_jobs(conn, "ci_run_timeouts", &ids)?;
+        count += count_pruned_output_rows(conn, "task", &ids, &guards.planned_tombstones)?;
         report.absorb(count, ids.len() >= cap);
     }
+
+    // 8. Remote-only / orphan task-keyed tables
     if !stop() {
-        let routes = eligible_orphan_origin_routes(conn, cutoffs, &needed, cap)?;
-        let idents = eligible_orphan_executor_identities(conn, cutoffs, &needed, cap)?;
+        let routes = eligible_orphan_origin_routes(conn, cutoffs, cap)?;
+        record_planned(conn, "_hb_planned_routes", &routes)?;
+        let idents = eligible_orphan_executor_identities(conn, cutoffs, cap)?;
+        record_planned(conn, "_hb_planned_idents", &idents)?;
+        let exec_rec = eligible_orphan_executor_receipts(conn, cutoffs, cap)?;
+        let orig_rec = eligible_orphan_origin_receipts(conn, cutoffs, cap)?;
         let cancels = eligible_orphan_cancellation_requests(conn, cutoffs, cap)?;
         let exec_cancels = eligible_settled_executor_cancellations(conn, cutoffs, cap)?;
-        let receipts_exec = eligible_orphan_executor_receipts(conn, cutoffs, cap)?;
-        let receipts_orig = eligible_orphan_origin_receipts(conn, cutoffs, cap)?;
         let tombstones = eligible_orphan_pruned_outputs(conn, cutoffs, cap)?;
+        let cursors = eligible_orphan_executor_meta(conn, "executor_event_cursors", cutoffs, cap)?;
+        let ev_routes = eligible_orphan_executor_meta(conn, "executor_event_routes", cutoffs, cap)?;
+
         let count = routes.len()
+            + count_child_rows(conn, "origin_inbox", "task_id", &routes)?
+            + count_child_rows(conn, "origin_event_receipts", "task_id", &routes)?
+            + count_child_rows(conn, "cancellation_requests", "task_id", &routes)?
+            + count_pruned_output_rows(conn, "task", &routes, &guards.planned_tombstones)?
             + idents.len()
+            + count_child_rows(conn, "executor_outbox", "task_id", &idents)?
+            + count_child_rows(conn, "executor_event_cursors", "task_id", &idents)?
+            + count_child_rows(conn, "executor_event_routes", "task_id", &idents)?
+            + count_child_rows(conn, "executor_event_receipts", "task_id", &idents)?
+            + count_child_rows(conn, "executor_cancellations", "task_id", &idents)?
+            + exec_rec.len()
+            + orig_rec.len()
             + cancels.len()
             + exec_cancels.len()
-            + receipts_exec.len()
-            + receipts_orig.len()
-            + tombstones.len();
+            + tombstones.len()
+            + cursors.len()
+            + ev_routes.len();
         let hit = routes.len() >= cap
             || idents.len() >= cap
+            || exec_rec.len() >= cap
+            || orig_rec.len() >= cap
             || cancels.len() >= cap
             || exec_cancels.len() >= cap
-            || receipts_exec.len() >= cap
-            || receipts_orig.len() >= cap
-            || tombstones.len() >= cap;
+            || tombstones.len() >= cap
+            || cursors.len() >= cap
+            || ev_routes.len() >= cap;
         report.absorb(count, hit);
     }
+
+    // 9. Messages
     if !stop() {
         let scheduled = eligible_scheduled_messages(conn, cutoffs, cap)?;
         let receipted = eligible_receipted_messages(conn, cutoffs, cap)?;
+        record_planned(conn, "_hb_planned_receipts", &receipted)?;
+        let receipt_attempts =
+            count_child_rows(conn, "message_attempts", "message_id", &receipted)?;
+        let receipt_bindings =
+            count_child_rows(conn, "outbound_message_bindings", "message_id", &receipted)?;
         let attempts = eligible_unreceipted_attempts(conn, cutoffs, cap)?;
         let bindings = eligible_outbound_bindings(conn, cutoffs, cap)?;
-        // each receipted message deletes both `message_receipts` and `message_attempts`
-        let count = scheduled.len() + receipted.len() * 2 + attempts.len() + bindings.len();
+        let count = scheduled.len()
+            + receipted.len()
+            + receipt_attempts
+            + receipt_bindings
+            + attempts.len()
+            + bindings.len();
         let hit = scheduled.len() >= cap
             || receipted.len() >= cap
             || attempts.len() >= cap
             || bindings.len() >= cap;
         report.absorb(count, hit);
     }
+
     Ok(report)
 }
 
@@ -278,15 +475,88 @@ fn count_child_rows(
     Ok(total)
 }
 
-/// Task and job UUIDs currently needed by live/open work (excluding unread
-/// Claude usage logs, which cannot keep 90-day-old history rows forever)
+fn count_task_rows_not_in_planned_jobs(
+    conn: &Connection,
+    table: &str,
+    ids: &[String],
+) -> Result<usize, AppError> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let sql = format!(
+        "SELECT COUNT(*) FROM {table}
+         WHERE task_id = ?1 AND job_id NOT IN (SELECT id FROM _hb_planned_jobs)"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut total = 0usize;
+    for id in ids {
+        let count: i64 = stmt.query_row([id], |row| row.get(0))?;
+        total += usize::try_from(count).unwrap_or(0);
+    }
+    Ok(total)
+}
+
+fn count_pruned_output_rows(
+    conn: &Connection,
+    kind: &'static str,
+    ids: &[String],
+    planned_tombstones: &HashSet<(&'static str, String)>,
+) -> Result<usize, AppError> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut stmt =
+        conn.prepare("SELECT COUNT(*) FROM pruned_outputs WHERE kind = ?1 AND id = ?2")?;
+    let mut total = 0usize;
+    for id in ids {
+        let count: i64 = stmt.query_row(params![kind, id], |row| row.get(0))?;
+        if count > 0 {
+            total += usize::try_from(count).unwrap_or(0);
+        } else if planned_tombstones.contains(&(kind, id.clone())) {
+            total += 1;
+        }
+    }
+    Ok(total)
+}
+
+fn count_pruned_output_rows_excluding_jobs(
+    conn: &Connection,
+    ids: &[String],
+    planned_tombstones: &HashSet<(&'static str, String)>,
+) -> Result<usize, AppError> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut in_planned =
+        conn.prepare("SELECT EXISTS (SELECT 1 FROM _hb_planned_jobs WHERE id = ?1)")?;
+    let mut stmt =
+        conn.prepare("SELECT COUNT(*) FROM pruned_outputs WHERE kind = 'job' AND id = ?1")?;
+    let mut total = 0usize;
+    for id in ids {
+        let already_counted: bool = in_planned.query_row([id], |row| row.get(0))?;
+        if already_counted {
+            continue;
+        }
+        let count: i64 = stmt.query_row([id], |row| row.get(0))?;
+        if count > 0 {
+            total += usize::try_from(count).unwrap_or(0);
+        } else if planned_tombstones.contains(&("job", id.clone())) {
+            total += 1;
+        }
+    }
+    Ok(total)
+}
+
+/// Task and job UUIDs currently needed by live/open work
+///
+/// Queries only open/live rows (never decoding historical completed job routes)
+/// and protects `after` dependencies of accepted remote jobs that have not yet
+/// received a settled final event, since releasing a pool machine can return
+/// those jobs to `Held` for a rerun
 fn history_needed(conn: &Connection) -> Result<HashSet<Uuid>, AppError> {
     let mut needed = HashSet::new();
 
-    let jobs = job_facts(conn)?;
-    let (_, route_after) = job_route_facts(conn, &jobs)?;
-    needed.extend(route_after);
-
+    // open task routes with `after`
     let mut stmt = conn.prepare(
         "SELECT after_json FROM origin_routes WHERE outcome IS NULL AND after_json IS NOT NULL",
     )?;
@@ -299,6 +569,35 @@ fn history_needed(conn: &Connection) -> Result<HashSet<Uuid>, AppError> {
         }
     }
 
+    // open job routes (held, unknown, local queued/active, or accepted remote
+    // jobs without a settled final event) that declare `after`
+    let mut stmt = conn.prepare(&format!(
+        "SELECT json_extract(r.route_json, '$.after')
+         FROM resource_job_routes r
+         WHERE json_valid(r.route_json)
+           AND json_extract(r.route_json, '$.after') IS NOT NULL
+           AND (({OWED_JOB_ROUTE})
+                OR EXISTS (SELECT 1 FROM resource_jobs j
+                           WHERE j.id = r.job_id AND j.state IN ('queued', 'active'))
+                OR (json_extract(r.route_json, '$.submission.state') = 'accepted'
+                    AND json_extract(r.route_json, '$.owes_final_event') = 1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM resource_job_inbox i
+                        WHERE i.job_id = r.job_id AND i.seq <= r.settled_seq
+                          AND json_valid(i.event_json)
+                          AND json_extract(i.event_json, '$.event.event')
+                              IN ('JOB_SUCCEEDED', 'JOB_FAILED', 'JOB_CANCELLED'))))"
+    ))?;
+    let job_afters = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for after in job_afters {
+        if let Ok(value) = serde_json::from_str::<Value>(&after) {
+            needed.extend(uuids_in(&value));
+        }
+    }
+
+    // waiting reports of live tasks or open chains
     let mut stmt = conn.prepare(&format!(
         "SELECT r.waiting_on FROM reports r
          WHERE r.waiting_on IS NOT NULL AND (
@@ -353,55 +652,144 @@ fn eligible_lineage_ids(
          WHERE l.created_at <= ?1
            AND (l.closed_at IS NULL OR l.closed_at <= ?1)
            AND (l.detached_at IS NULL OR l.detached_at <= ?1)
+           AND (l.detached_at IS NOT NULL
+                OR NOT EXISTS (
+                    SELECT 1 FROM thread_reports r
+                    WHERE r.link_id = l.id
+                      AND r.stage IN ('sending', 'settle_pending')))
            AND NOT EXISTS (
                SELECT 1 FROM thread_reports r
                WHERE r.link_id = l.id
-                 AND (r.stage IN ('sending', 'settle_pending')
-                      OR COALESCE(r.settled_at, r.sent_at, r.created_at) > ?1))
+                 AND COALESCE(r.settled_at, r.sent_at, r.created_at) > ?1)
            AND (l.detached_at IS NOT NULL
                 OR l.closed_at IS NOT NULL
-                OR EXISTS (SELECT 1 FROM message_receipts m
-                           WHERE m.message_id = l.report_message_id
-                             AND json_extract(m.receipt_json, '$.delivered_at') <= ?1)
-                OR EXISTS (SELECT 1 FROM thread_reports r
-                           WHERE r.link_id = l.id AND r.seq = 0
-                             AND r.stage IN ('sent', 'settled')))
+                OR (l.id IN (SELECT id FROM _hb_prune_dead_links)
+                    AND (EXISTS (SELECT 1 FROM message_receipts m
+                                 WHERE m.message_id = l.report_message_id
+                                   AND json_extract(m.receipt_json, '$.delivered_at') <= ?1)
+                         OR EXISTS (SELECT 1 FROM thread_reports r
+                                    WHERE r.link_id = l.id AND r.seq = 0
+                                      AND r.stage IN ('sent', 'settled')))))
+           AND (?2 IS NULL OR l.created_at > ?2 OR (l.created_at = ?2 AND l.id > ?3))
          ORDER BY l.created_at, l.id
-         LIMIT ?2",
+         LIMIT ?4",
     )?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
     let mut eligible = Vec::new();
-    for (id, created, closed, detached, receipt_at, report_at) in rows {
-        let Some(mut latest) = parse_ts(&created) else {
-            continue;
+    let mut cursor: Option<(String, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_at, c_id) = match &cursor {
+            Some((at, id)) => (Some(at.as_str()), Some(id.as_str())),
+            None => (None, None),
         };
-        let mut valid = true;
-        for raw in [closed, detached, receipt_at, report_at]
-            .into_iter()
-            .flatten()
-        {
-            match parse_ts(&raw) {
-                Some(ts) => latest = latest.max(ts),
-                None => {
-                    valid = false;
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_at, c_id, sql_limit(page_size)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.1.clone(), last.0.clone()));
+        }
+        for (id, created, closed, detached, receipt_at, report_at) in rows {
+            let Some(mut latest) = parse_ts(&created) else {
+                continue;
+            };
+            let mut valid = true;
+            for raw in [closed, detached, receipt_at, report_at]
+                .into_iter()
+                .flatten()
+            {
+                match parse_ts(&raw) {
+                    Some(ts) => latest = latest.max(ts),
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid && latest <= cutoffs.cutoff {
+                eligible.push(id);
+                if eligible.len() >= limit {
                     break;
                 }
             }
         }
-        if valid && latest <= cutoffs.cutoff {
-            eligible.push(id);
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
+}
+
+/// Older settled follow-up reports (`seq < MAX(seq)`) of attached links whose
+/// link and newest report stay for future follow-ups
+fn eligible_superseded_thread_reports(
+    conn: &Connection,
+    cutoffs: &Cutoffs,
+    limit: usize,
+) -> Result<Vec<(String, i64)>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT r.link_id, r.seq, COALESCE(r.settled_at, r.sent_at, r.created_at)
+         FROM thread_reports r
+         WHERE r.link_id NOT IN (SELECT id FROM _hb_planned_lineage)
+           AND r.stage IN ('sent', 'settled')
+           AND COALESCE(r.settled_at, r.sent_at, r.created_at) <= ?1
+           AND r.seq < (SELECT MAX(r2.seq) FROM thread_reports r2 WHERE r2.link_id = r.link_id)
+           AND (?2 IS NULL OR r.link_id > ?2 OR (r.link_id = ?2 AND r.seq > ?3))
+         ORDER BY r.link_id, r.seq
+         LIMIT ?4",
+    )?;
+    let mut eligible = Vec::new();
+    let mut cursor: Option<(String, i64)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_link, c_seq) = match &cursor {
+            Some((link, seq)) => (Some(link.as_str()), *seq),
+            None => (None, -1),
+        };
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_link, c_seq, sql_limit(page_size)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.0.clone(), last.1));
+        }
+        for (link_id, seq, ts) in rows {
+            if parse_ts(&ts).is_some_and(|at| at <= cutoffs.cutoff) {
+                eligible.push((link_id, seq));
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
         }
     }
     Ok(eligible)
@@ -410,16 +798,26 @@ fn eligible_lineage_ids(
 fn prune_lineage_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    guards: &HistoryGuards,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
+    refresh_message_and_link_guards(conn, guards)?;
     let ids = eligible_lineage_ids(conn, cutoffs, limit)?;
-    let filled = ids.len() >= limit;
+    let mut filled = ids.len() >= limit;
     let mut deleted = 0;
     let mut del_reports = conn.prepare("DELETE FROM thread_reports WHERE link_id = ?1")?;
     let mut del_lineage = conn.prepare("DELETE FROM thread_lineage WHERE id = ?1")?;
     for id in &ids {
         deleted += del_reports.execute([id])?;
         deleted += del_lineage.execute([id])?;
+    }
+
+    let superseded = eligible_superseded_thread_reports(conn, cutoffs, limit)?;
+    filled |= superseded.len() >= limit;
+    let mut del_report_one =
+        conn.prepare("DELETE FROM thread_reports WHERE link_id = ?1 AND seq = ?2")?;
+    for (link_id, seq) in &superseded {
+        deleted += del_report_one.execute(params![link_id, seq])?;
     }
     Ok((deleted, filled))
 }
@@ -442,30 +840,54 @@ fn eligible_watch_ids(
            AND NOT EXISTS (
                SELECT 1 FROM thread_watch_events e
                WHERE e.watch_id = w.id AND (e.settled_at IS NULL OR e.settled_at > ?1))
+           AND (?2 IS NULL OR w.ended_at > ?2 OR (w.ended_at = ?2 AND w.id > ?3))
          ORDER BY w.ended_at, w.id
-         LIMIT ?2",
+         LIMIT ?4",
     )?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
     let mut eligible = Vec::new();
-    for (id, ended_at, settled_at) in rows {
-        let Some(ended) = parse_ts(&ended_at) else {
-            continue;
+    let mut cursor: Option<(String, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_at, c_id) = match &cursor {
+            Some((at, id)) => (Some(at.as_str()), Some(id.as_str())),
+            None => (None, None),
         };
-        let settled_ok = match settled_at {
-            Some(raw) => parse_ts(&raw).is_some_and(|ts| ts <= cutoffs.cutoff),
-            None => true,
-        };
-        if ended <= cutoffs.cutoff && settled_ok {
-            eligible.push(id);
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_at, c_id, sql_limit(page_size)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.1.clone(), last.0.clone()));
+        }
+        for (id, ended_at, settled_at) in rows {
+            let Some(ended) = parse_ts(&ended_at) else {
+                continue;
+            };
+            let settled_ok = match settled_at {
+                Some(raw) => parse_ts(&raw).is_some_and(|ts| ts <= cutoffs.cutoff),
+                None => true,
+            };
+            if ended <= cutoffs.cutoff && settled_ok {
+                eligible.push(id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
         }
     }
     Ok(eligible)
@@ -474,6 +896,7 @@ fn eligible_watch_ids(
 fn prune_watches_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    _guards: &HistoryGuards,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     let ids = eligible_watch_ids(conn, cutoffs, limit)?;
@@ -495,19 +918,20 @@ fn prune_watches_batch(
 fn eligible_chain_ids(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    needed: &HashSet<Uuid>,
     limit: usize,
 ) -> Result<Vec<String>, AppError> {
     let sql = format!(
         "SELECT c.id, c.updated_at FROM task_chains c
          WHERE c.updated_at <= ?1
            AND c.id NOT IN ({OPEN_CHAINS})
+           AND c.id NOT IN (SELECT id FROM _hb_prune_protected)
            AND NOT EXISTS (
                SELECT 1 FROM chain_runs cr
                WHERE cr.chain_id = c.id
-                 AND (EXISTS (SELECT 1 FROM tasks t
-                              WHERE t.id = cr.task_id
-                                AND (t.status IN ('queued', 'running') OR t.updated_at > ?1))
+                 AND (cr.task_id IN (SELECT id FROM _hb_prune_protected)
+                      OR EXISTS (SELECT 1 FROM tasks t
+                                 WHERE t.id = cr.task_id
+                                   AND (t.status IN ('queued', 'running') OR t.updated_at > ?1))
                       OR EXISTS (SELECT 1 FROM resources r WHERE r.run_task = cr.task_id)
                       OR EXISTS (SELECT 1 FROM resource_jobs j WHERE j.failed_run = cr.task_id)
                       OR EXISTS (SELECT 1 FROM executor_outbox o
@@ -528,32 +952,43 @@ fn eligible_chain_ids(
                       OR EXISTS (SELECT 1 FROM executor_cancellations ec
                                  WHERE ec.task_id = cr.task_id
                                    AND (ec.settled_at IS NULL OR ec.settled_at > ?1))))
+           AND (?2 IS NULL OR c.updated_at > ?2 OR (c.updated_at = ?2 AND c.id > ?3))
          ORDER BY c.updated_at, c.id
-         LIMIT ?2"
+         LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut runs_stmt = conn.prepare("SELECT task_id FROM chain_runs WHERE chain_id = ?1")?;
     let mut eligible = Vec::new();
-    for (chain_id, updated_at) in rows {
-        if parse_ts(&updated_at).is_none_or(|ts| ts > cutoffs.cutoff) {
-            continue;
+    let mut cursor: Option<(String, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
         }
-        if is_needed(&chain_id, needed) {
-            continue;
-        }
-        let run_ids = runs_stmt
-            .query_map([&chain_id], |row| row.get::<_, String>(0))?
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_at, c_id) = match &cursor {
+            Some((at, id)) => (Some(at.as_str()), Some(id.as_str())),
+            None => (None, None),
+        };
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_at, c_id, sql_limit(page_size)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
             .collect::<Result<Vec<_>, _>>()?;
-        if run_ids.iter().any(|task_id| is_needed(task_id, needed)) {
-            continue;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.1.clone(), last.0.clone()));
         }
-        eligible.push(chain_id);
+        for (chain_id, updated_at) in rows {
+            if parse_ts(&updated_at).is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push(chain_id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
     }
     Ok(eligible)
 }
@@ -561,10 +996,11 @@ fn eligible_chain_ids(
 fn prune_chains_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    guards: &HistoryGuards,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
-    let needed = history_needed(conn)?;
-    let ids = eligible_chain_ids(conn, cutoffs, &needed, limit)?;
+    refresh_protected_table(conn, guards)?;
+    let ids = eligible_chain_ids(conn, cutoffs, limit)?;
     let filled = ids.len() >= limit;
     let mut deleted = 0;
     let mut del_runs = conn.prepare("DELETE FROM chain_runs WHERE chain_id = ?1")?;
@@ -583,13 +1019,13 @@ fn prune_chains_batch(
 fn eligible_job_ids(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    needed: &HashSet<Uuid>,
     limit: usize,
 ) -> Result<Vec<String>, AppError> {
     let sql = format!(
         "SELECT j.id, j.updated_at FROM resource_jobs j
          WHERE j.state IN ('succeeded', 'failed', 'cancelled')
            AND j.updated_at <= ?1
+           AND j.id NOT IN (SELECT id FROM _hb_prune_protected)
            AND NOT ({UNACKNOWLEDGED_JOB})
            AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.run_job = j.id)
            AND NOT EXISTS (SELECT 1 FROM resource_blocked_notices b
@@ -603,20 +1039,42 @@ fn eligible_job_ids(
                            WHERE ct.job_id = j.id AND (ct.ended_at IS NULL OR ct.ended_at > ?1))
            AND NOT EXISTS (SELECT 1 FROM tasks t
                            WHERE t.resource_job_id = j.id AND t.status IN ('queued', 'running'))
+           AND (?2 IS NULL OR j.updated_at > ?2 OR (j.updated_at = ?2 AND j.id > ?3))
          ORDER BY j.updated_at, j.id
-         LIMIT ?2"
+         LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
     let mut eligible = Vec::new();
-    for (id, updated_at) in rows {
-        if !is_needed(&id, needed) && parse_ts(&updated_at).is_some_and(|ts| ts <= cutoffs.cutoff) {
-            eligible.push(id);
+    let mut cursor: Option<(String, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_at, c_id) = match &cursor {
+            Some((at, id)) => (Some(at.as_str()), Some(id.as_str())),
+            None => (None, None),
+        };
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_at, c_id, sql_limit(page_size)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.1.clone(), last.0.clone()));
+        }
+        for (id, updated_at) in rows {
+            if parse_ts(&updated_at).is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push(id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
         }
     }
     Ok(eligible)
@@ -625,10 +1083,11 @@ fn eligible_job_ids(
 fn prune_jobs_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    guards: &HistoryGuards,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
-    let needed = history_needed(conn)?;
-    let ids = eligible_job_ids(conn, cutoffs, &needed, limit)?;
+    refresh_protected_table(conn, guards)?;
+    let ids = eligible_job_ids(conn, cutoffs, limit)?;
     let filled = ids.len() >= limit;
     let mut deleted = 0;
 
@@ -666,100 +1125,129 @@ fn prune_jobs_batch(
 fn eligible_job_route_ids(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    needed: &HashSet<Uuid>,
     limit: usize,
 ) -> Result<Vec<String>, AppError> {
     let sql = format!(
         "SELECT r.job_id, r.route_json, r.created_at, r.settled_seq
          FROM resource_job_routes r
-         WHERE NOT EXISTS (SELECT 1 FROM resource_jobs j WHERE j.id = r.job_id)
+         WHERE NOT EXISTS (SELECT 1 FROM resource_jobs j
+                           WHERE j.id = r.job_id
+                             AND j.id NOT IN (SELECT id FROM _hb_planned_jobs))
+           AND r.job_id NOT IN (SELECT id FROM _hb_prune_protected)
            AND r.settled_seq >= r.accepted_seq
            AND NOT ({OWED_JOB_ROUTE})
            AND r.created_at IS NOT NULL
            AND r.created_at <= ?1
+           AND json_valid(r.route_json)
+           AND (json_extract(r.route_json, '$.submission.state') IN ('rejected', 'ended')
+                OR (json_extract(r.route_json, '$.submission.state') = 'accepted'
+                    AND (json_extract(r.route_json, '$.owes_final_event') = 0
+                         OR EXISTS (
+                             SELECT 1 FROM resource_job_inbox i
+                             WHERE i.job_id = r.job_id AND i.seq <= r.settled_seq
+                               AND json_valid(i.event_json)
+                               AND json_extract(i.event_json, '$.event.event')
+                                   IN ('JOB_SUCCEEDED', 'JOB_FAILED', 'JOB_CANCELLED')))))
            AND NOT EXISTS (
                SELECT 1 FROM resource_job_inbox i
                WHERE i.job_id = r.job_id
                  AND json_valid(i.event_json)
                  AND json_extract(i.event_json, '$.event.at') > ?1)
+           AND (?2 IS NULL OR r.created_at > ?2 OR (r.created_at = ?2 AND r.job_id > ?3))
          ORDER BY r.created_at, r.job_id
-         LIMIT ?2"
+         LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
     let mut inbox_stmt = conn.prepare(
         "SELECT seq, json_extract(event_json, '$.event.event'), json_extract(event_json, '$.event.at')
          FROM resource_job_inbox WHERE job_id = ?1",
     )?;
     let mut eligible = Vec::new();
-    for (job_id, route_json, created_at, settled_seq) in rows {
-        if is_needed(&job_id, needed) {
-            continue;
+    let mut cursor: Option<(String, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
         }
-        let Some(created) = parse_ts(&created_at) else {
-            continue;
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_at, c_id) = match &cursor {
+            Some((at, id)) => (Some(at.as_str()), Some(id.as_str())),
+            None => (None, None),
         };
-        if created > cutoffs.cutoff {
-            continue;
-        }
-        let Ok(route) = serde_json::from_str::<JobRoute>(&route_json) else {
-            continue;
-        };
-        if matches!(
-            route.submission,
-            JobSubmission::Held | JobSubmission::Unknown
-        ) {
-            continue;
-        }
-        let inbox_rows = inbox_stmt
-            .query_map([&job_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_at, c_id, sql_limit(page_size)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut recent_event = false;
-        let mut has_settled_final = false;
-        for (seq, kind, at) in inbox_rows {
-            if let Some(at) = at
-                && parse_ts(&at).is_none_or(|ts| ts > cutoffs.cutoff)
-            {
-                recent_event = true;
-                break;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.2.clone(), last.0.clone()));
+        }
+        for (job_id, route_json, created_at, settled_seq) in rows {
+            if parse_ts(&created_at).is_none_or(|ts| ts > cutoffs.cutoff) {
+                continue;
             }
-            if seq <= settled_seq
-                && matches!(
-                    kind.as_deref(),
-                    Some("JOB_SUCCEEDED" | "JOB_FAILED" | "JOB_CANCELLED")
-                )
-            {
-                has_settled_final = true;
+            let Ok(route) = serde_json::from_str::<JobRoute>(&route_json) else {
+                continue;
+            };
+            if matches!(
+                route.submission,
+                JobSubmission::Held | JobSubmission::Unknown
+            ) {
+                continue;
+            }
+            let inbox_rows = inbox_stmt
+                .query_map([&job_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut recent_event = false;
+            let mut has_settled_final = false;
+            for (seq, kind, at) in inbox_rows {
+                if let Some(at) = at
+                    && parse_ts(&at).is_none_or(|ts| ts > cutoffs.cutoff)
+                {
+                    recent_event = true;
+                    break;
+                }
+                if seq <= settled_seq
+                    && matches!(
+                        kind.as_deref(),
+                        Some("JOB_SUCCEEDED" | "JOB_FAILED" | "JOB_CANCELLED")
+                    )
+                {
+                    has_settled_final = true;
+                }
+            }
+            if recent_event {
+                continue;
+            }
+            // an accepted job route that still owes a final event stays until that final event settles
+            let terminal = match route.submission {
+                JobSubmission::Rejected { .. } | JobSubmission::Ended { .. } => true,
+                JobSubmission::Accepted => !route.owes_final_event || has_settled_final,
+                JobSubmission::Held | JobSubmission::Unknown => false,
+            };
+            if terminal {
+                eligible.push(job_id);
+                if eligible.len() >= limit {
+                    break;
+                }
             }
         }
-        if recent_event {
-            continue;
-        }
-        let terminal = match route.submission {
-            JobSubmission::Rejected { .. } | JobSubmission::Ended { .. } => true,
-            JobSubmission::Accepted => {
-                !route.owes_final_event || has_settled_final || created <= cutoffs.orphan_job_cutoff
-            }
-            JobSubmission::Held | JobSubmission::Unknown => false,
-        };
-        if terminal {
-            eligible.push(job_id);
+        if fetched < page_size {
+            break;
         }
     }
     Ok(eligible)
@@ -768,10 +1256,11 @@ fn eligible_job_route_ids(
 fn prune_job_routes_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    guards: &HistoryGuards,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
-    let needed = history_needed(conn)?;
-    let ids = eligible_job_route_ids(conn, cutoffs, &needed, limit)?;
+    refresh_protected_table(conn, guards)?;
+    let ids = eligible_job_route_ids(conn, cutoffs, limit)?;
     let filled = ids.len() >= limit;
     let mut deleted = 0;
     let mut del_inbox = conn.prepare("DELETE FROM resource_job_inbox WHERE job_id = ?1")?;
@@ -795,25 +1284,74 @@ fn eligible_operation_ids(
     cutoffs: &Cutoffs,
     limit: usize,
 ) -> Result<Vec<String>, AppError> {
-    let mut stmt = conn.prepare(
+    select_dated_ids(
+        conn,
         "SELECT id, created_at FROM resource_operations
-         WHERE created_at <= ?1 ORDER BY created_at, id LIMIT ?2",
-    )?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, ts)| parse_ts(ts).is_some_and(|at| at <= cutoffs.cutoff))
-        .map(|(id, _)| id)
-        .collect())
+         WHERE created_at <= ?1
+           AND (?2 IS NULL OR created_at > ?2 OR (created_at = ?2 AND id > ?3))
+         ORDER BY created_at, id LIMIT ?4",
+        cutoffs,
+        limit,
+    )
+}
+
+fn eligible_orphan_ci_timings(
+    conn: &Connection,
+    cutoffs: &Cutoffs,
+    limit: usize,
+) -> Result<Vec<String>, AppError> {
+    select_dated_ids(
+        conn,
+        "SELECT job_id, ended_at FROM ci_job_timings
+         WHERE ended_at IS NOT NULL AND ended_at <= ?1
+           AND NOT EXISTS (SELECT 1 FROM resource_jobs j WHERE j.id = ci_job_timings.job_id)
+           AND (?2 IS NULL OR ended_at > ?2 OR (ended_at = ?2 AND job_id > ?3))
+         ORDER BY ended_at, job_id LIMIT ?4",
+        cutoffs,
+        limit,
+    )
+}
+
+fn eligible_orphan_lease_trips(
+    conn: &Connection,
+    cutoffs: &Cutoffs,
+    limit: usize,
+) -> Result<Vec<String>, AppError> {
+    select_dated_ids(
+        conn,
+        "SELECT task_id, created_at FROM lease_idle_trips
+         WHERE created_at <= ?1
+           AND NOT EXISTS (SELECT 1 FROM resource_jobs j WHERE j.id = lease_idle_trips.job_id)
+           AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = lease_idle_trips.task_id)
+           AND (?2 IS NULL OR created_at > ?2 OR (created_at = ?2 AND task_id > ?3))
+         ORDER BY created_at, task_id LIMIT ?4",
+        cutoffs,
+        limit,
+    )
+}
+
+fn eligible_orphan_ci_timeouts(
+    conn: &Connection,
+    cutoffs: &Cutoffs,
+    limit: usize,
+) -> Result<Vec<String>, AppError> {
+    select_dated_ids(
+        conn,
+        "SELECT task_id, requested_at FROM ci_run_timeouts
+         WHERE requested_at <= ?1
+           AND NOT EXISTS (SELECT 1 FROM resource_jobs j WHERE j.id = ci_run_timeouts.job_id)
+           AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = ci_run_timeouts.task_id)
+           AND (?2 IS NULL OR requested_at > ?2 OR (requested_at = ?2 AND task_id > ?3))
+         ORDER BY requested_at, task_id LIMIT ?4",
+        cutoffs,
+        limit,
+    )
 }
 
 fn prune_operations_and_orphans_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    _guards: &HistoryGuards,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     let ops = eligible_operation_ids(conn, cutoffs, limit)?;
@@ -825,49 +1363,21 @@ fn prune_operations_and_orphans_batch(
         deleted += del_op.execute([id])?;
     }
 
-    // orphaned CI job timings, lease idle trips, and CI run timeouts whose
-    // parent job/task rows are already gone
-    let timing_ids = select_dated_ids(
-        conn,
-        "SELECT job_id, ended_at FROM ci_job_timings
-         WHERE ended_at IS NOT NULL AND ended_at <= ?1
-           AND NOT EXISTS (SELECT 1 FROM resource_jobs j WHERE j.id = ci_job_timings.job_id)
-         ORDER BY ended_at, job_id LIMIT ?2",
-        cutoffs,
-        limit,
-    )?;
+    let timing_ids = eligible_orphan_ci_timings(conn, cutoffs, limit)?;
     filled |= timing_ids.len() >= limit;
     let mut del_timing = conn.prepare("DELETE FROM ci_job_timings WHERE job_id = ?1")?;
     for id in &timing_ids {
         deleted += del_timing.execute([id])?;
     }
 
-    let trip_ids = select_dated_ids(
-        conn,
-        "SELECT task_id, created_at FROM lease_idle_trips
-         WHERE created_at <= ?1
-           AND NOT EXISTS (SELECT 1 FROM resource_jobs j WHERE j.id = lease_idle_trips.job_id)
-           AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = lease_idle_trips.task_id)
-         ORDER BY created_at, task_id LIMIT ?2",
-        cutoffs,
-        limit,
-    )?;
+    let trip_ids = eligible_orphan_lease_trips(conn, cutoffs, limit)?;
     filled |= trip_ids.len() >= limit;
     let mut del_trip = conn.prepare("DELETE FROM lease_idle_trips WHERE task_id = ?1")?;
     for id in &trip_ids {
         deleted += del_trip.execute([id])?;
     }
 
-    let timeout_ids = select_dated_ids(
-        conn,
-        "SELECT task_id, requested_at FROM ci_run_timeouts
-         WHERE requested_at <= ?1
-           AND NOT EXISTS (SELECT 1 FROM resource_jobs j WHERE j.id = ci_run_timeouts.job_id)
-           AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = ci_run_timeouts.task_id)
-         ORDER BY requested_at, task_id LIMIT ?2",
-        cutoffs,
-        limit,
-    )?;
+    let timeout_ids = eligible_orphan_ci_timeouts(conn, cutoffs, limit)?;
     filled |= timeout_ids.len() >= limit;
     let mut del_timeout = conn.prepare("DELETE FROM ci_run_timeouts WHERE task_id = ?1")?;
     for id in &timeout_ids {
@@ -884,7 +1394,6 @@ fn prune_operations_and_orphans_batch(
 fn eligible_task_ids(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    needed: &HashSet<Uuid>,
     limit: usize,
 ) -> Result<Vec<String>, AppError> {
     let sql = format!(
@@ -894,11 +1403,15 @@ fn eligible_task_ids(
          FROM tasks t
          WHERE t.{TERMINAL_TASK}
            AND t.updated_at <= ?1
+           AND t.id NOT IN (SELECT id FROM _hb_prune_protected)
            AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.run_task = t.id)
            AND NOT EXISTS (SELECT 1 FROM resource_jobs j
-                           WHERE j.failed_run = t.id
-                              OR (t.resource_job_id IS NOT NULL AND j.id = t.resource_job_id))
-           AND NOT EXISTS (SELECT 1 FROM chain_runs cr WHERE cr.task_id = t.id)
+                           WHERE (j.failed_run = t.id
+                                  OR (t.resource_job_id IS NOT NULL AND j.id = t.resource_job_id))
+                             AND j.id NOT IN (SELECT id FROM _hb_planned_jobs))
+           AND NOT EXISTS (SELECT 1 FROM chain_runs cr
+                           WHERE cr.task_id = t.id
+                             AND cr.chain_id NOT IN (SELECT id FROM _hb_planned_chains))
            AND NOT EXISTS (SELECT 1 FROM executor_outbox o
                            WHERE o.task_id = t.id
                              AND (o.state = 'pending' OR o.acknowledged_at > ?1))
@@ -916,34 +1429,55 @@ fn eligible_task_ids(
            AND NOT EXISTS (SELECT 1 FROM executor_cancellations ec
                            WHERE ec.task_id = t.id
                              AND (ec.settled_at IS NULL OR ec.settled_at > ?1))
+           AND (?2 IS NULL OR t.updated_at > ?2 OR (t.updated_at = ?2 AND t.id > ?3))
          ORDER BY t.updated_at, t.id
-         LIMIT ?2"
+         LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
     let mut eligible = Vec::new();
-    for (id, updated_at, route_updated) in rows {
-        if is_needed(&id, needed) {
-            continue;
+    let mut cursor: Option<(String, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
         }
-        if parse_ts(&updated_at).is_none_or(|ts| ts > cutoffs.cutoff) {
-            continue;
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_at, c_id) = match &cursor {
+            Some((at, id)) => (Some(at.as_str()), Some(id.as_str())),
+            None => (None, None),
+        };
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_at, c_id, sql_limit(page_size)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.1.clone(), last.0.clone()));
         }
-        if let Some(route_at) = route_updated
-            && parse_ts(&route_at).is_none_or(|ts| ts > cutoffs.cutoff)
-        {
-            continue;
+        for (id, updated_at, route_updated) in rows {
+            if parse_ts(&updated_at).is_none_or(|ts| ts > cutoffs.cutoff) {
+                continue;
+            }
+            if let Some(route_at) = route_updated
+                && parse_ts(&route_at).is_none_or(|ts| ts > cutoffs.cutoff)
+            {
+                continue;
+            }
+            eligible.push(id);
+            if eligible.len() >= limit {
+                break;
+            }
         }
-        eligible.push(id);
+        if fetched < page_size {
+            break;
+        }
     }
     Ok(eligible)
 }
@@ -951,10 +1485,11 @@ fn eligible_task_ids(
 fn prune_tasks_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    guards: &HistoryGuards,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
-    let needed = history_needed(conn)?;
-    let ids = eligible_task_ids(conn, cutoffs, &needed, limit)?;
+    refresh_protected_table(conn, guards)?;
+    let ids = eligible_task_ids(conn, cutoffs, limit)?;
     let filled = ids.len() >= limit;
     let mut deleted = 0;
 
@@ -1012,7 +1547,6 @@ fn prune_tasks_batch(
 fn eligible_orphan_origin_routes(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    needed: &HashSet<Uuid>,
     limit: usize,
 ) -> Result<Vec<String>, AppError> {
     let sql = format!(
@@ -1025,7 +1559,10 @@ fn eligible_orphan_origin_routes(
                     SELECT settled_at FROM origin_event_receipts WHERE task_id = r.task_id))
          FROM origin_routes r
          WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.task_id)
-           AND NOT EXISTS (SELECT 1 FROM chain_runs cr WHERE cr.task_id = r.task_id)
+           AND r.task_id NOT IN (SELECT id FROM _hb_prune_protected)
+           AND NOT EXISTS (SELECT 1 FROM chain_runs cr
+                           WHERE cr.task_id = r.task_id
+                             AND cr.chain_id NOT IN (SELECT id FROM _hb_planned_chains))
            AND NOT ({OWED_ROUTE})
            AND NOT EXISTS (SELECT 1 FROM origin_inbox i
                            WHERE i.task_id = r.task_id
@@ -1041,43 +1578,62 @@ fn eligible_orphan_origin_routes(
                          THEN json_extract(r.route_json, '$.last_updated_at') END IS NULL
                     AND SUBSTR(r.task_id, 15, 1) = '7'
                     AND ?2 IS NOT NULL AND r.task_id <= ?2))
+           AND (?3 IS NULL OR r.task_id > ?3)
          ORDER BY r.task_id
-         LIMIT ?3"
+         LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(
-            params![cutoffs.sql, cutoffs.v7_max, sql_limit(limit)],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-
     let mut eligible = Vec::new();
-    for (task_id, updated_at, settled_at) in rows {
-        if is_needed(&task_id, needed) {
-            continue;
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
         }
-        let primary = match updated_at.as_deref() {
-            Some(raw) => parse_ts(raw),
-            None => uuid_v7_time(&task_id),
-        };
-        let Some(mut at) = primary else {
-            continue;
-        };
-        if let Some(raw) = settled_at.as_deref() {
-            let Some(settled) = parse_ts(raw) else {
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let rows = stmt
+            .query_map(
+                params![
+                    cutoffs.sql,
+                    cutoffs.v7_max,
+                    cursor.as_deref(),
+                    sql_limit(page_size)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some(last.0.clone());
+        }
+        for (task_id, updated_at, settled_at) in rows {
+            let primary = match updated_at.as_deref() {
+                Some(raw) => parse_ts(raw),
+                None => uuid_v7_time(&task_id),
+            };
+            let Some(mut at) = primary else {
                 continue;
             };
-            at = at.max(settled);
+            if let Some(raw) = settled_at.as_deref() {
+                let Some(settled) = parse_ts(raw) else {
+                    continue;
+                };
+                at = at.max(settled);
+            }
+            if at <= cutoffs.cutoff {
+                eligible.push(task_id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
         }
-        if at <= cutoffs.cutoff {
-            eligible.push(task_id);
+        if fetched < page_size {
+            break;
         }
     }
     Ok(eligible)
@@ -1086,7 +1642,6 @@ fn eligible_orphan_origin_routes(
 fn eligible_orphan_executor_identities(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    needed: &HashSet<Uuid>,
     limit: usize,
 ) -> Result<Vec<String>, AppError> {
     let Some(v7_max) = cutoffs.v7_max.as_deref() else {
@@ -1095,6 +1650,7 @@ fn eligible_orphan_executor_identities(
     let mut stmt = conn.prepare(
         "SELECT e.task_id FROM executor_identities e
          WHERE SUBSTR(e.task_id, 15, 1) = '7' AND e.task_id <= ?1
+           AND e.task_id NOT IN (SELECT id FROM _hb_prune_protected)
            AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = e.task_id)
            AND NOT EXISTS (SELECT 1 FROM executor_outbox o
                            WHERE o.task_id = e.task_id
@@ -1104,20 +1660,40 @@ fn eligible_orphan_executor_identities(
            AND NOT EXISTS (SELECT 1 FROM executor_cancellations ec
                            WHERE ec.task_id = e.task_id
                              AND (ec.settled_at IS NULL OR ec.settled_at > ?2))
+           AND (?3 IS NULL OR e.task_id > ?3)
          ORDER BY e.task_id
-         LIMIT ?3",
+         LIMIT ?4",
     )?;
-    let rows = stmt
-        .query_map(params![v7_max, cutoffs.sql, sql_limit(limit)], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|id| {
-            !is_needed(id, needed) && uuid_v7_time(id).is_some_and(|ts| ts <= cutoffs.cutoff)
-        })
-        .collect())
+    let mut eligible = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let rows = stmt
+            .query_map(
+                params![v7_max, cutoffs.sql, cursor.as_deref(), sql_limit(page_size)],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some(last.clone());
+        }
+        for id in rows {
+            if uuid_v7_time(&id).is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push(id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn eligible_orphan_executor_receipts(
@@ -1133,32 +1709,60 @@ fn eligible_orphan_executor_receipts(
            AND ((r.acknowledged_at IS NOT NULL AND r.acknowledged_at <= ?1)
                 OR (r.acknowledged_at IS NULL AND SUBSTR(r.task_id, 15, 1) = '7'
                     AND ?2 IS NOT NULL AND r.task_id <= ?2))
+           AND (?3 IS NULL OR r.task_id > ?3 OR (r.task_id = ?3 AND r.seq > ?4))
          ORDER BY r.task_id, r.seq
-         LIMIT ?3",
+         LIMIT ?5",
     )?;
-    let rows = stmt
-        .query_map(
-            params![cutoffs.sql, cutoffs.v7_max, sql_limit(limit)],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(task_id, _, ack)| {
+    let mut eligible = Vec::new();
+    let mut cursor: Option<(String, i64)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_id, c_seq) = match &cursor {
+            Some((id, seq)) => (Some(id.as_str()), *seq),
+            None => (None, -1),
+        };
+        let rows = stmt
+            .query_map(
+                params![
+                    cutoffs.sql,
+                    cutoffs.v7_max,
+                    c_id,
+                    c_seq,
+                    sql_limit(page_size)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.0.clone(), last.1));
+        }
+        for (task_id, seq, ack) in rows {
             let at = match ack.as_deref() {
                 Some(raw) => parse_ts(raw),
-                None => uuid_v7_time(task_id),
+                None => uuid_v7_time(&task_id),
             };
-            at.is_some_and(|ts| ts <= cutoffs.cutoff)
-        })
-        .map(|(task_id, seq, _)| (task_id, seq))
-        .collect())
+            if at.is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push((task_id, seq));
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn eligible_orphan_origin_receipts(
@@ -1174,32 +1778,60 @@ fn eligible_orphan_origin_receipts(
            AND ((r.settled_at IS NOT NULL AND r.settled_at <= ?1)
                 OR (r.settled_at IS NULL AND SUBSTR(r.task_id, 15, 1) = '7'
                     AND ?2 IS NOT NULL AND r.task_id <= ?2))
+           AND (?3 IS NULL OR r.task_id > ?3 OR (r.task_id = ?3 AND r.seq > ?4))
          ORDER BY r.task_id, r.seq
-         LIMIT ?3",
+         LIMIT ?5",
     )?;
-    let rows = stmt
-        .query_map(
-            params![cutoffs.sql, cutoffs.v7_max, sql_limit(limit)],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(task_id, _, settled)| {
+    let mut eligible = Vec::new();
+    let mut cursor: Option<(String, i64)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_id, c_seq) = match &cursor {
+            Some((id, seq)) => (Some(id.as_str()), *seq),
+            None => (None, -1),
+        };
+        let rows = stmt
+            .query_map(
+                params![
+                    cutoffs.sql,
+                    cutoffs.v7_max,
+                    c_id,
+                    c_seq,
+                    sql_limit(page_size)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.0.clone(), last.1));
+        }
+        for (task_id, seq, settled) in rows {
             let at = match settled.as_deref() {
                 Some(raw) => parse_ts(raw),
-                None => uuid_v7_time(task_id),
+                None => uuid_v7_time(&task_id),
             };
-            at.is_some_and(|ts| ts <= cutoffs.cutoff)
-        })
-        .map(|(task_id, seq, _)| (task_id, seq))
-        .collect())
+            if at.is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push((task_id, seq));
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn eligible_orphan_cancellation_requests(
@@ -1219,27 +1851,46 @@ fn eligible_orphan_cancellation_requests(
            AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = c.task_id)
            AND NOT EXISTS (SELECT 1 FROM origin_routes r WHERE r.task_id = c.task_id)
            AND SUBSTR(c.task_id, 15, 1) = '7' AND c.task_id <= ?1
+           AND (?2 IS NULL OR c.task_id > ?2)
          ORDER BY c.task_id
-         LIMIT ?2"
+         LIMIT ?3"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params![v7_max, sql_limit(limit)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(task_id, cancel_id)| {
-            let task_ok = uuid_v7_time(task_id).is_some_and(|ts| ts <= cutoffs.cutoff);
+    let mut eligible = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let rows = stmt
+            .query_map(
+                params![v7_max, cursor.as_deref(), sql_limit(page_size)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some(last.0.clone());
+        }
+        for (task_id, cancel_id) in rows {
+            let task_ok = uuid_v7_time(&task_id).is_some_and(|ts| ts <= cutoffs.cutoff);
             let cancel_ok = match cancel_id.as_deref().and_then(uuid_v7_time) {
                 Some(ts) => ts <= cutoffs.cutoff,
                 None => true,
             };
-            task_ok && cancel_ok
-        })
-        .map(|(task_id, _)| task_id)
-        .collect())
+            if task_ok && cancel_ok {
+                eligible.push(task_id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn eligible_settled_executor_cancellations(
@@ -1251,8 +1902,11 @@ fn eligible_settled_executor_cancellations(
         conn,
         "SELECT cancellation_id, settled_at FROM executor_cancellations
          WHERE settled_at IS NOT NULL AND settled_at <= ?1
+           AND task_id NOT IN (SELECT id FROM _hb_planned_tasks)
+           AND task_id NOT IN (SELECT id FROM _hb_planned_idents)
+           AND (?2 IS NULL OR settled_at > ?2 OR (settled_at = ?2 AND cancellation_id > ?3))
          ORDER BY settled_at, cancellation_id
-         LIMIT ?2",
+         LIMIT ?4",
         cutoffs,
         limit,
     )
@@ -1273,35 +1927,117 @@ fn eligible_orphan_pruned_outputs(
                     AND NOT EXISTS (SELECT 1 FROM resource_jobs j WHERE j.id = pruned_outputs.id)
                     AND NOT EXISTS (SELECT 1 FROM resource_job_routes r
                                     WHERE r.job_id = pruned_outputs.id)))
+           AND (?2 IS NULL OR pruned_at > ?2 OR (pruned_at = ?2 AND (kind > ?3 OR (kind = ?3 AND id > ?4))))
          ORDER BY pruned_at, kind, id
-         LIMIT ?2",
+         LIMIT ?5",
     )?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, _, pruned_at)| parse_ts(pruned_at).is_some_and(|ts| ts <= cutoffs.cutoff))
-        .map(|(kind, id, _)| (kind, id))
-        .collect())
+    let mut eligible = Vec::new();
+    let mut cursor: Option<(String, String, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_at, c_kind, c_id) = match &cursor {
+            Some((at, kind, id)) => (Some(at.as_str()), Some(kind.as_str()), Some(id.as_str())),
+            None => (None, None, None),
+        };
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_at, c_kind, c_id, sql_limit(page_size)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.2.clone(), last.0.clone(), last.1.clone()));
+        }
+        for (kind, id, pruned_at) in rows {
+            if parse_ts(&pruned_at).is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push((kind, id));
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
+}
+
+fn eligible_orphan_executor_meta(
+    conn: &Connection,
+    table: &str,
+    cutoffs: &Cutoffs,
+    limit: usize,
+) -> Result<Vec<String>, AppError> {
+    let Some(v7_max) = cutoffs.v7_max.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let select_sql = format!(
+        "SELECT task_id FROM {table}
+         WHERE SUBSTR(task_id, 15, 1) = '7' AND task_id <= ?1
+           AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = {table}.task_id)
+           AND NOT EXISTS (SELECT 1 FROM executor_outbox o WHERE o.task_id = {table}.task_id)
+           AND NOT EXISTS (SELECT 1 FROM executor_event_receipts r
+                           WHERE r.task_id = {table}.task_id)
+           AND NOT EXISTS (SELECT 1 FROM executor_identities e
+                           WHERE e.task_id = {table}.task_id)
+           AND (?2 IS NULL OR task_id > ?2)
+         ORDER BY task_id LIMIT ?3"
+    );
+    let mut stmt = conn.prepare(&select_sql)?;
+    let mut eligible = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let rows = stmt
+            .query_map(
+                params![v7_max, cursor.as_deref(), sql_limit(page_size)],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some(last.clone());
+        }
+        for id in rows {
+            if uuid_v7_time(&id).is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push(id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn prune_remote_task_orphans_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    guards: &HistoryGuards,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
-    let needed = history_needed(conn)?;
+    refresh_protected_table(conn, guards)?;
     let mut deleted = 0;
     let mut filled = false;
 
-    let routes = eligible_orphan_origin_routes(conn, cutoffs, &needed, limit)?;
+    let routes = eligible_orphan_origin_routes(conn, cutoffs, limit)?;
     filled |= routes.len() >= limit;
     let mut del_inbox = conn.prepare("DELETE FROM origin_inbox WHERE task_id = ?1")?;
     let mut del_orig_rec = conn.prepare("DELETE FROM origin_event_receipts WHERE task_id = ?1")?;
@@ -1317,7 +2053,7 @@ fn prune_remote_task_orphans_batch(
         deleted += del_route.execute([id])?;
     }
 
-    let idents = eligible_orphan_executor_identities(conn, cutoffs, &needed, limit)?;
+    let idents = eligible_orphan_executor_identities(conn, cutoffs, limit)?;
     filled |= idents.len() >= limit;
     let mut del_outbox = conn.prepare("DELETE FROM executor_outbox WHERE task_id = ?1")?;
     let mut del_cursors = conn.prepare("DELETE FROM executor_event_cursors WHERE task_id = ?1")?;
@@ -1372,34 +2108,13 @@ fn prune_remote_task_orphans_batch(
         deleted += del_tomb.execute(params![kind, id])?;
     }
 
-    // clean up executor cursor / orphan-route metadata left with no task, outbox, or receipt
-    if let Some(v7_max) = cutoffs.v7_max.as_deref() {
-        for table in ["executor_event_cursors", "executor_event_routes"] {
-            let select_sql = format!(
-                "SELECT task_id FROM {table}
-                 WHERE SUBSTR(task_id, 15, 1) = '7' AND task_id <= ?1
-                   AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = {table}.task_id)
-                   AND NOT EXISTS (SELECT 1 FROM executor_outbox o WHERE o.task_id = {table}.task_id)
-                   AND NOT EXISTS (SELECT 1 FROM executor_event_receipts r
-                                   WHERE r.task_id = {table}.task_id)
-                   AND NOT EXISTS (SELECT 1 FROM executor_identities e
-                                   WHERE e.task_id = {table}.task_id)
-                 ORDER BY task_id LIMIT ?2"
-            );
-            let mut stmt = conn.prepare(&select_sql)?;
-            let orphan_ids = stmt
-                .query_map(params![v7_max, sql_limit(limit)], |row| {
-                    row.get::<_, String>(0)
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            filled |= orphan_ids.len() >= limit;
-            let del_sql = format!("DELETE FROM {table} WHERE task_id = ?1");
-            let mut del_stmt = conn.prepare(&del_sql)?;
-            for id in &orphan_ids {
-                if uuid_v7_time(id).is_some_and(|ts| ts <= cutoffs.cutoff) {
-                    deleted += del_stmt.execute([id])?;
-                }
-            }
+    for table in ["executor_event_cursors", "executor_event_routes"] {
+        let orphan_ids = eligible_orphan_executor_meta(conn, table, cutoffs, limit)?;
+        filled |= orphan_ids.len() >= limit;
+        let del_sql = format!("DELETE FROM {table} WHERE task_id = ?1");
+        let mut del_stmt = conn.prepare(&del_sql)?;
+        for id in &orphan_ids {
+            deleted += del_stmt.execute([id])?;
         }
     }
 
@@ -1432,26 +2147,51 @@ fn eligible_scheduled_messages(
                ) END,
                deliver_at
            ) <= ?1
+           AND (?2 IS NULL OR deliver_at > ?2 OR (deliver_at = ?2 AND message_id > ?3))
          ORDER BY deliver_at, message_id
-         LIMIT ?2",
+         LIMIT ?4",
     )?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, deliver_at, ended_at)| {
+    let mut eligible = Vec::new();
+    let mut cursor: Option<(String, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_at, c_id) = match &cursor {
+            Some((at, id)) => (Some(at.as_str()), Some(id.as_str())),
+            None => (None, None),
+        };
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_at, c_id, sql_limit(page_size)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.1.clone(), last.0.clone()));
+        }
+        for (id, deliver_at, ended_at) in rows {
             let raw = ended_at.as_deref().unwrap_or(deliver_at.as_str());
-            parse_ts(raw).is_some_and(|ts| ts <= cutoffs.cutoff)
-        })
-        .map(|(id, _, _)| id)
-        .collect())
+            if parse_ts(raw).is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push(id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn eligible_receipted_messages(
@@ -1464,27 +2204,50 @@ fn eligible_receipted_messages(
          FROM message_receipts r
          WHERE json_valid(r.receipt_json)
            AND json_extract(r.receipt_json, '$.delivered_at') <= ?1
-           AND NOT EXISTS (SELECT 1 FROM thread_lineage l WHERE l.report_message_id = r.message_id)
+           AND r.message_id NOT IN (SELECT id FROM _hb_prune_kept_messages)
+           AND NOT EXISTS (SELECT 1 FROM thread_lineage l
+                           WHERE l.report_message_id = r.message_id
+                             AND l.id NOT IN (SELECT id FROM _hb_planned_lineage))
            AND NOT EXISTS (SELECT 1 FROM scheduled_messages s
                            WHERE s.message_id = r.message_id AND s.state IN ('waiting', 'sending'))
+           AND (?2 IS NULL OR r.message_id > ?2)
          ORDER BY r.message_id
-         LIMIT ?2",
+         LIMIT ?3",
     )?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, delivered_at)| {
-            delivered_at
+    let mut eligible = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, cursor.as_deref(), sql_limit(page_size)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some(last.0.clone());
+        }
+        for (id, delivered_at) in rows {
+            if delivered_at
                 .as_deref()
                 .and_then(parse_ts)
                 .is_some_and(|ts| ts <= cutoffs.cutoff)
-        })
-        .map(|(id, _)| id)
-        .collect())
+            {
+                eligible.push(id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn eligible_unreceipted_attempts(
@@ -1498,22 +2261,47 @@ fn eligible_unreceipted_attempts(
     let mut stmt = conn.prepare(
         "SELECT a.message_id FROM message_attempts a
          WHERE SUBSTR(a.message_id, 15, 1) = '7' AND a.message_id <= ?1
+           AND a.message_id NOT IN (SELECT id FROM _hb_prune_kept_messages)
            AND NOT EXISTS (SELECT 1 FROM message_receipts r WHERE r.message_id = a.message_id)
-           AND NOT EXISTS (SELECT 1 FROM thread_lineage l WHERE l.report_message_id = a.message_id)
+           AND NOT EXISTS (SELECT 1 FROM thread_lineage l
+                           WHERE l.report_message_id = a.message_id
+                             AND l.id NOT IN (SELECT id FROM _hb_planned_lineage))
            AND NOT EXISTS (SELECT 1 FROM scheduled_messages s
                            WHERE s.message_id = a.message_id AND s.state IN ('waiting', 'sending'))
+           AND (?2 IS NULL OR a.message_id > ?2)
          ORDER BY a.message_id
-         LIMIT ?2",
+         LIMIT ?3",
     )?;
-    let rows = stmt
-        .query_map(params![v7_max, sql_limit(limit)], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|id| uuid_v7_time(id).is_some_and(|ts| ts <= cutoffs.cutoff))
-        .collect())
+    let mut eligible = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let rows = stmt
+            .query_map(
+                params![v7_max, cursor.as_deref(), sql_limit(page_size)],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some(last.clone());
+        }
+        for id in rows {
+            if uuid_v7_time(&id).is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push(id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn eligible_outbound_bindings(
@@ -1527,29 +2315,57 @@ fn eligible_outbound_bindings(
     let mut stmt = conn.prepare(
         "SELECT b.message_id FROM outbound_message_bindings b
          WHERE SUBSTR(b.message_id, 15, 1) = '7' AND b.message_id <= ?1
+           AND b.message_id NOT IN (SELECT id FROM _hb_prune_kept_messages)
+           AND b.message_id NOT IN (SELECT id FROM _hb_planned_receipts)
            AND NOT EXISTS (SELECT 1 FROM message_attempts a WHERE a.message_id = b.message_id)
-           AND NOT EXISTS (SELECT 1 FROM thread_lineage l WHERE l.report_message_id = b.message_id)
+           AND NOT EXISTS (SELECT 1 FROM thread_lineage l
+                           WHERE l.report_message_id = b.message_id
+                             AND l.id NOT IN (SELECT id FROM _hb_planned_lineage))
            AND NOT EXISTS (SELECT 1 FROM scheduled_messages s
                            WHERE s.message_id = b.message_id AND s.state IN ('waiting', 'sending'))
+           AND (?2 IS NULL OR b.message_id > ?2)
          ORDER BY b.message_id
-         LIMIT ?2",
+         LIMIT ?3",
     )?;
-    let rows = stmt
-        .query_map(params![v7_max, sql_limit(limit)], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|id| uuid_v7_time(id).is_some_and(|ts| ts <= cutoffs.cutoff))
-        .collect())
+    let mut eligible = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let rows = stmt
+            .query_map(
+                params![v7_max, cursor.as_deref(), sql_limit(page_size)],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some(last.clone());
+        }
+        for id in rows {
+            if uuid_v7_time(&id).is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push(id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn prune_messages_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
+    guards: &HistoryGuards,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
+    refresh_message_and_link_guards(conn, guards)?;
     let mut deleted = 0;
     let mut filled = false;
 
@@ -1598,20 +2414,40 @@ fn select_dated_ids(
     limit: usize,
 ) -> Result<Vec<String>, AppError> {
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt
-        .query_map(params![cutoffs.sql, sql_limit(limit)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, raw)| parse_ts(raw).is_some_and(|ts| ts <= cutoffs.cutoff))
-        .map(|(id, _)| id)
-        .collect())
-}
-
-fn is_needed(raw_id: &str, needed: &HashSet<Uuid>) -> bool {
-    Uuid::parse_str(raw_id).is_ok_and(|id| needed.contains(&id))
+    let mut eligible = Vec::new();
+    let mut cursor: Option<(String, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if eligible.len() >= limit {
+            break;
+        }
+        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
+        let (c_at, c_id) = match &cursor {
+            Some((at, id)) => (Some(at.as_str()), Some(id.as_str())),
+            None => (None, None),
+        };
+        let rows = stmt
+            .query_map(
+                params![cutoffs.sql, c_at, c_id, sql_limit(page_size)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        if let Some(last) = rows.last() {
+            cursor = Some((last.1.clone(), last.0.clone()));
+        }
+        for (id, raw) in rows {
+            if parse_ts(&raw).is_some_and(|ts| ts <= cutoffs.cutoff) {
+                eligible.push(id);
+                if eligible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if fetched < page_size {
+            break;
+        }
+    }
+    Ok(eligible)
 }
 
 fn parse_ts(raw: &str) -> Option<DateTime<Utc>> {

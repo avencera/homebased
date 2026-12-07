@@ -18,8 +18,9 @@ use crate::daemon::compaction_log::{
 };
 use crate::error::AppError;
 use crate::home::{Home, MESSAGE_DELIVERY_LOCK, RUNNER_LOCK_FILE};
-use crate::store::{HistoryPruneReport, Store, Tombstone};
-use crate::t3::T3Env;
+use crate::machine::MachineId;
+use crate::store::{HistoryGuards, HistoryPruneReport, Store, Tombstone};
+use crate::t3::{Freshness, T3Env};
 
 /// Whether a pass removes what it plans to prune
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,13 +97,25 @@ pub fn run_pass(
         maintain_logs(home, config, started_at, &mut failures);
     }
 
+    // T3 threads run before DB history pruning so freshly deleted local child
+    // threads are visible when deciding which attached child-thread links ended;
+    // a T3 problem only marks its own part of the report
+    let t3_report = super::t3::run(t3, &store, checkout_root, &config.t3, mode, stop);
+
     let history = if let Some(max_age) = config.history_max_age
         && !stop()
     {
         let age = chrono::Duration::from_std(max_age).map_err(|error| AppError::Internal {
             message: format!("history_max_age out of range: {error}"),
         })?;
-        store.prune_history(started_at - age, started_at, mode == PassMode::DryRun, stop)?
+        match started_at.checked_sub_signed(age) {
+            Some(cutoff) => {
+                let guards = history_guards(home, t3, &store, mode, &decided, &done)?;
+                store.prune_history(cutoff, &guards, mode == PassMode::DryRun, stop)?
+            }
+            // an extreme duration whose cutoff precedes representable UTC dates matches no rows
+            None => HistoryPruneReport::default(),
+        }
     } else {
         HistoryPruneReport::default()
     };
@@ -113,10 +126,6 @@ pub fn run_pass(
         let _ = store.wal_checkpoint_passive()?;
         store.optimize()?;
     }
-
-    // T3 threads come after homebased's own output, and a T3 problem only
-    // marks its own part of the report
-    let t3 = super::t3::run(t3, &store, checkout_root, &config.t3, mode, stop);
 
     let (bytes, free_bytes) = store.database_usage()?;
     let incremental_vacuum = store.auto_vacuum_incremental()?;
@@ -135,7 +144,7 @@ pub fn run_pass(
             reclaimed_bytes,
         },
     );
-    report.t3 = Some(t3);
+    report.t3 = Some(t3_report);
     Ok(report)
 }
 
@@ -302,11 +311,79 @@ fn tombstone(entry: &Entry, verdict: Verdict) -> Option<Tombstone> {
     })
 }
 
+/// Build external disk and T3 guards for [`Store::prune_history`]
+fn history_guards(
+    home: &Home,
+    t3: &T3Env,
+    store: &Store,
+    mode: PassMode,
+    decided: &[(&Entry, Verdict)],
+    done: &[bool],
+) -> Result<HistoryGuards, AppError> {
+    let mut guards = HistoryGuards::default();
+    for ((entry, verdict), &removed) in decided.iter().zip(done) {
+        if removed {
+            if mode == PassMode::DryRun
+                && let Some(t) = tombstone(entry, *verdict)
+            {
+                guards
+                    .planned_tombstones
+                    .insert((t.kind.as_str(), t.id.to_string()));
+            }
+            continue;
+        }
+        match &entry.owner {
+            Owner::Record { id } | Owner::Delivery { id } => {
+                guards.kept_records.insert(*id);
+            }
+            Owner::Slot { .. } => {
+                guards.kept_clones.push(entry.path.clone());
+            }
+            Owner::Message { id } => {
+                guards.kept_messages.insert(*id);
+            }
+            Owner::Unreferenced if entry.kind == OutputKind::Message => {
+                if let Some(id) = entry
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| Uuid::parse_str(name).ok())
+                {
+                    guards.kept_messages.insert(id);
+                }
+            }
+            Owner::Service { .. } | Owner::Unreferenced => {}
+        }
+    }
+
+    // mark local child-thread links whose child T3 thread is confirmed deleted
+    // from local T3 state so reported links can be cleaned up without breaking
+    // follow-up reports on live or pinned child threads
+    if let Some(local) = std::fs::read_to_string(home.machine_id_path())
+        .ok()
+        .and_then(|raw| raw.trim().parse::<MachineId>().ok())
+        && let Ok(snapshot) = crate::t3::thread_index(t3, Freshness::Latest)
+    {
+        for link in store.thread_links()? {
+            if link.lineage.child.machine == local
+                && snapshot.thread(&link.lineage.child.t3_thread).is_none()
+            {
+                guards
+                    .dead_local_child_links
+                    .insert(link.lineage.id.to_string());
+            }
+        }
+    }
+    Ok(guards)
+}
+
 /// Remove one task, job, message, or unreferenced directory, or a slot clone;
 /// returns `false` when a concurrent owner reclaimed the entry before removal
 fn remove(store: &Store, entry: &Entry, trash: &Path) -> Result<bool, AppError> {
     if entry.kind == OutputKind::Message {
-        if disk::lock_held(&entry.path.join(MESSAGE_DELIVERY_LOCK)) {
+        if disk::lock_held(&entry.path.join(MESSAGE_DELIVERY_LOCK))
+            || entry.path.join("t3-pending").exists()
+        {
             return Ok(false);
         }
         if let Owner::Message { id } = entry.owner
