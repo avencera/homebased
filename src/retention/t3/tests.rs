@@ -1985,3 +1985,43 @@ fn a_thread_homebased_names_after_the_plan_is_not_deleted() {
     assert!(applied.failures.is_empty(), "{:?}", applied.failures);
     assert_eq!(recorder.deleted, ["first", "middle"]);
 }
+
+#[test]
+fn a_rolled_back_subagent_and_its_parent_age_out() {
+    let setup = Setup::new();
+    setup
+        .state()
+        .thread("parent", 30)
+        .subagent("child", "parent", 29)
+        .task("task-1", "parent", Some("child"), "rolled_back", None);
+
+    let pass = planned(setup.pass(&T3Rule::default(), PassMode::DryRun));
+    assert_eq!(ids(&pass), ["child", "parent"]);
+
+    // the pre-delete check treats rolled_back as ended too
+    let fresh = Setup::new();
+    let state = fresh.state();
+    state.thread("parent", 30).subagent("child", "parent", 29);
+    let (snapshot, plan) = plan_all(&fresh);
+    assert_eq!(plan.order.len(), 2);
+    state.task("task-1", "parent", Some("child"), "rolled_back", None);
+    let noop = |_: &str| {};
+    let mut recorder = Recorder {
+        deleted: Vec::new(),
+        on_delete: &noop,
+    };
+    let applied = apply(
+        &mut Guard {
+            state: &fresh.state_path(),
+            cutoff: Utc::now() - chrono::Duration::days(7),
+            homebased: &mut || Ok(References::default()),
+        },
+        &snapshot,
+        &plan,
+        &plan.order,
+        &mut recorder,
+        &|| false,
+    );
+    assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+    assert_eq!(recorder.deleted, ["child", "parent"]);
+}

@@ -536,7 +536,7 @@ struct Snapshot {
 
 const RUN_DONE: &str = "('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')";
 const REQUEST_DONE: &str = "('resolved', 'expired', 'cancelled')";
-const TASK_DONE: &str = "('completed', 'failed', 'cancelled', 'interrupted')";
+const TASK_DONE: &str = "('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')";
 
 /// What a pass reads differently across the T3 versions it supports
 #[derive(Debug, Clone, Copy)]

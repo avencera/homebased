@@ -108,7 +108,7 @@ A pass never deletes a thread that:
   database without the `completion_delivery_state` column keeps the delivery
   state only in the task's payload, which the pass reads there)
 - has effects T3 has not run yet
-- is the source or the target of a merge-back its target has not consumed
+- is the source or the target of a merge-back whose live target has not consumed it
 - has background work T3 keeps going after a run ends: a command, monitor,
   tool, or subagent still running (not idle, and not from a run T3 rolled
   back), a provider background task, or a pull request watch
