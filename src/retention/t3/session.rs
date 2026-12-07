@@ -54,6 +54,7 @@ impl DeleteError {
 /// Authenticated T3 handle for one retention pass
 pub(super) struct Session {
     client: Arc<T3Client>,
+    env: T3Env,
     /// Scopes this pass's command ids
     pass: Uuid,
     closed: bool,
@@ -65,14 +66,10 @@ impl Session {
     pub(super) fn open(env: &T3Env) -> Result<Self, String> {
         let client = open_scoped_client(env);
         let setup_client = Arc::clone(&client);
+        let setup_env = env.clone();
         let opened = run_on_client_runtime(&client, async move {
-            let descriptor = setup_client
-                .check_server_with_timeout(CALL_TIMEOUT)
-                .await
-                .map_err(|failure| failure.detail())?;
-            require_purging_server(&descriptor)?;
             setup_client
-                .connect_ws(CALL_TIMEOUT)
+                .connect_ws_verified(CALL_TIMEOUT, Some(require_purging_server), Some(&setup_env))
                 .await
                 .map_err(|failure| failure.detail())?;
             Ok::<(), String>(())
@@ -88,6 +85,7 @@ impl Session {
         }
         Ok(Self {
             client,
+            env: env.clone(),
             pass: Uuid::now_v7(),
             closed: false,
         })
@@ -104,9 +102,16 @@ impl Session {
             "threadId": thread,
         });
         let client = Arc::clone(&self.client);
+        let caller_env = self.env.clone();
         let exit = run_on_client_runtime(&self.client, async move {
             client
-                .call_rpc(DISPATCH_METHOD, &payload, CALL_TIMEOUT)
+                .call_rpc_verified(
+                    DISPATCH_METHOD,
+                    &payload,
+                    CALL_TIMEOUT,
+                    require_purging_server,
+                    Some(&caller_env),
+                )
                 .await
         })
         .map_err(DeleteError::Broken)?

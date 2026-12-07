@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -26,6 +26,7 @@ use tokio::time;
 use tokio_websockets::{ClientBuilder, Error as WsError, Message, WebSocketStream, upgrade};
 
 use super::{ApiFailure, ORCHESTRATION_PROTOCOL, percent_encode};
+use crate::callback::send_check::SendCheck;
 
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -73,6 +74,7 @@ pub(super) struct WsConnection {
     id: u64,
     cmd_tx: mpsc::UnboundedSender<MuxCommand>,
     alive: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
     next_request: Arc<AtomicU64>,
 }
 
@@ -80,11 +82,16 @@ enum MuxCommand {
     Request {
         id: String,
         frame: String,
+        deadline: Instant,
+        before_send: Option<SendCheck>,
         reply: oneshot::Sender<Result<Exit, CallError>>,
     },
     Cancel {
         id: String,
         close_if_idle: bool,
+    },
+    Drain {
+        done: oneshot::Sender<()>,
     },
     Close {
         done: oneshot::Sender<()>,
@@ -92,13 +99,12 @@ enum MuxCommand {
 }
 
 impl WsConnection {
-    /// Connect to `origin/ws` with `ticket` and spawn the multiplexer task
+    /// Connect to `origin/ws` with `ticket` before `deadline` and spawn the multiplexer task
     pub(super) async fn connect(
         origin: &str,
         ticket: &str,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<Self, UpgradeError> {
-        let deadline = Instant::now() + timeout;
         let authority = origin
             .strip_prefix("http://")
             .ok_or_else(|| UpgradeError::Unavailable("T3 origin is not http".into()))?;
@@ -110,7 +116,7 @@ impl WsConnection {
                 UpgradeError::Unavailable(format!("T3 origin {authority} is not an IP address"))
             })?;
 
-        let stream = time::timeout(remaining(deadline)?, TcpStream::connect(&address))
+        let stream = time::timeout(remaining_connect(deadline)?, TcpStream::connect(&address))
             .await
             .map_err(|_| UpgradeError::Unavailable("T3 WebSocket connect timed out".into()))?
             .map_err(|error| {
@@ -126,7 +132,7 @@ impl WsConnection {
             UpgradeError::Unavailable(format!("invalid T3 WebSocket URI: {error}"))
         })?;
         let builder = ClientBuilder::from_uri(uri);
-        let (socket, _) = time::timeout(remaining(deadline)?, builder.connect_on(stream))
+        let (socket, _) = time::timeout(remaining_connect(deadline)?, builder.connect_on(stream))
             .await
             .map_err(|_| UpgradeError::Unavailable("T3 WebSocket upgrade timed out".into()))?
             .map_err(|error| match error {
@@ -138,13 +144,20 @@ impl WsConnection {
 
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let alive = Arc::new(AtomicBool::new(true));
+        let in_flight = Arc::new(AtomicUsize::new(0));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_mux(socket, cmd_rx, Arc::clone(&alive)));
+        tokio::spawn(run_mux(
+            socket,
+            cmd_rx,
+            Arc::clone(&alive),
+            Arc::clone(&in_flight),
+        ));
 
         Ok(Self {
             id,
             cmd_tx,
             alive,
+            in_flight,
             next_request: Arc::new(AtomicU64::new(1)),
         })
     }
@@ -157,12 +170,28 @@ impl WsConnection {
         self.alive.load(Ordering::Acquire) && !self.cmd_tx.is_closed()
     }
 
-    /// Send one Effect-RPC request and await its matching `Exit` within `timeout`
-    pub(super) async fn call(
+    /// Whether any RPC has been written on this socket and still awaits its `Exit`
+    pub(super) fn has_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    /// Stop accepting new requests on this socket immediately
+    pub(super) fn mark_draining(&self) {
+        self.alive.store(false, Ordering::Release);
+    }
+
+    /// Send one Effect-RPC request and await its matching `Exit` before `deadline`
+    ///
+    /// When `before_send` is set, the multiplexer runs it on a blocking thread
+    /// immediately before writing request bytes onto the WebSocket, so a
+    /// blocking eligibility check never panics on Tokio and never races behind
+    /// earlier queued writes
+    pub(super) async fn call_checked(
         &self,
         tag: &str,
         payload: &Value,
-        timeout: Duration,
+        deadline: Instant,
+        before_send: Option<SendCheck>,
     ) -> Result<Exit, CallError> {
         if !self.is_alive() {
             return Err(CallError {
@@ -170,6 +199,12 @@ impl WsConnection {
                 sent: false,
             });
         }
+        let Some(wait) = remaining_call(deadline) else {
+            return Err(CallError {
+                failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
+                sent: false,
+            });
+        };
         let id = self
             .next_request
             .fetch_add(1, Ordering::Relaxed)
@@ -188,6 +223,8 @@ impl WsConnection {
             .send(MuxCommand::Request {
                 id: id.clone(),
                 frame,
+                deadline,
+                before_send,
                 reply: reply_tx,
             })
             .is_err()
@@ -204,7 +241,7 @@ impl WsConnection {
             id: Some(id.clone()),
         };
 
-        match time::timeout(timeout, reply_rx).await {
+        match time::timeout(wait, reply_rx).await {
             Ok(Ok(result)) => {
                 cancel_guard.disarm();
                 result
@@ -233,7 +270,20 @@ impl WsConnection {
         }
     }
 
-    /// Close the WebSocket cleanly within a bounded timeout
+    /// Stop accepting new calls, let all already-sent RPCs finish, then close
+    pub(super) async fn drain(&self) {
+        self.alive.store(false, Ordering::Release);
+        let (done_tx, done_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(MuxCommand::Drain { done: done_tx })
+            .is_ok()
+        {
+            let _ = done_rx.await;
+        }
+    }
+
+    /// Close the WebSocket immediately within a bounded timeout (for shutdown)
     pub(super) async fn close(&self) {
         self.alive.store(false, Ordering::Release);
         let (done_tx, done_rx) = oneshot::channel();
@@ -273,22 +323,89 @@ async fn run_mux(
     mut socket: WebSocketStream<TcpStream>,
     mut cmd_rx: mpsc::UnboundedReceiver<MuxCommand>,
     alive: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
 ) {
     let mut pending: HashMap<String, oneshot::Sender<Result<Exit, CallError>>> = HashMap::new();
+    let mut draining = false;
+    let mut drain_done: Vec<oneshot::Sender<()>> = Vec::new();
     let mut close_done: Option<oneshot::Sender<()>> = None;
     let mut failure: Option<ApiFailure> = None;
 
     loop {
+        if draining && pending.is_empty() {
+            let _ = time::timeout(WS_CLOSE_TIMEOUT, socket.close()).await;
+            break;
+        }
+
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(MuxCommand::Request { id, frame, reply }) => {
+                    Some(MuxCommand::Request { id, frame, deadline, before_send, reply }) => {
                         if reply.is_closed() {
                             continue;
                         }
-                        match time::timeout(WS_WRITE_TIMEOUT, socket.send(Message::text(frame))).await {
+                        if draining {
+                            let _ = reply.send(Err(CallError {
+                                failure: ApiFailure::Unavailable("T3 WebSocket is draining".into()),
+                                sent: false,
+                            }));
+                            continue;
+                        }
+                        if let Some(check) = before_send {
+                            let Some(left) = remaining_call(deadline) else {
+                                let _ = reply.send(Err(CallError {
+                                    failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
+                                    sent: false,
+                                }));
+                                continue;
+                            };
+                            // run on a blocking thread because production SendCheck calls Handle::block_on
+                            let check_result = time::timeout(
+                                left,
+                                tokio::task::spawn_blocking(move || check()),
+                            )
+                            .await;
+                            match check_result {
+                                Ok(Ok(Ok(()))) => {}
+                                Ok(Ok(Err(send_failure))) => {
+                                    let _ = reply.send(Err(CallError {
+                                        failure: ApiFailure::Delivery(send_failure),
+                                        sent: false,
+                                    }));
+                                    continue;
+                                }
+                                Ok(Err(join_err)) => {
+                                    let _ = reply.send(Err(CallError {
+                                        failure: ApiFailure::Unavailable(format!(
+                                            "eligibility check worker failed: {join_err}"
+                                        )),
+                                        sent: false,
+                                    }));
+                                    continue;
+                                }
+                                Err(_) => {
+                                    let _ = reply.send(Err(CallError {
+                                        failure: ApiFailure::Unavailable(
+                                            "T3 eligibility check timed out".into(),
+                                        ),
+                                        sent: false,
+                                    }));
+                                    continue;
+                                }
+                            }
+                        }
+                        let Some(left) = remaining_call(deadline) else {
+                            let _ = reply.send(Err(CallError {
+                                failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
+                                sent: false,
+                            }));
+                            continue;
+                        };
+                        let write_limit = left.min(WS_WRITE_TIMEOUT);
+                        match time::timeout(write_limit, socket.send(Message::text(frame))).await {
                             Ok(Ok(())) => {
                                 pending.insert(id, reply);
+                                in_flight.store(pending.len(), Ordering::Release);
                             }
                             Ok(Err(error)) => {
                                 let detail = format!("send RPC: {error}");
@@ -312,9 +429,15 @@ async fn run_mux(
                     }
                     Some(MuxCommand::Cancel { id, close_if_idle }) => {
                         pending.remove(&id);
+                        in_flight.store(pending.len(), Ordering::Release);
                         if close_if_idle && pending.is_empty() {
                             break;
                         }
+                    }
+                    Some(MuxCommand::Drain { done }) => {
+                        draining = true;
+                        alive.store(false, Ordering::Release);
+                        drain_done.push(done);
                     }
                     Some(MuxCommand::Close { done }) => {
                         close_done = Some(done);
@@ -354,6 +477,7 @@ async fn run_mux(
                                         if let Some(req_id) = request_id_string(entry.get("requestId"))
                                             && let Some(reply) = pending.remove(&req_id)
                                         {
+                                            in_flight.store(pending.len(), Ordering::Release);
                                             let outcome = decode_exit(entry.get("exit")).map_err(
                                                 |error| CallError {
                                                     failure: error,
@@ -444,6 +568,7 @@ async fn run_mux(
             sent: true,
         }));
     }
+    in_flight.store(0, Ordering::Release);
 
     // queued requests never touched the socket (`sent: false`), so callers can safely reconnect
     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -454,13 +579,16 @@ async fn run_mux(
                     sent: false,
                 }));
             }
-            MuxCommand::Close { done } => {
+            MuxCommand::Drain { done } | MuxCommand::Close { done } => {
                 let _ = done.send(());
             }
             MuxCommand::Cancel { .. } => {}
         }
     }
 
+    for done in drain_done {
+        let _ = done.send(());
+    }
     if let Some(done) = close_done {
         let _ = done.send(());
     }
@@ -491,11 +619,17 @@ fn decode_exit(exit: Option<&Value>) -> Result<Exit, ApiFailure> {
     }
 }
 
-fn remaining(deadline: Instant) -> Result<Duration, UpgradeError> {
+fn remaining_connect(deadline: Instant) -> Result<Duration, UpgradeError> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
         .ok_or_else(|| UpgradeError::Unavailable("T3 WebSocket connect timed out".into()))
+}
+
+fn remaining_call(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
 }
 
 #[cfg(test)]
@@ -530,11 +664,16 @@ mod tests {
         });
 
         let started = Instant::now();
-        let conn = WsConnection::connect(&origin, "ticket", Duration::from_secs(2))
+        let conn = WsConnection::connect(&origin, "ticket", started + Duration::from_secs(2))
             .await
             .unwrap();
         let result = conn
-            .call("test.trickle", &json!({}), Duration::from_millis(300))
+            .call_checked(
+                "test.trickle",
+                &json!({}),
+                Instant::now() + Duration::from_millis(300),
+                None,
+            )
             .await;
 
         assert!(
@@ -582,14 +721,15 @@ mod tests {
             while socket.next().await.is_some() {}
         });
 
-        let conn = WsConnection::connect(&origin, "ticket", Duration::from_secs(2))
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let conn = WsConnection::connect(&origin, "ticket", deadline)
             .await
             .unwrap();
         let p1 = json!({ "n": 1 });
         let p2 = json!({ "n": 2 });
         let (first, second) = tokio::join!(
-            conn.call("rpc.one", &p1, Duration::from_secs(2)),
-            conn.call("rpc.two", &p2, Duration::from_secs(2)),
+            conn.call_checked("rpc.one", &p1, deadline, None),
+            conn.call_checked("rpc.two", &p2, deadline, None),
         );
         assert!(matches!(first, Ok(Exit::Success(val)) if val == json!({ "n": 1 })));
         assert!(matches!(second, Ok(Exit::Success(val)) if val == json!({ "n": 2 })));

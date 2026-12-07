@@ -80,7 +80,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::{Builder, Uuid};
 
-use self::client::{DESCRIPTOR_TIMEOUT, IssueError, T3Cli, fetch_descriptor, load_runtime};
+use self::client::{
+    ClientHandle, DESCRIPTOR_TIMEOUT, IssueError, T3Cli, fetch_descriptor, load_runtime,
+};
 use crate::callback::send_check::{SendCheck, SendFailure};
 use crate::domain::ThreadId;
 
@@ -1271,7 +1273,7 @@ fn with_owner<F, Fut>(
     action: F,
 ) -> Result<WakeOutcome, SendFailure>
 where
-    F: FnOnce(Arc<T3Client>, PathBuf, String) -> Fut + Send + 'static,
+    F: FnOnce(ClientHandle, PathBuf, String) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), ApiFailure>> + Send + 'static,
 {
     match find_thread(&env.userdata(), provider_thread) {
@@ -1288,7 +1290,7 @@ fn with_t3_thread<F, Fut>(
     action: F,
 ) -> Result<WakeOutcome, SendFailure>
 where
-    F: FnOnce(Arc<T3Client>, PathBuf, String) -> Fut + Send + 'static,
+    F: FnOnce(ClientHandle, PathBuf, String) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), ApiFailure>> + Send + 'static,
 {
     let state = state_path(&env.userdata());
@@ -1412,10 +1414,10 @@ pub(crate) async fn probe_async(env: &T3Env) -> ProbeReport {
         .checks
         .push(passed("token_issue", "short-lived session token issued"));
 
-    let probe_client =
+    let probe_guard =
         T3Client::from_issued_session(env.clone(), runtime.pid, runtime.origin, descriptor, issued);
-    let status = v2::probe_api(&probe_client, &mut report.checks).await;
-    probe_client.shutdown().await;
+    let status = v2::probe_api(&probe_guard.handle(env), &mut report.checks).await;
+    probe_guard.finish().await;
     report.finish(status)
 }
 

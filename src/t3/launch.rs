@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::client::{
-    IssueError, T3Cli, T3Client, load_runtime, with_client_async, with_client_blocking,
+    ClientHandle, IssueError, T3Cli, load_runtime, with_client_async, with_client_blocking,
 };
 use super::git::{BaseProblem, CLONE_TIMEOUT, Git, RepoKey, RepoSelector};
 use super::rpc::Exit;
@@ -689,7 +689,7 @@ fn set_icon_blocking(
 /// Set or clear a project's icon through `POST /api/projects/mutate`, the route
 /// T3's web client uses, since the `t3` CLI has no icon command
 async fn set_icon(
-    client: &T3Client,
+    client: &ClientHandle,
     project_id: &str,
     change: &IconChange,
 ) -> Result<(), LaunchError> {
@@ -1256,7 +1256,7 @@ fn model_selection(spec: &LaunchSpec, project: &T3Project) -> Result<Value, Laun
 
 /// A refusal with the enabled provider instances added, since the usual cause
 /// is a `--provider` that is disabled there; any other error as it was
-async fn with_providers(error: LaunchError, client: &T3Client) -> LaunchError {
+async fn with_providers(error: LaunchError, client: &ClientHandle) -> LaunchError {
     let LaunchError::Refused(detail) = error else {
         return error;
     };
@@ -1275,7 +1275,7 @@ async fn with_providers(error: LaunchError, client: &T3Client) -> LaunchError {
 
 /// Enabled instances from `server.getConfig`, or `None` when the call fails
 /// or its answer has no provider list
-async fn enabled_providers(client: &T3Client) -> Option<Vec<ProviderInstance>> {
+async fn enabled_providers(client: &ClientHandle) -> Option<Vec<ProviderInstance>> {
     let Ok(Exit::Success(config)) = client
         .call_rpc(CONFIG_METHOD, &json!({}), CONFIG_TIMEOUT)
         .await

@@ -77,7 +77,7 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::client::T3Client;
+use super::client::ClientHandle;
 use super::rpc::Exit;
 use super::state::with_db;
 use super::{
@@ -936,7 +936,7 @@ fn message_from_row(
 /// An archived thread is unarchived first. V2 would run the turn while the
 /// thread stays archived, where nobody sees it
 pub(super) async fn start_turn(
-    client: &T3Client,
+    client: &ClientHandle,
     archived: bool,
     thread_id: &str,
     text: &str,
@@ -969,7 +969,7 @@ pub(super) async fn start_turn(
 /// [`TurnStart::Auto`] T3 refuses it while a run is active; with
 /// [`TurnStart::AfterActive`] it waits behind that run
 pub(super) async fn compact(
-    client: &T3Client,
+    client: &ClientHandle,
     thread_id: &str,
     key: &str,
     start: TurnStart,
@@ -985,7 +985,7 @@ pub(super) async fn compact(
 /// The command id derives from the run, so a retried settle for the same
 /// report is one command to T3
 pub(super) async fn settle(
-    client: &T3Client,
+    client: &ClientHandle,
     thread_id: &str,
     run: &str,
 ) -> Result<(), ApiFailure> {
@@ -1003,7 +1003,7 @@ pub(super) async fn settle(
 ///
 /// The command id derives from the run, so a retry is one command to T3
 pub(super) async fn interrupt(
-    client: &T3Client,
+    client: &ClientHandle,
     thread_id: &str,
     run: &str,
     reason: &str,
@@ -1023,7 +1023,7 @@ pub(super) async fn interrupt(
 /// `key` names the state stopped, such as the active run, so a retry is one
 /// command while a stop after a later run is another
 pub(super) async fn stop(
-    client: &T3Client,
+    client: &ClientHandle,
     thread_id: &str,
     key: &str,
     reason: &str,
@@ -1040,7 +1040,7 @@ pub(super) async fn stop(
 
 /// Answer the pending question `request` of `thread_id`
 pub(super) async fn respond(
-    client: &T3Client,
+    client: &ClientHandle,
     thread_id: &str,
     request: &str,
     answers: &Value,
@@ -1096,7 +1096,7 @@ pub(super) fn pending_requests(path: &Path) -> Result<Vec<super::PendingRequest>
 }
 
 pub(super) async fn dispatch(
-    client: &T3Client,
+    client: &ClientHandle,
     payload: &Value,
     before_send: Option<&crate::callback::send_check::SendCheck>,
 ) -> Result<(), ApiFailure> {
@@ -1143,7 +1143,7 @@ pub(super) fn is_archived(state: &Path, thread_id: &str) -> bool {
 }
 
 /// Check the dispatch contract with an unknown thread, which starts no turn
-pub(super) async fn probe_api(client: &T3Client, checks: &mut Vec<ProbeCheck>) -> ProbeStatus {
+pub(super) async fn probe_api(client: &ClientHandle, checks: &mut Vec<ProbeCheck>) -> ProbeStatus {
     let payload = dispatch_payload(
         &Uuid::now_v7().to_string(),
         &Uuid::now_v7().to_string(),
