@@ -22,11 +22,16 @@ use crate::domain::API_VERSION;
 use crate::error::AppError;
 use crate::message::MessageId;
 use crate::message::schedule::{
-    AttemptOutcome, ScheduleMessageRequest, ScheduledMessage, ScheduledMessageList, ScheduledState,
+    AttemptOutcome, MAX_IN_FLIGHT, ScheduleMessageRequest, ScheduledMessage, ScheduledMessageList,
+    ScheduledState,
 };
 
 /// How soon the loop looks again after a store call failed
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// Upper bound on one send attempt so a live task settles well before its claim
+/// lease expires and cannot race with a reclaimed retry
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
 /// Save a message to send at its time
 ///
@@ -98,14 +103,26 @@ pub(super) async fn run(state: AppState) {
     // daemon was down goes out at start
     let mut next_due: Option<Instant> = None;
     loop {
+        let saturated = attempts.len() >= MAX_IN_FLIGHT;
         tokio::select! {
-            () = changes.changed_or(next_due) => {}
+            () = changes.changed_or(next_due), if !saturated => {}
             Some(joined) = attempts.join_next() => {
                 if let Err(error) = joined {
                     warn!("scheduled message attempt panicked: {error}");
                 }
-                continue;
+                if !saturated {
+                    continue;
+                }
             }
+        }
+        // reap finished attempts before checking capacity so freed slots count immediately
+        while let Some(joined) = attempts.try_join_next() {
+            if let Err(error) = joined {
+                warn!("scheduled message attempt panicked: {error}");
+            }
+        }
+        if attempts.len() >= MAX_IN_FLIGHT {
+            continue;
         }
         next_due = Some(Instant::now() + RETRY_AFTER);
         let due = match call(&state.store, |reply| StoreMsg::ClaimDueScheduledMessages {
@@ -124,7 +141,7 @@ pub(super) async fn run(state: AppState) {
             attempts.spawn(attempt(state.clone(), message));
         }
         // a settled attempt commits, so a retry it schedules wakes this loop
-        // to read its new due time
+        // to read its new due time; an unsettled claim wakes at its lease expiry
         match call(&state.store, |reply| StoreMsg::NextScheduledMessageDue {
             reply,
         })
@@ -138,14 +155,31 @@ pub(super) async fn run(state: AppState) {
 
 async fn attempt(state: AppState, message: ScheduledMessage) {
     let id = message.id();
-    let outcome = match message_sender::send(&state, message.request, Timing::Scheduled).await {
-        Ok(response) => AttemptOutcome::Delivered(response),
-        Err(error) => AttemptOutcome::Failed(error),
+    let claim_expires = message.state.claim_expires_at();
+    let outcome = match tokio::time::timeout(
+        ATTEMPT_TIMEOUT,
+        message_sender::send(&state, message.request, Timing::Scheduled),
+    )
+    .await
+    {
+        Ok(Ok(response)) => AttemptOutcome::Delivered(response),
+        Ok(Err(error)) => AttemptOutcome::Failed(error),
+        Err(_) => AttemptOutcome::Failed(AppError::MessageOutcomeUnknown {
+            id,
+            machine: state.machine.identity.machine,
+            message: "scheduled message send timed out".into(),
+        }),
     };
+    let now = Utc::now();
+    // never overwrite a newer reclaimed attempt if this task outlived its lease
+    if claim_expires.is_some_and(|expires| now >= expires) {
+        warn!(%id, "scheduled message claim expired before settlement");
+        return;
+    }
     let settled = call(&state.store, |reply| StoreMsg::SettleScheduledMessage {
         id,
         outcome,
-        now: Utc::now(),
+        now,
         reply,
     })
     .await;

@@ -1531,3 +1531,185 @@ async fn schedule_ci_offloads_gauge_read_and_launches_admitted_job() {
     store.stop(None);
     store_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn reconcile_batches_observations_across_executing_runs() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    use ractor::Actor;
+
+    use super::{QueueActor, QueueArgs, QueueMsg, RunProcesses};
+    use crate::clock::Clock;
+    use crate::config::MemoryConfig;
+    use crate::daemon::actors::StoreActor;
+    use crate::daemon::actors::memory::{MemoryActor, MemoryArgs, MemoryLimits};
+    use crate::error::AppError;
+    use crate::fleet::protocol::ClusterProtocolVersion;
+    use crate::queue::CleanupFailure;
+    use crate::queue::checkpoint::Checkpoint;
+    use crate::queue::ci::{CiConfig, CommitFrom, CommitOrigin, JobClass, SlotCapacity};
+    use crate::queue::schedule::NoticeThresholds;
+    use crate::store::CancelResult;
+
+    #[derive(Default)]
+    struct BatchRecordingProcesses {
+        batches: Mutex<Vec<Vec<TaskId>>>,
+    }
+
+    impl RunProcesses for BatchRecordingProcesses {
+        async fn launch(
+            &self,
+            _task: TaskId,
+            prepared: Result<(), AppError>,
+        ) -> Result<(), AppError> {
+            prepared
+        }
+
+        async fn observe(&self, task: TaskId) -> Result<(), AppError> {
+            self.batches.lock().unwrap().push(vec![task]);
+            Ok(())
+        }
+
+        async fn observe_many(&self, tasks: &[TaskId]) -> Result<(), AppError> {
+            self.batches.lock().unwrap().push(tasks.to_vec());
+            Ok(())
+        }
+
+        fn signal_stop(&self, _task: TaskId, _result: &CancelResult) {}
+
+        fn request_yield(&self, _checkpoint: &Checkpoint) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        async fn cleanup(
+            &self,
+            _row: crate::domain::TaskRow,
+            _protected: BTreeSet<Pid>,
+        ) -> Result<(), CleanupFailure> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+    home.ensure().unwrap();
+    let machine = MachineId::new();
+    let class = JobClass::parse("cpu").unwrap();
+    let store_conn = Store::open(&home.db_path()).unwrap();
+    store_conn
+        .set_ci_capacity(machine, &class, SlotCapacity::try_from(2).unwrap())
+        .unwrap();
+    let resources = store_conn.resources_on(machine).unwrap();
+    assert_eq!(resources.len(), 2);
+
+    let mut expected_tasks = Vec::new();
+    for resource in &resources {
+        let job_id = JobId::new();
+        let spec = JobSpec::parse_value(&json!({
+            "api_version": 1,
+            "thread": uuid::Uuid::now_v7(),
+            "name": "batch-observe-test",
+            "cwd": dir.path(),
+            "priority": "medium",
+            "preempt": { "mode": "wait" },
+            "ci": { "class": "cpu", "kill_after": "10m" },
+            "steps": [{ "type": "task", "command": ["true"] }]
+        }))
+        .unwrap();
+        store_conn
+            .submit_job(&NewJob {
+                id: job_id,
+                machine,
+                origin: machine,
+                spec,
+                env: TaskEnv {
+                    path: "/bin:/usr/bin".into(),
+                    home: dir.path().display().to_string(),
+                },
+                origin_protocol: ClusterProtocolVersion(1),
+                submitted_at: Some(Utc::now()),
+                placement: None,
+            })
+            .unwrap();
+        let task = TaskId::new();
+        store_conn
+            .reserve_run(
+                machine,
+                job_id,
+                resource.resource.id,
+                task,
+                PathBuf::from("/bin/true"),
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(
+            store_conn
+                .cas_status(task, ProcessStatus::Queued, ProcessStatus::Running)
+                .unwrap()
+                .is_some()
+        );
+        store_conn.confirm_job_run_started(task).unwrap();
+        expected_tasks.push(task);
+    }
+    drop(store_conn);
+
+    let (store, store_handle) = Actor::spawn(None, StoreActor, home.db_path().into())
+        .await
+        .unwrap();
+    let (memory, memory_handle) = Actor::spawn(
+        None,
+        MemoryActor,
+        MemoryArgs {
+            limits: MemoryLimits::new(&MemoryConfig::default()),
+            store: store.clone(),
+            machine,
+        },
+    )
+    .await
+    .unwrap();
+    let processes = Arc::new(BatchRecordingProcesses::default());
+    let (queue, queue_handle) = Actor::spawn(
+        None,
+        QueueActor::new(),
+        QueueArgs {
+            home: home.clone(),
+            machine,
+            store: store.clone(),
+            processes: Arc::clone(&processes),
+            thresholds: NoticeThresholds::default(),
+            ci: CiConfig::default(),
+            commits: CommitOrigin {
+                from: CommitFrom::Remote,
+                program: PathBuf::from("/bin/true"),
+            },
+            memory: memory.clone(),
+            clock: Clock::System,
+        },
+    )
+    .await
+    .unwrap();
+
+    // wait for the initial reconcile pass to observe both executing runs in one batch
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = processes.batches.lock().unwrap().clone();
+        if !batches.is_empty() {
+            assert_eq!(batches[0].len(), 2, "expected one batch of 2: {batches:?}");
+            for task in &expected_tasks {
+                assert!(batches[0].contains(task));
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "reconcile did not observe runs");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = queue.cast(QueueMsg::Reconcile);
+    queue.stop(None);
+    let _ = queue_handle.await;
+    memory.stop(None);
+    let _ = memory_handle.await;
+    store.stop(None);
+    let _ = store_handle.await;
+}

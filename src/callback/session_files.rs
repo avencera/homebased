@@ -112,7 +112,11 @@ struct Listing {
     racy: bool,
     directories: Vec<PathBuf>,
     rollouts: Vec<(ThreadId, PathBuf)>,
+    /// `rollout-*.jsonl` files whose filenames carry no thread UUID
+    unindexed_rollouts: Vec<PathBuf>,
 }
+
+static CODEX_TREES: OnceLock<Mutex<HashMap<PathBuf, Tree>>> = OnceLock::new();
 
 /// Every rollout under the Codex `sessions` directory, by thread id
 ///
@@ -120,11 +124,25 @@ struct Listing {
 /// listed keeps that listing, so a walk of an unchanged tree costs one stat
 /// per directory
 pub(crate) fn codex_rollouts(sessions: &Path) -> Arc<HashMap<ThreadId, PathBuf>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Tree>>> = OnceLock::new();
-    let mut trees = lock(&CACHE);
+    let mut trees = lock(&CODEX_TREES);
     let tree = trees.entry(sessions.to_path_buf()).or_default();
     tree.refresh(sessions);
     Arc::clone(&tree.rollouts)
+}
+
+/// Candidate rollout files under the Codex `sessions` directory for `thread`
+///
+/// Returns every rollout whose filename names `thread`, plus any unindexed
+/// `rollout-*.jsonl` files without a thread UUID in their filename, so callers
+/// avoid opening unrelated rollouts while keeping newest-match semantics when
+/// one thread spans multiple files
+pub(crate) fn codex_thread_rollouts(sessions: &Path, thread: ThreadId) -> Vec<PathBuf> {
+    let mut trees = lock(&CODEX_TREES);
+    let tree = trees.entry(sessions.to_path_buf()).or_default();
+    tree.refresh(sessions);
+    let mut candidates = tree.by_thread.get(&thread).cloned().unwrap_or_default();
+    candidates.extend(tree.unindexed.iter().cloned());
+    candidates
 }
 
 /// The listings of one sessions tree and the index they make
@@ -132,6 +150,8 @@ pub(crate) fn codex_rollouts(sessions: &Path) -> Arc<HashMap<ThreadId, PathBuf>>
 struct Tree {
     listings: HashMap<PathBuf, Listing>,
     rollouts: Arc<HashMap<ThreadId, PathBuf>>,
+    by_thread: HashMap<ThreadId, Vec<PathBuf>>,
+    unindexed: Vec<PathBuf>,
 }
 
 impl Tree {
@@ -150,12 +170,24 @@ impl Tree {
         changed |= listings.len() != self.listings.len();
         self.listings = listings;
         if changed {
-            self.rollouts = Arc::new(
-                self.listings
-                    .values()
-                    .flat_map(|listing| listing.rollouts.iter().cloned())
-                    .collect(),
-            );
+            let mut by_thread: HashMap<ThreadId, Vec<PathBuf>> = HashMap::new();
+            let mut unindexed = Vec::new();
+            for listing in self.listings.values() {
+                for (id, path) in &listing.rollouts {
+                    by_thread.entry(*id).or_default().push(path.clone());
+                }
+                unindexed.extend(listing.unindexed_rollouts.iter().cloned());
+            }
+            let mut rollouts = HashMap::with_capacity(by_thread.len());
+            for (&id, paths) in &mut by_thread {
+                paths.sort();
+                if let Some(latest) = paths.last() {
+                    rollouts.insert(id, latest.clone());
+                }
+            }
+            self.by_thread = by_thread;
+            self.unindexed = unindexed;
+            self.rollouts = Arc::new(rollouts);
         }
     }
 
@@ -196,18 +228,31 @@ impl Tree {
             racy,
             directories: Vec::new(),
             rollouts: Vec::new(),
+            unindexed_rollouts: Vec::new(),
         };
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
             // a symlinked day directory is followed
             if path.is_dir() {
                 listing.directories.push(path);
-            } else if let Some(id) = rollout_id(&path) {
-                listing.rollouts.push((ThreadId(id), path));
+            } else if is_rollout_file(&path) {
+                if let Some(id) = rollout_id(&path) {
+                    listing.rollouts.push((ThreadId(id), path));
+                } else {
+                    listing.unindexed_rollouts.push(path);
+                }
             }
         }
         Some(listing)
     }
+}
+
+fn is_rollout_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
 }
 
 /// Thread id in a `rollout-<timestamp>-<thread id>.jsonl` file name
@@ -301,7 +346,9 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Missing, Reading, claude_transcript, codex_rollouts, read_cached};
+    use super::{
+        Missing, Reading, claude_transcript, codex_rollouts, codex_thread_rollouts, read_cached,
+    };
     use crate::domain::ThreadId;
 
     const SESSION: &str = "0199aaaa-1111-7000-8000-000000000001";
@@ -419,5 +466,30 @@ mod tests {
         assert_eq!(read_cached(&path, "partial", read), Some(2));
         assert_eq!(read_cached(&path, "partial", read), Some(2));
         assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn codex_thread_rollouts_returns_all_matches_for_one_thread_and_skips_others() {
+        let home = TempDir::new().unwrap();
+        let sessions = home.path().join("sessions");
+        let day1 = sessions.join("2026/10/02");
+        let day2 = sessions.join("2026/10/03");
+        fs::create_dir_all(&day1).unwrap();
+        fs::create_dir_all(&day2).unwrap();
+
+        let match1 = day1.join(format!("rollout-2026-10-02T10-00-00-{SESSION}.jsonl"));
+        let match2 = day2.join(format!("rollout-2026-10-03T11-00-00-{SESSION}.jsonl"));
+        let other = day2.join(format!("rollout-2026-10-03T12-00-00-{ROLLOUT}.jsonl"));
+        let unindexed = day2.join("rollout-custom.jsonl");
+        for path in [&match1, &match2, &other, &unindexed] {
+            fs::write(path, "").unwrap();
+        }
+
+        let thread: ThreadId = SESSION.parse().unwrap();
+        let found = codex_thread_rollouts(&sessions, thread);
+        assert!(found.contains(&match1));
+        assert!(found.contains(&match2));
+        assert!(found.contains(&unindexed));
+        assert!(!found.contains(&other));
     }
 }

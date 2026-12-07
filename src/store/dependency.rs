@@ -74,6 +74,47 @@ fn save_route_on(conn: &Connection, route: &OriginRoute) -> Result<(), AppError>
     Ok(())
 }
 
+/// Newest accepted route with the same coalesce key and execution machine that
+/// supersedes `route`, if any
+fn superseding_coalesced_task_on(
+    conn: &Connection,
+    route: &OriginRoute,
+) -> Result<Option<TaskId>, AppError> {
+    let key: Option<String> = conn
+        .query_row(
+            "SELECT coalesce_key FROM origin_routes WHERE task_id = ?1",
+            [route.task.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let newer: Option<String> = conn
+        .query_row(
+            "SELECT task_id FROM origin_routes
+             WHERE coalesce_key = ?1 AND task_id > ?2 AND json_valid(route_json)
+               AND json_extract(route_json, '$.execution_machine') = ?3
+             ORDER BY task_id DESC
+             LIMIT 1",
+            params![
+                key,
+                route.task.to_string(),
+                route.execution_machine.to_string()
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    newer
+        .map(|task| {
+            task.parse().map_err(|_| AppError::Internal {
+                message: format!("invalid task id {task} in origin routes"),
+            })
+        })
+        .transpose()
+}
+
 /// Save how a task ended; the first terminal outcome wins
 ///
 /// When the task owns the work of a chain, the chain ends with it
@@ -570,8 +611,11 @@ impl Store {
 
     /// Mark a waiting remote route as launching before its first send
     ///
-    /// A launching route is returned unchanged so a resend keeps its identity;
-    /// any other route is returned as saved for the caller to inspect
+    /// If a newer accepted route with the same coalesce key and execution
+    /// machine exists, the superseded waiting route is cancelled atomically
+    /// instead of launching. A launching route is returned unchanged so a
+    /// resend keeps its identity; any other route is returned as saved for the
+    /// caller to inspect
     pub fn begin_held_launch(&mut self, task: TaskId) -> Result<OriginRoute, AppError> {
         let tx = self
             .conn
@@ -589,11 +633,24 @@ impl Store {
                     message: format!("local held task {task} has no remote launch"),
                 });
             }
-            route.submission = SubmissionState::Held {
-                phase: HeldPhase::Launching,
-            };
-            route.last_updated_at = Utc::now();
-            save_route_on(&tx, &route)?;
+            if let Some(by) = superseding_coalesced_task_on(&tx, &route)? {
+                let cause = HeldCancellation::Superseded { by };
+                route.submission = SubmissionState::Held {
+                    phase: HeldPhase::Cancelled { cause },
+                };
+                append_unlaunched_event_on(
+                    &tx,
+                    &self.tasks_dir,
+                    &mut route,
+                    UnlaunchedEnding::Cancelled(cause),
+                )?;
+            } else {
+                route.submission = SubmissionState::Held {
+                    phase: HeldPhase::Launching,
+                };
+                route.last_updated_at = Utc::now();
+                save_route_on(&tx, &route)?;
+            }
         }
         tx.commit()?;
         Ok(route)
@@ -774,11 +831,14 @@ mod tests {
             (&launching, machine_terms(Some("fleet-update"))),
             (&elsewhere, machine_terms(Some("fleet-update"))),
             (&other_key, machine_terms(Some("other"))),
-            (&newest, machine_terms(Some("fleet-update"))),
         ] {
             store.insert_origin_route_with(route, &terms).unwrap();
         }
+        // `launching` starts before `newest` arrives, so it is left alone
         store.begin_held_launch(launching.task).unwrap();
+        store
+            .insert_origin_route_with(&newest, &machine_terms(Some("fleet-update")))
+            .unwrap();
 
         // the same request with other terms is a conflict
         assert!(
@@ -902,5 +962,82 @@ mod tests {
                 ))
             )]
         );
+    }
+
+    #[test]
+    fn begin_held_launch_cancels_superseded_coalesced_route_atomically() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        let machine = MachineId::new();
+        let other_machine = MachineId::new();
+
+        let older = held_route(machine);
+        let newer = held_route(machine);
+        let different_key = held_route(machine);
+        let different_machine = held_route(other_machine);
+
+        // simulate a crash between accepting `newer` and cancelling `older`:
+        // both remain waiting in the store without calling cancel_held_route
+        store
+            .insert_origin_route_with(&older, &machine_terms(Some("fleet-update")))
+            .unwrap();
+        store
+            .insert_origin_route_with(&different_key, &machine_terms(Some("other-job")))
+            .unwrap();
+        store
+            .insert_origin_route_with(&different_machine, &machine_terms(Some("fleet-update")))
+            .unwrap();
+        store
+            .insert_origin_route_with(&newer, &machine_terms(Some("fleet-update")))
+            .unwrap();
+
+        // attempting to release `older` atomically cancels it as superseded instead of launching
+        let older_result = store.begin_held_launch(older.task).unwrap();
+        assert!(matches!(
+            older_result.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Cancelled {
+                    cause: HeldCancellation::Superseded { by }
+                }
+            } if by == newer.task
+        ));
+        let event = terminal_callback(&store, older.task);
+        assert_eq!(event.event, crate::callback::EventKind::TaskCancelled);
+        assert_eq!(
+            event.cancel_reason,
+            Some(HeldCancellation::Superseded { by: newer.task })
+        );
+
+        // unrelated keys, other machines, and the newest route still launch normally
+        for unaffected in [&different_key, &different_machine, &newer] {
+            let launched = store.begin_held_launch(unaffected.task).unwrap();
+            assert!(matches!(
+                launched.submission,
+                SubmissionState::Held {
+                    phase: HeldPhase::Launching
+                }
+            ));
+        }
+
+        // even after `newer` is resolved as Accepted, an older waiting route still cannot release
+        store
+            .resolve_origin_route(newer.task, SubmissionState::Accepted)
+            .unwrap();
+        let very_old = held_route(machine);
+        // backdate by picking a task id earlier than `newer`
+        let mut backdated = very_old;
+        backdated.task = TaskId(uuid::Uuid::from_u128(newer.task.0.as_u128() - 1));
+        store
+            .insert_origin_route_with(&backdated, &machine_terms(Some("fleet-update")))
+            .unwrap();
+        let cancelled = store.begin_held_launch(backdated.task).unwrap();
+        assert!(matches!(
+            cancelled.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Cancelled {
+                    cause: HeldCancellation::Superseded { by }
+                }
+            } if by == newer.task
+        ));
     }
 }

@@ -6,11 +6,13 @@
 //! cleanup sweep exactly as before the seam existed. Simulation tests put
 //! seeded fake workers behind the same trait
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
+use std::sync::Arc;
 
 use nix::unistd::Pid;
 use ractor::ActorRef;
+use tokio::sync::watch;
 
 use crate::cleanup::{self, CleanupTiming, GroupOutcome, SweepOutcome};
 use crate::daemon::actors::supervisor::SupervisorMsg;
@@ -37,6 +39,16 @@ pub(crate) trait RunProcesses: Send + Sync + 'static {
     /// Watch the worker of a stored run; this never starts one
     fn observe(&self, task: TaskId) -> impl Future<Output = Result<(), AppError>> + Send;
 
+    /// Watch the workers of multiple stored runs, skipping any already watched
+    fn observe_many(&self, tasks: &[TaskId]) -> impl Future<Output = Result<(), AppError>> + Send {
+        async move {
+            for &task in tasks {
+                self.observe(task).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// Tell the worker that the store committed its stop marker
     fn signal_stop(&self, task: TaskId, result: &CancelResult);
 
@@ -57,6 +69,8 @@ pub(crate) struct Supervised {
     pub home: Home,
     /// Worker launch and watch owner
     pub supervisor: ActorRef<SupervisorMsg>,
+    /// Live set of tasks that already have a running `TaskActor`
+    pub watched: watch::Receiver<Arc<HashSet<TaskId>>>,
 }
 
 impl RunProcesses for Supervised {
@@ -70,8 +84,30 @@ impl RunProcesses for Supervised {
     }
 
     async fn observe(&self, task: TaskId) -> Result<(), AppError> {
+        if self.watched.borrow().contains(&task) {
+            return Ok(());
+        }
         call(&self.supervisor, |reply| SupervisorMsg::ObserveQueueRun {
             task,
+            reply,
+        })
+        .await
+    }
+
+    async fn observe_many(&self, tasks: &[TaskId]) -> Result<(), AppError> {
+        let unwatched: Vec<TaskId> = {
+            let watched = self.watched.borrow();
+            tasks
+                .iter()
+                .copied()
+                .filter(|task| !watched.contains(task))
+                .collect()
+        };
+        if unwatched.is_empty() {
+            return Ok(());
+        }
+        call(&self.supervisor, |reply| SupervisorMsg::ObserveQueueRuns {
+            tasks: unwatched,
             reply,
         })
         .await
