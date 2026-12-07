@@ -19,11 +19,14 @@ use super::{
     Deleter, References, T3KeepReason, T3Pass, T3Report, T3Rule, apply, plan, read_snapshot, run,
 };
 use crate::child_thread::{Lineage, LinkEnd, LinkId};
-use crate::domain::{TaskEnv, ThreadId};
+use crate::domain::{TaskEnv, TaskId, ThreadId};
 use crate::machine::MachineId;
 use crate::retention::PassMode;
+use crate::spec::NormalizedSpec;
 use crate::store::Store;
-use crate::submission::{CallbackContext, CallbackExecutable};
+use crate::submission::{
+    CallbackContext, CallbackExecutable, OriginRoute, RequestId, SubmissionState,
+};
 use crate::t3::T3Env;
 use crate::t3::test_support::{Fixture as T3Fixture, live_pid, write_runtime};
 use crate::thread_watch::{ThreadWatch, WatchAction, WatchCondition, WatchId, WatchTarget};
@@ -83,7 +86,16 @@ impl State {
                 payload_json TEXT NOT NULL DEFAULT '{}');
              CREATE TABLE orchestration_v2_projection_provider_threads (
                 provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT NOT NULL,
-                updated_at TEXT NOT NULL, payload_json TEXT NOT NULL);",
+                updated_at TEXT NOT NULL, payload_json TEXT NOT NULL);
+             CREATE TABLE provider_session_runtime (
+                thread_id TEXT PRIMARY KEY, provider_name TEXT NOT NULL,
+                resume_cursor_json TEXT, last_seen_at TEXT NOT NULL);
+             CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, type TEXT NOT NULL,
+                status TEXT NOT NULL, updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}');
+             CREATE TABLE scheduled_tasks (
+                task_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, thread_id TEXT);",
         )
         .unwrap();
         Self(db)
@@ -131,6 +143,33 @@ impl State {
              VALUES (?1, ?2, 'claudeAgent', '2026-10-01T00:00:00Z',
                      json_object('nativeThreadRef', json_object('nativeId', ?3)))",
             &[&format!("provider-{thread}"), thread, session],
+        )
+    }
+
+    /// A thread imported from an agent session, which names the session only
+    /// in the copied runtime table
+    fn imported_session(&self, thread: &str, session: &str) -> &Self {
+        self.sql(
+            "INSERT INTO provider_session_runtime
+             (thread_id, provider_name, resume_cursor_json, last_seen_at)
+             VALUES (?1, 'claudeAgent', json_object('resume', ?2), '2026-10-01T00:00:00Z')",
+            &[thread, session],
+        )
+    }
+
+    fn link_card(&self, id: &str, thread: &str, status: &str) -> &Self {
+        self.sql(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             (turn_item_id, thread_id, type, status, updated_at)
+             VALUES (?1, ?2, 'link_request', ?3, '2026-10-01T00:00:00Z')",
+            &[id, thread, status],
+        )
+    }
+
+    fn schedule(&self, id: &str, thread: &str, enabled: bool) -> &Self {
+        self.sql(
+            "INSERT INTO scheduled_tasks (task_id, enabled, thread_id) VALUES (?1, ?2, ?3)",
+            &[id, if enabled { "1" } else { "0" }, thread],
         )
     }
 
@@ -395,6 +434,43 @@ impl Setup {
             .unwrap();
     }
 
+    /// A task running on another machine, which has only its route here
+    fn remote_task(&self, thread: &str) {
+        let spec: NormalizedSpec = serde_json::from_value(json!({
+            "api_version": 1,
+            "thread": thread,
+            "name": "remote task",
+            "cwd": "/tmp",
+            "timeout": "4h",
+            "workload": { "type": "task", "command": ["true"] }
+        }))
+        .unwrap();
+        let route = OriginRoute {
+            request: RequestId::new(),
+            task: TaskId::new(),
+            origin_machine: MachineId::new(),
+            execution_machine: MachineId::new(),
+            thread: spec.thread,
+            callback: callback(),
+            spec,
+            submission: SubmissionState::AcceptanceUnknown,
+            last_execution_state: None,
+            last_updated_at: Utc::now(),
+            last_accepted_seq: 0,
+            last_settled_seq: 0,
+        };
+        self.store_conn
+            .execute(
+                "INSERT INTO origin_routes (request_id, task_id, route_json) VALUES (?1, ?2, ?3)",
+                params![
+                    route.request.0.to_string(),
+                    route.task.to_string(),
+                    serde_json::to_string(&route).unwrap()
+                ],
+            )
+            .unwrap();
+    }
+
     fn live_service(&self, owner: &str) {
         self.store_conn
             .execute(
@@ -410,14 +486,7 @@ impl Setup {
             id: WatchId::new(),
             caller: ThreadId(Uuid::now_v7()),
             caller_t3: None,
-            callback: CallbackContext {
-                env: TaskEnv {
-                    path: "/bin".into(),
-                    home: "/tmp".into(),
-                },
-                cwd: "/tmp".into(),
-                codex: CallbackExecutable::available("/bin/true".into()),
-            },
+            callback: callback(),
             target: WatchTarget::T3 {
                 machine: MachineId::new(),
                 t3_thread: t3_thread.into(),
@@ -453,6 +522,17 @@ impl Setup {
     }
 }
 
+fn callback() -> CallbackContext {
+    CallbackContext {
+        env: TaskEnv {
+            path: "/bin".into(),
+            home: "/tmp".into(),
+        },
+        cwd: "/tmp".into(),
+        codex: CallbackExecutable::available("/bin/true".into()),
+    }
+}
+
 fn planned(report: T3Report) -> T3Pass {
     match report {
         T3Report::Planned(pass) => pass,
@@ -469,6 +549,8 @@ fn ids(pass: &T3Pass) -> Vec<&str> {
 
 const TASK_SESSION: &str = "4b0c3a52-9d5b-4c6e-8a14-3f7e2d1c0b9a";
 const SERVICE_SESSION: &str = "6a1d2e3f-4b5c-4d6e-8f70-81a2b3c4d5e6";
+const IMPORTED_SESSION: &str = "7b2e3f40-5c6d-4e7f-8091-a2b3c4d5e6f7";
+const REMOTE_SESSION: &str = "8c3f4051-6d7e-4f80-91a2-b3c4d5e6f708";
 
 /// Five threads a 7-day rule deletes, and one kept for every reason
 fn mixed_state(setup: &Setup) -> State {
@@ -541,6 +623,17 @@ fn mixed_state(setup: &Setup) -> State {
         .session("tasked", TASK_SESSION)
         .thread("served", 20)
         .session("served", SERVICE_SESSION)
+        .thread("imported", 20)
+        .imported_session("imported", IMPORTED_SESSION)
+        .thread("remote", 20)
+        .session("remote", REMOTE_SESSION)
+        // a disabled schedule is removed with its thread too
+        .thread("scheduled", 20)
+        .schedule("schedule-1", "scheduled", false)
+        .thread("linking", 20)
+        .link_card("card-1", "linking", "waiting")
+        // an answered card asks nothing
+        .link_card("card-2", "old", "linked")
         .thread("broken", 20)
         .sql(
             "UPDATE orchestration_v2_projection_threads SET payload_json = '{not json'
@@ -557,6 +650,8 @@ fn mixed_state(setup: &Setup) -> State {
     setup.watch("watched");
     setup.running_task(TASK_SESSION);
     setup.live_service(SERVICE_SESSION);
+    setup.running_task(IMPORTED_SESSION);
+    setup.remote_task(REMOTE_SESSION);
     state
 }
 
@@ -576,16 +671,19 @@ fn a_dry_run_sends_nothing_and_a_pass_deletes_the_same_threads_over_one_session(
     assert_eq!(ids(&dry), DELETE_ORDER);
     assert_eq!(dry.eligible, 5);
     assert_eq!(dry.deferred, 0);
-    assert_eq!(dry.threads, 24, "the deleted thread is not counted");
+    assert_eq!(dry.threads, 28, "the deleted thread is not counted");
     let kept = |reason| dry.kept.get(&reason).copied().unwrap_or_default();
     assert_eq!(kept(T3KeepReason::Unreadable), 1);
     assert_eq!(kept(T3KeepReason::Pinned), 1);
     assert_eq!(kept(T3KeepReason::Snoozed), 1);
+    assert_eq!(kept(T3KeepReason::Scheduled), 1);
     assert_eq!(kept(T3KeepReason::ActiveRun), 1);
-    assert_eq!(kept(T3KeepReason::PendingRequest), 1);
+    // asking, linking
+    assert_eq!(kept(T3KeepReason::PendingRequest), 2);
     assert_eq!(kept(T3KeepReason::OpenDelegatedTask), 1);
     assert_eq!(kept(T3KeepReason::PendingEffects), 1);
-    assert_eq!(kept(T3KeepReason::Homebased), 4);
+    // linked, watched, tasked, served, imported, remote
+    assert_eq!(kept(T3KeepReason::Homebased), 6);
     // recent, fresh-child, fork, side-chat
     assert_eq!(kept(T3KeepReason::Recent), 4);
     // boss, parent-of-fresh, forked-from, side-source
@@ -743,7 +841,7 @@ impl Deleter for Recorder<'_> {
 }
 
 #[test]
-fn a_thread_that_wakes_or_gains_a_child_after_the_plan_is_not_deleted() {
+fn a_thread_that_wakes_or_gains_a_child_schedule_or_link_card_after_the_plan_is_not_deleted() {
     let setup = Setup::new();
     let state = setup.state();
     state
@@ -751,12 +849,14 @@ fn a_thread_that_wakes_or_gains_a_child_after_the_plan_is_not_deleted() {
         .thread("wakes", 25)
         .thread("adopts", 24)
         .thread("messaged", 23)
-        .thread("pinned-later", 22);
+        .thread("pinned-later", 22)
+        .thread("scheduled-later", 21)
+        .thread("asks-later", 20);
     let snapshot = read_snapshot(&setup.state_path()).unwrap();
     let rule = T3Rule::default();
     let now = Utc::now();
     let plan = plan(&rule, now, &snapshot, &References::default());
-    assert_eq!(plan.order.len(), 5);
+    assert_eq!(plan.order.len(), 7);
 
     let writer = Connection::open(setup.state_path()).unwrap();
     let on_delete = |thread: &str| {
@@ -778,7 +878,12 @@ fn a_thread_that_wakes_or_gains_a_child_after_the_plan_is_not_deleted() {
                  VALUES ('message-1', 'messaged', 'user', '{recent}', '{recent}', '{{}}');
                  UPDATE orchestration_v2_projection_threads
                  SET payload_json = json_object('pinnedAt', '{recent}')
-                 WHERE thread_id = 'pinned-later';"
+                 WHERE thread_id = 'pinned-later';
+                 INSERT INTO scheduled_tasks (task_id, enabled, thread_id)
+                 VALUES ('schedule-1', 1, 'scheduled-later');
+                 INSERT INTO orchestration_v2_projection_turn_items
+                 (turn_item_id, thread_id, type, status, updated_at)
+                 VALUES ('card-1', 'asks-later', 'link_request', 'waiting', '{recent}');"
             ))
             .unwrap();
     };

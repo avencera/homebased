@@ -1654,7 +1654,9 @@ mod tests {
         assert!(manual.retention.t3.enabled);
 
         // an unset max_age follows a raised min_age up, as services does
-        let raised = Config::parse("[retention]\nmin_age = \"10d\"\n").unwrap();
+        // checkouts default to 7d, so a raised min_age must raise them too
+        let raised_ci = "[retention]\nmin_age = \"10d\"\n[retention.ci]\nmax_age = \"10d\"\n";
+        let raised = Config::parse(raised_ci).unwrap();
         assert_eq!(
             raised.retention.t3.max_age,
             Duration::from_secs(10 * 86_400)
@@ -1666,10 +1668,14 @@ mod tests {
             "[retention.t3]\nmax_age = \"soon\"\n",
             "[retention.t3]\nbatch_limit = 0\n",
             "[retention.t3]\nkeep = 1\n",
-            "[retention]\nmin_age = \"10d\"\n[retention.t3]\nmax_age = \"7d\"\n",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }
+        let below = Config::parse(&format!("{raised_ci}[retention.t3]\nmax_age = \"7d\"\n"));
+        assert!(
+            below.is_err_and(|error| error.to_string().contains("retention.t3.max_age")),
+            "a t3 max_age below min_age is refused for itself"
+        );
     }
 
     #[test]

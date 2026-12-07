@@ -298,11 +298,25 @@ struct Cli {
     env: T3Env,
 }
 
+/// macOS has no `/proc`; `ps -o comm=` prints the full executable path there
+fn process_path_from_ps(pid: i32) -> Option<PathBuf> {
+    let output = Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let path = String::from_utf8(output.stdout).ok()?;
+    let path = path.trim();
+    (output.status.success() && path.starts_with('/')).then(|| PathBuf::from(path))
+}
+
 impl Cli {
     fn resolve(env: &T3Env, pid: i32) -> Result<Self, String> {
         // the server binary is also the CLI, of the same version
         let server = std::fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
+            .or_else(|| process_path_from_ps(pid))
             .filter(|path| path.file_name() == Some(OsStr::new("t3")) && path.is_file());
         let shim = Some(env.home.join(DESKTOP_CLI_SHIM)).filter(|path| path.is_file());
         let executable = match server.or(shim) {

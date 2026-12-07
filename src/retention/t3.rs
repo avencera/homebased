@@ -46,6 +46,8 @@ use serde::{Deserialize, Serialize};
 
 use self::session::{DeleteError, Session};
 use super::{DAY, PassMode, age};
+use crate::domain::TaskId;
+use crate::queue::JobId;
 use crate::store::{RetentionFacts, ServiceState, Standing, Store};
 use crate::t3::T3Env;
 use crate::thread_watch::WatchTarget;
@@ -185,9 +187,11 @@ pub enum T3KeepReason {
     Pinned,
     /// It is snoozed until a time still to come
     Snoozed,
+    /// A T3 schedule runs in it, and T3 removes a thread's schedules with it
+    Scheduled,
     /// A run of it has not ended
     ActiveRun,
-    /// It waits on a question or an approval
+    /// It waits on a question, an approval, or a request to link a machine
     PendingRequest,
     /// It is the child of a delegated task that a live parent has not settled
     OpenDelegatedTask,
@@ -214,6 +218,7 @@ impl T3KeepReason {
             Self::Unreadable => "unreadable",
             Self::Pinned => "pinned",
             Self::Snoozed => "snoozed",
+            Self::Scheduled => "scheduled",
             Self::ActiveRun => "active_run",
             Self::PendingRequest => "pending_request",
             Self::OpenDelegatedTask => "open_delegated_task",
@@ -295,11 +300,38 @@ pub(super) fn run(
 pub(super) struct References(HashSet<String>);
 
 impl References {
-    fn read(store: &Store, facts: &RetentionFacts) -> Result<Self, crate::error::AppError> {
+    fn read(store: &Store, facts: &RetentionFacts) -> Result<Self, String> {
         let mut references = Self::default();
         for fact in facts.tasks.values().chain(facts.jobs.values()) {
             if matches!(fact.standing, Standing::Live(_)) {
                 references.add(&fact.thread.to_string());
+            }
+        }
+        // work running on another machine, or held here, has only its route,
+        // which still owes its thread a callback
+        let live = |standing: &Standing| matches!(standing, Standing::Live(_));
+        for (&task, _) in facts
+            .task_routes
+            .iter()
+            .filter(|(_, standing)| live(standing))
+        {
+            let route = store
+                .origin_route_by_task(TaskId(task))
+                .map_err(|error| error.to_string())?;
+            if let Some(route) = route {
+                references.add(&route.thread.to_string());
+            }
+        }
+        for (&job, _) in facts
+            .job_routes
+            .iter()
+            .filter(|(_, standing)| live(standing))
+        {
+            if let Some(route) = store
+                .job_route(JobId::from_uuid(job))
+                .map_err(|error| error.to_string())?
+            {
+                references.add(&route.thread.to_string());
             }
         }
         for service in facts.services.values() {
@@ -307,15 +339,21 @@ impl References {
                 references.add(&owner.to_string());
             }
         }
-        for thread in store.sleeping_threads()? {
+        for thread in store
+            .sleeping_threads()
+            .map_err(|error| error.to_string())?
+        {
             references.add(&thread.to_string());
         }
-        for worker in store.worker_threads()? {
+        for worker in store.worker_threads().map_err(|error| error.to_string())? {
             if worker.running {
                 references.add(&worker.thread.to_string());
             }
         }
-        for record in store.watch_records(None, false)? {
+        for record in store
+            .watch_records(None, false)
+            .map_err(|error| error.to_string())?
+        {
             let watch = record.watch;
             references.add(&watch.caller.to_string());
             if let Some(caller) = &watch.caller_t3 {
@@ -326,7 +364,7 @@ impl References {
                 WatchTarget::Session { session, .. } => references.add(&session.to_string()),
             }
         }
-        for link in store.thread_links()? {
+        for link in store.thread_links().map_err(|error| error.to_string())? {
             // a child that has reported, or was put away, waits on nothing
             let reported = link.report_received
                 || link.closed
@@ -383,6 +421,7 @@ struct Snapshot {
     forks: Vec<(String, String)>,
     active_runs: HashSet<String>,
     pending_requests: HashSet<String>,
+    scheduled: HashSet<String>,
     open_tasks: HashSet<String>,
     pending_effects: HashSet<String>,
     /// Agent session ids of each thread's provider threads
@@ -431,10 +470,30 @@ const THREADS_SQL: &str = concat!(
 const FORKS_SQL: &str = "SELECT source_thread_id, target_thread_id
      FROM orchestration_v2_projection_context_transfers WHERE type = 'fork'";
 
+// an imported thread names its session only in the copied runtime table, as
+// in `crate::t3`; either cursor path is read for every provider, which can
+// only keep more threads
 const SESSIONS_SQL: &str = "SELECT thread_id,
          CASE WHEN json_valid(payload_json)
+                   AND json_type(payload_json, '$.nativeThreadRef.nativeId') = 'text'
               THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END
-     FROM orchestration_v2_projection_provider_threads WHERE thread_id IS NOT NULL";
+     FROM orchestration_v2_projection_provider_threads WHERE thread_id IS NOT NULL
+     UNION ALL
+     SELECT r.thread_id,
+         CASE WHEN json_valid(r.resume_cursor_json)
+                   AND json_type(r.resume_cursor_json, c.path) = 'text'
+              THEN json_extract(r.resume_cursor_json, c.path) END
+     FROM provider_session_runtime r
+     JOIN (SELECT '$.resume' AS path UNION ALL SELECT '$.threadId') c
+     WHERE r.thread_id IS NOT NULL";
+
+// T3's `thread.delete` removes every schedule bound to the thread, enabled
+// or not
+const SCHEDULED_SQL: &str =
+    "SELECT DISTINCT thread_id FROM scheduled_tasks WHERE thread_id IS NOT NULL";
+
+// a link card waits on the user after its run has ended
+const WAITING_LINK: &str = "type = 'link_request' AND status = 'waiting'";
 
 fn active_runs_sql() -> String {
     format!(
@@ -445,8 +504,10 @@ fn active_runs_sql() -> String {
 
 fn pending_requests_sql() -> String {
     format!(
-        "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests
-         WHERE status NOT IN {REQUEST_DONE}"
+        "SELECT thread_id FROM orchestration_v2_projection_runtime_requests
+         WHERE status NOT IN {REQUEST_DONE}
+         UNION SELECT thread_id FROM orchestration_v2_projection_turn_items
+         WHERE {WAITING_LINK}"
     )
 }
 
@@ -527,6 +588,7 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
     }
     let active_runs = ids(&active_runs_sql(), "runs")?;
     let pending_requests = ids(&pending_requests_sql(), "runtime requests")?;
+    let scheduled = ids(SCHEDULED_SQL, "scheduled tasks")?;
     let open_tasks = ids(&open_tasks_sql(), "subagents")?;
     let pending_effects = ids(&pending_effects_sql(), "effect outbox")?;
     let storage = read_storage(&db).map_err(|error| failed("page counts", error))?;
@@ -536,6 +598,7 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
         forks,
         active_runs,
         pending_requests,
+        scheduled,
         open_tasks,
         pending_effects,
         sessions,
@@ -751,6 +814,8 @@ fn own_reason(
         T3KeepReason::Pinned
     } else if activity.snoozed_until.is_some_and(|until| until > now) {
         T3KeepReason::Snoozed
+    } else if snapshot.scheduled.contains(id) {
+        T3KeepReason::Scheduled
     } else if snapshot.active_runs.contains(id) {
         T3KeepReason::ActiveRun
     } else if snapshot.pending_requests.contains(id) {
@@ -942,6 +1007,9 @@ fn busy_sql() -> String {
                         WHERE thread_id = ?1 AND status NOT IN {RUN_DONE})
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests
                         WHERE thread_id = ?1 AND status NOT IN {REQUEST_DONE})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
+                        WHERE thread_id = ?1 AND {WAITING_LINK})
+             OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE thread_id = ?1)
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
                         JOIN orchestration_v2_projection_threads p ON p.thread_id = s.thread_id
                         WHERE s.child_thread_id = ?1 AND p.deleted_at IS NULL

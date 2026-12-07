@@ -97,12 +97,16 @@ its six-hourly maintenance sweeps whatever that purge left.
 A pass never deletes a thread that:
 
 - is pinned, or snoozed until a time still to come
-- has a run that has not ended, or waits on a question or approval
+- has a T3 schedule, enabled or not, since T3 deletes a thread's schedules
+  with it
+- has a run that has not ended, or waits on a question, an approval, or a
+  request to link a machine
 - is the child of a delegated task that its live parent has not settled
 - has effects T3 has not run yet
 - homebased still uses: an open child-thread link that has not reported, a
   live watch, a sleeping thread, a live service, or a task or job that has not
-  ended and been reported
+  ended and been reported, including one running on another Fleet machine or
+  held here, and including threads imported from an agent session
 - was active within `max_age`, or is one of its project's newest `keep_last`
   top-level threads
 - has a subagent, side chat, or fork that is kept, since T3 deletes a thread's
@@ -110,8 +114,11 @@ A pass never deletes a thread that:
 
 Subagents and side chats are deleted before the thread they came from, oldest
 first. Right before each delete the pass reads the thread again and skips it if
-it woke, was pinned or snoozed, or gained a child since the pass planned. A run
-or request status that a later T3 adds counts as busy.
+it woke, was pinned or snoozed, gained a child, a schedule, or a link request
+since the pass planned. A run or request status that a later T3 adds counts as
+busy. T3 has no conditional delete, so a pin or run that lands in the moment
+between that read and the delete is still lost, and the pass reads what
+homebased uses once, when it plans.
 
 If `statev2.sqlite` is missing, cannot be read, or lacks the tables the pass
 reads, the pass skips T3 threads and says why. If T3's server is not running or
