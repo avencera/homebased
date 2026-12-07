@@ -753,5 +753,12 @@ mod tests {
             super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap();
         assert_eq!(resolved, target);
         assert_eq!(cwd, PathBuf::from("/work/retryable"));
+
+        // an unrelated self-referencing symlink beside a valid rollout does not block lookup
+        std::os::unix::fs::symlink(day.join("loop"), day.join("loop")).unwrap();
+        let (resolved, cwd) =
+            super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap();
+        assert_eq!(resolved, target);
+        assert_eq!(cwd, PathBuf::from("/work/retryable"));
     }
 }

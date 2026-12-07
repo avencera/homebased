@@ -264,20 +264,23 @@ impl Tree {
                 }
             };
             let path = entry.path();
-            // stat explicitly so permission errors (e.g. a mode-0400 directory)
-            // propagate as retryable errors rather than being discarded
-            let metadata = match fs::metadata(&path) {
-                Ok(metadata) => metadata,
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
-                    tracing::debug!("stat {}: {error}", path.display());
+                    tracing::debug!("file_type {}: {error}", path.display());
                     return Err(error);
                 }
             };
-            // a symlinked day directory is followed
-            if metadata.is_dir() {
+            if file_type.is_dir() {
                 listing.directories.push(path);
-            } else if metadata.is_file() && has_rollout_name(&path) {
+            } else if file_type.is_symlink() {
+                // follow symlinked day directories while skipping broken or
+                // self-referencing symlinks cleanly
+                if fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                    listing.directories.push(path);
+                }
+            } else if file_type.is_file() && has_rollout_name(&path) {
                 if let Some(id) = rollout_id(&path) {
                     listing.rollouts.push((ThreadId(id), path));
                 } else {

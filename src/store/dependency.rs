@@ -110,9 +110,9 @@ fn superseding_coalesced_task_on(
     let Some(key) = key else {
         return Ok(CoalescedSuperseder::None);
     };
-    let newer: Option<(String, String, bool)> = conn
+    let newer: Option<(String, String)> = conn
         .query_row(
-            "SELECT task_id, route_json, after_json IS NOT NULL FROM origin_routes
+            "SELECT task_id, route_json FROM origin_routes
              WHERE coalesce_key = ?1 AND task_id > ?2 AND json_valid(route_json)
                AND json_extract(route_json, '$.execution_machine') = ?3
                AND json_extract(route_json, '$.submission.type') <> 'rejected'
@@ -123,10 +123,10 @@ fn superseding_coalesced_task_on(
                 route.task.to_string(),
                 route.execution_machine.to_string()
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((task, route_json, has_after)) = newer else {
+    let Some((task, route_json)) = newer else {
         return Ok(CoalescedSuperseder::None);
     };
     let by: TaskId = task.parse().map_err(|_| AppError::Internal {
@@ -136,14 +136,13 @@ fn superseding_coalesced_task_on(
     match newer_route.submission {
         SubmissionState::Rejected { .. } => Ok(CoalescedSuperseder::None),
         SubmissionState::Held {
-            phase: HeldPhase::Launching,
+            phase: HeldPhase::Waiting | HeldPhase::Launching,
         } => Ok(CoalescedSuperseder::Pending),
-        SubmissionState::Held {
-            phase: HeldPhase::Waiting,
-        } if !has_after => Ok(CoalescedSuperseder::Pending),
         SubmissionState::Accepted
         | SubmissionState::AcceptanceUnknown
-        | SubmissionState::Held { .. } => Ok(CoalescedSuperseder::Confirmed(by)),
+        | SubmissionState::Held {
+            phase: HeldPhase::Cancelled { .. },
+        } => Ok(CoalescedSuperseder::Confirmed(by)),
     }
 }
 
@@ -1083,8 +1082,9 @@ mod tests {
             Some(HeldCancellation::Superseded { by: newer.task })
         );
 
-        // a newer coalesced route held on dependencies is already accepted by
-        // the origin, so it immediately cancels an older waiting route on release
+        // a newer coalesced route with `after` still waiting on executor
+        // acceptance also defers the older route rather than cancelling it
+        // prematurely before the executor validates the replacement
         let older_dep = held_route(machine);
         let newer_dep = held_route(machine);
         store
@@ -1095,14 +1095,29 @@ mod tests {
         store
             .insert_origin_route_with(&newer_dep, &newer_dep_terms)
             .unwrap();
-        let cancelled = store.begin_held_launch(older_dep.task).unwrap();
+        let deferred_dep = store.begin_held_launch(older_dep.task).unwrap();
         assert!(matches!(
-            cancelled.submission,
+            deferred_dep.submission,
             SubmissionState::Held {
-                phase: HeldPhase::Cancelled {
-                    cause: HeldCancellation::Superseded { by }
-                }
-            } if by == newer_dep.task
+                phase: HeldPhase::Waiting
+            }
+        ));
+        // once the replacement is rejected by the executor, the older route launches
+        store.begin_held_launch(newer_dep.task).unwrap();
+        store
+            .resolve_origin_route(
+                newer_dep.task,
+                SubmissionState::Rejected {
+                    reason: "cwd_not_found".into(),
+                },
+            )
+            .unwrap();
+        let launched_dep = store.begin_held_launch(older_dep.task).unwrap();
+        assert!(matches!(
+            launched_dep.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Launching
+            }
         ));
     }
 
