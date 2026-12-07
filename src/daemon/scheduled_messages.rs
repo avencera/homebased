@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::{TimeDelta, Utc};
+use chrono::Utc;
 use tokio::task::{Id as TaskJoinId, JoinSet};
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -29,11 +29,6 @@ use crate::message::schedule::{
 
 /// How soon the loop looks again after a store call failed
 const RETRY_AFTER: Duration = Duration::from_secs(1);
-
-/// Safety margin before a claim's lease expires during which a late attempt
-/// refrains from settling, far exceeding `StoreActor`'s 5s call timeout so a
-/// settlement cannot race with a reclaimed attempt
-const SETTLE_SAFETY_MARGIN: TimeDelta = TimeDelta::seconds(30);
 
 /// Save a message to send at its time
 ///
@@ -111,55 +106,42 @@ pub(super) async fn run(state: AppState) {
             () = changes.changed_or(next_due), if !saturated => {}
             Some(joined) = attempts.join_next() => {
                 in_flight.finish(joined);
-                if !saturated {
-                    continue;
-                }
             }
         }
         // reap finished attempts before checking capacity so freed slots count immediately
         while let Some(joined) = attempts.try_join_next() {
             in_flight.finish(joined);
         }
-        let available = MAX_IN_FLIGHT.saturating_sub(attempts.len());
-        if available == 0 {
+        if attempts.len() >= MAX_IN_FLIGHT {
             continue;
         }
         next_due = Some(Instant::now() + RETRY_AFTER);
-        let due = match call(&state.store, |reply| StoreMsg::ClaimDueScheduledMessages {
+        let active = in_flight.ids();
+        let claimed = match call(&state.store, |reply| StoreMsg::ClaimDueScheduledMessages {
             now: Utc::now(),
-            max_claims: available,
+            active,
             reply,
         })
         .await
         {
-            Ok(due) => due,
+            Ok(claimed) => claimed,
             Err(error) => {
                 warn!("claim due scheduled messages: {error}");
                 continue;
             }
         };
-        for message in due {
+        for message in claimed.claimed {
             let id = message.id();
             if in_flight.contains(id) {
-                // a previous attempt for this message is still running in this
-                // process; skip spawning a duplicate so one blocked delivery
-                // cannot multiply on lease expiry and exhaust every slot
                 warn!(%id, "skipping duplicate scheduled message claim while prior attempt is still running");
                 continue;
             }
             let handle = attempts.spawn(attempt(state.clone(), message));
             in_flight.insert(handle.id(), id);
         }
-        // a settled attempt commits, so a retry it schedules wakes this loop
-        // to read its new due time; an unsettled claim wakes at its lease expiry
-        match call(&state.store, |reply| StoreMsg::NextScheduledMessageDue {
-            reply,
-        })
-        .await
-        {
-            Ok(due) => next_due = due.map(|at| instant_at(at, Utc::now())),
-            Err(error) => warn!("next scheduled message: {error}"),
-        }
+        // settled attempts commit and wake `changes`; active in-process sends
+        // wake this loop via `JoinSet`, and orphaned claims wake at lease expiry
+        next_due = claimed.next_due.map(|at| instant_at(at, Utc::now()));
     }
 }
 
@@ -171,6 +153,10 @@ struct InFlight {
 }
 
 impl InFlight {
+    fn ids(&self) -> Vec<MessageId> {
+        self.by_task.values().copied().collect()
+    }
+
     fn contains(&self, id: MessageId) -> bool {
         self.by_task.values().any(|&active| active == id)
     }
@@ -195,21 +181,13 @@ impl InFlight {
 async fn attempt(state: AppState, message: ScheduledMessage) -> (TaskJoinId, MessageId) {
     let task_id = tokio::task::id();
     let id = message.id();
-    let claim_expires = message.state.claim_expires_at();
-    // let `message_sender::send` finish under its own bounded remote/local
-    // timeouts so a blocking local delivery worker is never detached while
-    // the message returns to waiting and becomes cancellable
+    // while this task is alive, `id` stays in `InFlight` and the store never
+    // reclaims or cancels its `Sending` row, so it can always settle cleanly
     let outcome = match message_sender::send(&state, message.request, Timing::Scheduled).await {
         Ok(response) => AttemptOutcome::Delivered(response),
         Err(error) => AttemptOutcome::Failed(error),
     };
     let now = Utc::now();
-    // skip settling once close to or past lease expiry so a delayed attempt
-    // cannot overwrite a newer reclaimed attempt
-    if claim_expires.is_some_and(|expires| now + SETTLE_SAFETY_MARGIN >= expires) {
-        warn!(%id, "scheduled message claim near or past expiry before settlement");
-        return (task_id, id);
-    }
     let settled = call(&state.store, |reply| StoreMsg::SettleScheduledMessage {
         id,
         outcome,

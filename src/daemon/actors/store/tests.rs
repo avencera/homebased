@@ -55,10 +55,13 @@ async fn a_commit_wakes_every_subscriber_at_once_and_a_read_wakes_none() {
     timeout(PROMPT, first.changed_or(None)).await.unwrap();
     timeout(PROMPT, second.changed_or(None)).await.unwrap();
 
-    let due = call(&store, |reply| StoreMsg::NextScheduledMessageDue { reply })
-        .await
-        .unwrap();
-    assert_eq!(due, None);
+    let messages = call(&store, |reply| StoreMsg::ScheduledMessages {
+        include_closed: false,
+        reply,
+    })
+    .await
+    .unwrap();
+    assert!(messages.is_empty());
     assert!(timeout(QUIET, first.changed_or(None)).await.is_err());
 
     let started = Instant::now();
@@ -115,9 +118,12 @@ async fn another_connections_commit_wakes_subscribers() {
     // watch's read does after its worker exits
     insert("b");
     let started = Instant::now();
-    call(&store, |reply| StoreMsg::NextScheduledMessageDue { reply })
-        .await
-        .unwrap();
+    call(&store, |reply| StoreMsg::ScheduledMessages {
+        include_closed: false,
+        reply,
+    })
+    .await
+    .unwrap();
     timeout(PROMPT, changes.changed_or(None)).await.unwrap();
     assert!(started.elapsed() < PROMPT * 2, "{:?}", started.elapsed());
 

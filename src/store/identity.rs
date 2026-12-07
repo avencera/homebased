@@ -24,6 +24,16 @@ use crate::submission::{
 /// than the task wait limit
 pub(super) const JOB_WAIT_LIMIT: TimeDelta = TimeDelta::days(7);
 
+/// Saved origin route together with any older coalesced waiting routes
+/// cancelled atomically in the same transaction
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertedOriginRoute {
+    /// Saved origin route
+    pub route: OriginRoute,
+    /// Older waiting routes cancelled as superseded by this admission
+    pub superseded: Vec<TaskId>,
+}
+
 /// A durable identity operation failed without changing its existing owner
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
@@ -324,6 +334,21 @@ impl Store {
         terms: &ReleaseTerms,
         priority: Priority,
     ) -> Result<OriginRoute, IdentityError> {
+        Ok(self
+            .insert_origin_route_admitting(route, terms, priority, false)?
+            .route)
+    }
+
+    /// Insert an origin route and, when `supersede_older` is set for an
+    /// already-admitted held route, cancel older coalesced waiting routes for
+    /// the same key and execution machine atomically in the same transaction
+    pub fn insert_origin_route_admitting(
+        &mut self,
+        route: &OriginRoute,
+        terms: &ReleaseTerms,
+        priority: Priority,
+        supersede_older: bool,
+    ) -> Result<InsertedOriginRoute, IdentityError> {
         validate_route(route)?;
         let tx = self
             .conn
@@ -343,7 +368,10 @@ impl Store {
             if !same_route_identity(&existing, route) || saved_terms.as_ref() != Some(terms) {
                 return Err(IdentityError::Conflict);
             }
-            return Ok(existing);
+            return Ok(InsertedOriginRoute {
+                route: existing,
+                superseded: Vec::new(),
+            });
         }
         if let SubmissionState::Held { phase } = &route.submission
             && (!terms.may_hold() || !matches!(phase, HeldPhase::Waiting))
@@ -364,8 +392,7 @@ impl Store {
         let coalesce = terms
             .machine_wait
             .as_ref()
-            .and_then(|wait| wait.coalesce.as_ref())
-            .map(CoalesceKey::as_str);
+            .and_then(|wait| wait.coalesce.as_ref());
         tx.execute(
             "INSERT INTO origin_routes
                  (request_id,task_id,route_json,after_json,wait_for_machine,coalesce_key,
@@ -377,14 +404,35 @@ impl Store {
                 encode(route)?,
                 after_json,
                 terms.machine_wait.is_some(),
-                coalesce,
+                coalesce.map(CoalesceKey::as_str),
                 terms.mem_peak.map(MemPeak::stored),
                 priority.rank(),
             ],
         )
         .map_err(storage)?;
+        let superseded = if supersede_older
+            && let Some(key) = coalesce
+            && matches!(
+                route.submission,
+                SubmissionState::Held {
+                    phase: HeldPhase::Waiting
+                }
+            ) {
+            super::dependency::supersede_coalesced_waiting_on(
+                &tx,
+                &self.tasks_dir,
+                key,
+                route.execution_machine,
+                route.task,
+            )?
+        } else {
+            Vec::new()
+        };
         tx.commit().map_err(storage)?;
-        Ok(route.clone())
+        Ok(InsertedOriginRoute {
+            route: route.clone(),
+            superseded,
+        })
     }
 
     /// Read a saved origin route by caller request UUID

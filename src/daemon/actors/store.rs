@@ -41,8 +41,8 @@ use crate::message::{
 };
 use crate::spec::NormalizedSpec;
 use crate::store::{
-    CancelResult, CommitWatch, HeldCancel, IdentityError, LocalAdmission, Look, OwedTarget, Store,
-    TaskPresentation, UnlaunchedTask,
+    CancelResult, ClaimedScheduledMessages, CommitWatch, HeldCancel, IdentityError,
+    InsertedOriginRoute, LocalAdmission, Look, OwedTarget, Store, TaskPresentation, UnlaunchedTask,
 };
 use crate::submission::{
     CallbackExecutable, DependentRoute, ExecutorIdentity, OriginRoute, RejectionTombstone,
@@ -307,10 +307,6 @@ pub(crate) enum StoreMsg {
     /// Report the OS thread name running SQLite operations
     #[cfg(test)]
     WorkerThreadName { reply: RpcReplyPort<Option<String>> },
-    /// When the next waiting scheduled message is due
-    NextScheduledMessageDue {
-        reply: RpcReplyPort<Result<Option<DateTime<Utc>>, AppError>>,
-    },
     /// When the next CI run on the machine passes its `kill_after`
     NextCiKill {
         machine: MachineId,
@@ -511,11 +507,12 @@ pub(crate) enum StoreMsg {
         now: DateTime<Utc>,
         reply: RpcReplyPort<Result<ScheduledMessage, AppError>>,
     },
-    /// Start an attempt for due scheduled messages up to `max_claims` local slots
+    /// Reclaim expired orphaned claims and claim due scheduled messages while
+    /// keeping `active` in-process attempts in `Sending`
     ClaimDueScheduledMessages {
         now: DateTime<Utc>,
-        max_claims: usize,
-        reply: RpcReplyPort<Result<Vec<ScheduledMessage>, AppError>>,
+        active: Vec<MessageId>,
+        reply: RpcReplyPort<Result<ClaimedScheduledMessages, AppError>>,
     },
     /// Record how one scheduled message's attempt ended
     SettleScheduledMessage {
@@ -638,7 +635,10 @@ pub(crate) enum StoreMsg {
         terms: ReleaseTerms,
         /// Level a route with a memory peak waits at; not part of its identity
         priority: crate::queue::Priority,
-        reply: RpcReplyPort<Result<OriginRoute, AppError>>,
+        /// Cancel older coalesced waiting routes in the same transaction when
+        /// the origin has already admitted a held route
+        supersede_older: bool,
+        reply: RpcReplyPort<Result<InsertedOriginRoute, AppError>>,
     },
     /// Read the release terms saved with one origin route
     RouteTerms {
@@ -1148,7 +1148,6 @@ impl StoreMsg {
             Self::Subscribe { reply } => reply.is_closed(),
             #[cfg(test)]
             Self::WorkerThreadName { reply } => reply.is_closed(),
-            Self::NextScheduledMessageDue { reply } => reply.is_closed(),
             Self::NextCiKill { reply, .. } => reply.is_closed(),
             Self::QueueSnapshot { reply, .. } => reply.is_closed(),
             Self::MemoryClaims { reply, .. } => reply.is_closed(),
@@ -1796,9 +1795,6 @@ impl StoreWorker {
             StoreMsg::WorkerThreadName { reply } => {
                 send_reply(reply, std::thread::current().name().map(str::to_owned));
             }
-            StoreMsg::NextScheduledMessageDue { reply } => {
-                send_reply(reply, state.next_scheduled_message_due());
-            }
             StoreMsg::NextCiKill { machine, reply } => {
                 send_reply(reply, state.next_ci_kill(machine));
             }
@@ -1964,14 +1960,10 @@ impl StoreWorker {
             StoreMsg::CancelScheduledMessage { id, now, reply } => {
                 send_reply(reply, state.cancel_scheduled_message(id, now));
             }
-            StoreMsg::ClaimDueScheduledMessages {
-                now,
-                max_claims,
-                reply,
-            } => {
+            StoreMsg::ClaimDueScheduledMessages { now, active, reply } => {
                 send_reply(
                     reply,
-                    state.claim_due_scheduled_messages_with_capacity(now, max_claims),
+                    state.claim_due_scheduled_messages_active(now, &active),
                 );
             }
             StoreMsg::SettleScheduledMessage {
@@ -2068,11 +2060,12 @@ impl StoreWorker {
                 route,
                 terms,
                 priority,
+                supersede_older,
                 reply,
             } => send_reply(
                 reply,
                 state
-                    .insert_origin_route_at(&route, &terms, priority)
+                    .insert_origin_route_admitting(&route, &terms, priority, supersede_older)
                     .map_err(identity_error),
             ),
             StoreMsg::RouteTerms { id, reply } => {

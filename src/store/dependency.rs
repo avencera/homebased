@@ -15,7 +15,7 @@ use super::chain::{chain_of_on, end_chain_on};
 use crate::callback::{UnlaunchedEnding, unlaunched_event};
 use crate::dependency::{
     Dependencies, Dependency, DependencyId, DependencyLookup, DependencyOutcome, DependencyState,
-    HeldCancellation, HeldDecision, ReleaseRule, TaskOutcome, decide,
+    HeldCancellation, ReleaseRule, TaskOutcome,
 };
 use crate::domain::{CallbackStatus, ProcessStatus, TaskId};
 use crate::error::AppError;
@@ -79,13 +79,53 @@ fn save_route_on(conn: &Connection, route: &OriginRoute) -> Result<(), AppError>
 enum CoalescedSuperseder {
     /// No newer non-rejected route exists; the waiting route may launch
     None,
-    /// A newer route is still awaiting its first executor decision (`Launching`,
-    /// or a dependency-free `Waiting` route mid-`hold_and_send`); defer without
-    /// launching or cancelling until it resolves
+    /// A newer route is still awaiting its first executor decision (`Waiting`
+    /// or `Launching` from `hold_and_send`); defer without launching or
+    /// cancelling until it resolves
     Pending,
-    /// A newer route was definitively accepted or held on dependencies; cancel
-    /// the older route atomically
+    /// A newer route was definitively accepted; cancel the older route atomically
     Confirmed(TaskId),
+}
+
+/// Cancel older waiting routes with the same coalesce key and execution machine
+/// inside the transaction that inserts an already-admitted held replacement
+pub(super) fn supersede_coalesced_waiting_on(
+    conn: &Connection,
+    tasks_dir: &Path,
+    key: &CoalesceKey,
+    execution_machine: MachineId,
+    by: TaskId,
+) -> Result<Vec<TaskId>, AppError> {
+    let mut statement = conn.prepare(
+        "SELECT route_json FROM origin_routes
+         WHERE coalesce_key = ?1 AND task_id < ?2 AND json_valid(route_json)
+           AND json_extract(route_json, '$.execution_machine') = ?3
+           AND json_extract(route_json, '$.submission.type') = 'held'
+           AND json_extract(route_json, '$.submission.phase.type') = 'waiting'
+         ORDER BY task_id",
+    )?;
+    let rows = statement
+        .query_map(
+            params![key.as_str(), by.to_string(), execution_machine.to_string()],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let cause = HeldCancellation::Superseded { by };
+    let mut superseded = Vec::with_capacity(rows.len());
+    for json in rows {
+        let mut route = decode_route(&json)?;
+        route.submission = SubmissionState::Held {
+            phase: HeldPhase::Cancelled { cause },
+        };
+        append_unlaunched_event_on(
+            conn,
+            tasks_dir,
+            &mut route,
+            UnlaunchedEnding::Cancelled(cause),
+        )?;
+        superseded.push(route.task);
+    }
+    Ok(superseded)
 }
 
 /// Inspect the newest non-rejected route with the same coalesce key and
@@ -110,9 +150,9 @@ fn superseding_coalesced_task_on(
     let Some(key) = key else {
         return Ok(CoalescedSuperseder::None);
     };
-    let newer: Option<(String, String, Option<String>, String)> = conn
+    let newer: Option<(String, String)> = conn
         .query_row(
-            "SELECT task_id, route_json, after_json, after_rule FROM origin_routes
+            "SELECT task_id, route_json FROM origin_routes
              WHERE coalesce_key = ?1 AND task_id > ?2 AND json_valid(route_json)
                AND json_extract(route_json, '$.execution_machine') = ?3
                AND json_extract(route_json, '$.submission.type') <> 'rejected'
@@ -123,10 +163,10 @@ fn superseding_coalesced_task_on(
                 route.task.to_string(),
                 route.execution_machine.to_string()
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((task, route_json, after_json, after_rule)) = newer else {
+    let Some((task, route_json)) = newer else {
         return Ok(CoalescedSuperseder::None);
     };
     let by: TaskId = task.parse().map_err(|_| AppError::Internal {
@@ -136,25 +176,7 @@ fn superseding_coalesced_task_on(
     match newer_route.submission {
         SubmissionState::Rejected { .. } => Ok(CoalescedSuperseder::None),
         SubmissionState::Held {
-            phase: HeldPhase::Waiting,
-        } => {
-            if let Some(after) = decode_after(after_json.as_deref())? {
-                let rule =
-                    ReleaseRule::from_storage(&after_rule).ok_or_else(|| AppError::Internal {
-                        message: format!("unknown release rule {after_rule} for {task}"),
-                    })?;
-                if waiting_on_dependencies_on(conn, &after, rule)? {
-                    // a route held on pending dependencies was already admitted
-                    // without calling `hold_and_send`; superseding immediately
-                    // avoids a deadlock if it depends (directly or transitively)
-                    // on `route` after a crash before `supersede` ran
-                    return Ok(CoalescedSuperseder::Confirmed(by));
-                }
-            }
-            Ok(CoalescedSuperseder::Pending)
-        }
-        SubmissionState::Held {
-            phase: HeldPhase::Launching,
+            phase: HeldPhase::Waiting | HeldPhase::Launching,
         } => Ok(CoalescedSuperseder::Pending),
         SubmissionState::Accepted
         | SubmissionState::AcceptanceUnknown
@@ -162,36 +184,6 @@ fn superseding_coalesced_task_on(
             phase: HeldPhase::Cancelled { .. },
         } => Ok(CoalescedSuperseder::Confirmed(by)),
     }
-}
-
-/// Whether `after` under `rule` still requires waiting on at least one pending
-/// dependency, using the same `decide` semantics as the release loop
-fn waiting_on_dependencies_on(
-    conn: &Connection,
-    after: &Dependencies,
-    rule: ReleaseRule,
-) -> Result<bool, AppError> {
-    let mut known = Vec::with_capacity(after.ids().len());
-    for &id in after.ids() {
-        let state = dependency_state_on(conn, id)?.unwrap_or((
-            Dependency::Task(id.as_task()),
-            DependencyState::Ended(DependencyOutcome::Unknown),
-        ));
-        known.push(state);
-    }
-    Ok(matches!(decide(known, rule), HeldDecision::Wait))
-}
-
-fn dependency_state_on(
-    conn: &Connection,
-    id: DependencyId,
-) -> Result<Option<(Dependency, DependencyState)>, AppError> {
-    let task = id.as_task();
-    if let Some(state) = task_dependency_state_on(conn, task)? {
-        return Ok(Some((Dependency::Task(task), state)));
-    }
-    let job = id.as_job();
-    Ok(job_dependency_state_on(conn, job)?.map(|state| (Dependency::Job(job), state)))
 }
 
 fn task_dependency_state_on(
@@ -819,6 +811,7 @@ mod tests {
     use crate::events::EventPayload;
     use crate::machine::MachineId;
     use crate::machine_wait::{CoalesceKey, MachineWait};
+    use crate::queue::Priority;
     use crate::store::Store;
     use crate::submission::{
         CallbackContext, HeldPhase, NewHeldRoute, OriginRoute, ReleaseTerms, RequestId,
@@ -1240,14 +1233,13 @@ mod tests {
     }
 
     #[test]
-    fn coalesced_replacement_depending_on_older_route_supersedes_without_deadlock() {
+    fn admitted_held_replacement_supersedes_atomically_even_if_later_rejected() {
         let dir = tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("db")).unwrap();
         let machine = MachineId::new();
 
-        // older route A waits on its machine; newer route B shares the same
-        // coalesce key and has `after: [A]`. Simulate a crash after saving B
-        // and before `supersede` cancels A
+        // older route A waits on its machine; newer route B shares the coalesce
+        // key and is admitted directly on pending `after: [A]`
         let older = held_route(machine);
         let newer = held_route(machine);
         store
@@ -1255,22 +1247,13 @@ mod tests {
             .unwrap();
         let mut newer_terms = machine_terms(Some("fleet-update"));
         newer_terms.after = Some(Dependencies::new(vec![older.task.into()]).unwrap());
-        store
-            .insert_origin_route_with(&newer, &newer_terms)
+        let inserted = store
+            .insert_origin_route_admitting(&newer, &newer_terms, Priority::default(), true)
             .unwrap();
+        assert_eq!(inserted.superseded, vec![older.task]);
 
-        // attempting to launch A sees B is durably held on pending dependency A
-        // and cancels A atomically instead of deferring forever
-        let older_result = store.begin_held_launch(older.task).unwrap();
-        assert!(matches!(
-            older_result.submission,
-            SubmissionState::Held {
-                phase: HeldPhase::Cancelled {
-                    cause: HeldCancellation::Superseded { by }
-                }
-            } if by == newer.task
-        ));
-        // once A is cancelled, B's dependency check immediately sees A ended
+        // A is already cancelled in the exact commit that admitted B, breaking
+        // any `after: [A]` deadlock without needing a separate supersede step
         assert_eq!(
             store.dependency_states(&[older.task.into()]).unwrap(),
             vec![(
@@ -1281,5 +1264,32 @@ mod tests {
                 ))
             )]
         );
+        let event = terminal_callback(&store, older.task);
+        assert_eq!(event.event, crate::callback::EventKind::TaskCancelled);
+        assert_eq!(
+            event.cancel_reason,
+            Some(HeldCancellation::Superseded { by: newer.task })
+        );
+
+        // even if B is later rejected by the executor (e.g. missing cwd), A
+        // stays permanently cancelled and never launches
+        store.begin_held_launch(newer.task).unwrap();
+        store
+            .resolve_origin_route(
+                newer.task,
+                SubmissionState::Rejected {
+                    reason: "cwd_not_found".into(),
+                },
+            )
+            .unwrap();
+        let older_after_rejection = store.begin_held_launch(older.task).unwrap();
+        assert!(matches!(
+            older_after_rejection.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Cancelled {
+                    cause: HeldCancellation::Superseded { by }
+                }
+            } if by == newer.task
+        ));
     }
 }

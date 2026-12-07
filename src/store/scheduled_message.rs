@@ -14,6 +14,16 @@ use crate::message::schedule::{
     AttemptOutcome, MAX_IN_FLIGHT, ScheduleMessageRequest, ScheduledMessage,
 };
 
+/// Due scheduled messages claimed for this daemon together with the next wake
+/// time for remaining waiting rows or non-active claims
+#[derive(Debug, Clone)]
+pub struct ClaimedScheduledMessages {
+    /// Newly claimed messages ready to dispatch
+    pub claimed: Vec<ScheduledMessage>,
+    /// Earliest wake time for remaining waiting messages or orphaned claims
+    pub next_due: Option<DateTime<Utc>>,
+}
+
 impl Store {
     /// Save a new scheduled message, or return the one a retry of the same
     /// call saved
@@ -87,44 +97,44 @@ impl Store {
         &mut self,
         now: DateTime<Utc>,
     ) -> Result<Vec<ScheduledMessage>, AppError> {
-        self.claim_due_scheduled_messages_with_capacity(now, MAX_IN_FLIGHT)
+        Ok(self
+            .claim_due_scheduled_messages_limited(now, MAX_IN_FLIGHT, &[])?
+            .claimed)
     }
 
-    /// Reclaim any expired in-flight claims and claim due waiting messages,
-    /// capped by both `MAX_IN_FLIGHT` total active rows and `max_new_claims`
-    /// local capacity so a send that outlives its lease cannot push in-process
-    /// concurrency above `MAX_IN_FLIGHT`
+    /// Reclaim expired orphaned claims and claim due waiting messages while
+    /// keeping every `active` in-process attempt in `Sending` so it cannot be
+    /// cancelled, reclaimed, or double-spawned while still running
     ///
     /// # Errors
     ///
     /// `internal` for a row that does not decode
-    pub fn claim_due_scheduled_messages_with_capacity(
+    pub fn claim_due_scheduled_messages_active(
         &mut self,
         now: DateTime<Utc>,
-        max_new_claims: usize,
-    ) -> Result<Vec<ScheduledMessage>, AppError> {
-        self.claim_due_scheduled_messages_limited(now, MAX_IN_FLIGHT, max_new_claims)
+        active: &[MessageId],
+    ) -> Result<ClaimedScheduledMessages, AppError> {
+        self.claim_due_scheduled_messages_limited(now, MAX_IN_FLIGHT, active)
     }
 
-    /// Reclaim expired in-flight claims and claim due waiting messages up to
-    /// `max_in_flight` total concurrent sending rows and at most
-    /// `max_new_claims` newly claimed rows
+    /// Reclaim expired non-active claims and claim due waiting messages up to
+    /// `max_in_flight` total concurrent rows, returning the next wake time
+    /// excluding `active` and newly claimed rows
     pub(crate) fn claim_due_scheduled_messages_limited(
         &mut self,
         now: DateTime<Utc>,
         max_in_flight: usize,
-        max_new_claims: usize,
-    ) -> Result<Vec<ScheduledMessage>, AppError> {
-        if max_new_claims == 0 {
-            return Ok(Vec::new());
-        }
+        active: &[MessageId],
+    ) -> Result<ClaimedScheduledMessages, AppError> {
+        let local_slots = max_in_flight.saturating_sub(active.len());
+        let initial_due = self.next_scheduled_message_due_with_limit(max_in_flight, active)?;
         // the fire loop asks after every commit, so the write lock waits
-        // until a waiting message is due or an in-flight claim expires
-        if self
-            .next_scheduled_message_due_with_limit(max_in_flight)?
-            .is_none_or(|due| due > now)
-        {
-            return Ok(Vec::new());
+        // until a waiting message is due or an orphaned claim expires
+        if local_slots == 0 || initial_due.is_none_or(|due| due > now) {
+            return Ok(ClaimedScheduledMessages {
+                claimed: Vec::new(),
+                next_due: initial_due,
+            });
         }
         let tx = self
             .conn
@@ -142,7 +152,11 @@ impl Store {
         let mut reclaimed_any = false;
         for json in sending {
             let mut message = decode(&json)?;
-            if message.reclaim_expired(now) {
+            if active.contains(&message.id()) {
+                // keep live in-process sends in `Sending` so cancellation is
+                // refused and no duplicate attempt can start while running
+                active_sending += 1;
+            } else if message.reclaim_expired(now) {
                 save(&tx, &message)?;
                 reclaimed_any = true;
             } else {
@@ -151,14 +165,20 @@ impl Store {
         }
         let slots = max_in_flight
             .saturating_sub(active_sending)
-            .min(max_new_claims);
+            .min(local_slots);
         if slots == 0 {
             if reclaimed_any {
                 tx.commit()?;
+            } else {
+                drop(tx);
             }
-            return Ok(Vec::new());
+            let next_due = self.next_scheduled_message_due_with_limit(max_in_flight, active)?;
+            return Ok(ClaimedScheduledMessages {
+                claimed: Vec::new(),
+                next_due,
+            });
         }
-        let limit = i64::try_from(slots).unwrap_or(i64::MAX);
+        let fetch_limit = i64::try_from(slots.saturating_add(active.len())).unwrap_or(i64::MAX);
         let due: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT record_json FROM scheduled_messages
@@ -166,24 +186,32 @@ impl Store {
                  ORDER BY due_at, message_id
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![fmt_time(now), limit], |row| row.get(0))?;
+            let rows = stmt.query_map(params![fmt_time(now), fetch_limit], |row| row.get(0))?;
             rows.collect::<Result<_, _>>()?
         };
-        if due.is_empty() {
-            if reclaimed_any {
-                tx.commit()?;
-            }
-            return Ok(Vec::new());
-        }
-        let mut claimed = Vec::with_capacity(due.len());
+        let mut claimed = Vec::with_capacity(slots.min(due.len()));
         for json in due {
+            if claimed.len() >= slots {
+                break;
+            }
             let mut message = decode(&json)?;
+            if active.contains(&message.id()) {
+                continue;
+            }
             message.claim(now)?;
             save(&tx, &message)?;
             claimed.push(message);
         }
-        tx.commit()?;
-        Ok(claimed)
+        if reclaimed_any || !claimed.is_empty() {
+            tx.commit()?;
+        } else {
+            drop(tx);
+        }
+        let mut post_active = Vec::with_capacity(active.len() + claimed.len());
+        post_active.extend_from_slice(active);
+        post_active.extend(claimed.iter().map(ScheduledMessage::id));
+        let next_due = self.next_scheduled_message_due_with_limit(max_in_flight, &post_active)?;
+        Ok(ClaimedScheduledMessages { claimed, next_due })
     }
 
     /// When the fire loop next needs to act: the earliest waiting due time or
@@ -194,12 +222,13 @@ impl Store {
     ///
     /// `internal` for a stored time or row that does not decode
     pub fn next_scheduled_message_due(&self) -> Result<Option<DateTime<Utc>>, AppError> {
-        self.next_scheduled_message_due_with_limit(MAX_IN_FLIGHT)
+        self.next_scheduled_message_due_with_limit(MAX_IN_FLIGHT, &[])
     }
 
     fn next_scheduled_message_due_with_limit(
         &self,
         max_in_flight: usize,
+        active: &[MessageId],
     ) -> Result<Option<DateTime<Utc>>, AppError> {
         // compare covering-index counts first: because `state = 'waiting'` iff
         // `due_at IS NOT NULL`, equal counts mean zero `sending` rows and avoid
@@ -228,7 +257,11 @@ impl Store {
             for row in rows {
                 let message = decode(&row?)?;
                 sending_count += 1;
-                if let Some(expires) = message.state.claim_expires_at() {
+                // active in-process sends wake the loop via `JoinSet`, not lease
+                // expiry, so skip their timestamps to avoid spinning past expiry
+                if !active.contains(&message.id())
+                    && let Some(expires) = message.state.claim_expires_at()
+                {
                     earliest_expiry = Some(match earliest_expiry {
                         Some(current) => current.min(expires),
                         None => expires,
@@ -238,7 +271,7 @@ impl Store {
         }
         if sending_count >= max_in_flight {
             // while all slots are full, waking for past waiting rows would spin
-            // until a settlement commits or an in-flight claim expires
+            // until a settlement commits or an orphaned claim expires
             return Ok(earliest_expiry);
         }
         let due: Option<String> = self.conn.query_row(
@@ -357,7 +390,8 @@ mod tests {
     use crate::domain::{API_VERSION, ActiveTurn, ThreadId};
     use crate::error::AppError;
     use crate::message::schedule::{
-        AttemptOutcome, CLAIM_LEASE, MAX_IN_FLIGHT, ScheduleMessageRequest, ScheduledState,
+        AttemptOutcome, CLAIM_LEASE, MAX_IN_FLIGHT, ScheduleMessageRequest, ScheduledMessage,
+        ScheduledState,
     };
     use crate::message::{MessageId, MessageSendRequest, MessageSourceSelector, MessageTarget};
     use crate::store::Store;
@@ -623,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_claim_respects_remaining_local_capacity() {
+    fn active_in_process_sends_stay_sending_and_uncancellable_past_lease_expiry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let now: DateTime<Utc> = "2026-12-04T21:00:00Z".parse().unwrap();
@@ -631,42 +665,93 @@ mod tests {
         let lease = TimeDelta::from_std(CLAIM_LEASE).unwrap();
         let mut store = Store::open(&path).unwrap();
 
-        // one send starts and outlives its lease while still blocked in-process
-        let blocked = store
-            .schedule_message(reminder(first_due, "blocked send"), now)
-            .unwrap();
-        let initial = store.claim_due_scheduled_messages(first_due).unwrap();
-        assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].id(), blocked.id());
-
-        // by the time its lease expires, a full MAX_IN_FLIGHT backlog of other
-        // messages is also due
-        let after_expiry = first_due + lease;
-        for index in 0..MAX_IN_FLIGHT {
+        // MAX_IN_FLIGHT - 1 sends start and stay active in-process past lease expiry
+        let active_count = MAX_IN_FLIGHT - 1;
+        for index in 0..active_count {
             store
                 .schedule_message(
                     reminder(
-                        first_due + TimeDelta::seconds(i64::try_from(index + 1).unwrap()),
-                        &format!("new due {index}"),
+                        first_due + TimeDelta::seconds(i64::try_from(index).unwrap()),
+                        &format!("active send {index}"),
                     ),
                     now,
                 )
                 .unwrap();
         }
-
-        // with 1 blocked attempt still running locally, only MAX_IN_FLIGHT - 1
-        // new claims may be returned even though the expired DB claim dropped
-        // active_sending back to 0
-        let remaining_local = MAX_IN_FLIGHT - 1;
-        let claimed = store
-            .claim_due_scheduled_messages_with_capacity(after_expiry, remaining_local)
+        let claimed_at = first_due + TimeDelta::seconds(i64::try_from(active_count).unwrap());
+        let initial = store
+            .claim_due_scheduled_messages_active(claimed_at, &[])
             .unwrap();
-        assert_eq!(claimed.len(), remaining_local);
-        assert!(
+        assert_eq!(initial.claimed.len(), active_count);
+        assert_eq!(initial.next_due, None);
+        let active_ids: Vec<MessageId> = initial.claimed.iter().map(ScheduledMessage::id).collect();
+
+        // past lease expiry with no backlog, none of the active rows are reclaimed
+        // and next_due stays None so the fire loop does not spin
+        let after_expiry = claimed_at + lease + TimeDelta::seconds(5);
+        let idle_poll = store
+            .claim_due_scheduled_messages_active(after_expiry, &active_ids)
+            .unwrap();
+        assert!(idle_poll.claimed.is_empty());
+        assert_eq!(idle_poll.next_due, None);
+        for &id in &active_ids {
+            assert!(matches!(
+                store.cancel_scheduled_message(id, after_expiry),
+                Err(AppError::ScheduledMessageClosed { .. })
+            ));
+        }
+
+        // when new waiting messages arrive, only the single remaining slot is
+        // claimed and all active rows remain uncancellable in Sending
+        let mut extra_ids = Vec::new();
+        for index in 0..3 {
+            let extra = store
+                .schedule_message(
+                    reminder(
+                        after_expiry - TimeDelta::seconds(i64::from(3 - index)),
+                        &format!("waiting {index}"),
+                    ),
+                    now,
+                )
+                .unwrap();
+            extra_ids.push(extra.id());
+        }
+        let filled = store
+            .claim_due_scheduled_messages_active(after_expiry, &active_ids)
+            .unwrap();
+        assert_eq!(filled.claimed.len(), 1);
+        assert_eq!(filled.claimed[0].id(), extra_ids[0]);
+        assert_eq!(filled.next_due, None);
+        for &id in &active_ids {
+            assert!(matches!(
+                store.cancel_scheduled_message(id, after_expiry),
+                Err(AppError::ScheduledMessageClosed { .. })
+            ));
+        }
+
+        // once an active task exits without settling (e.g. panic) and leaves the
+        // active set, its expired row is reclaimed on the next pass
+        let remaining_active: Vec<MessageId> = active_ids[1..]
+            .iter()
+            .copied()
+            .chain(std::iter::once(extra_ids[0]))
+            .collect();
+        let recovered = store
+            .claim_due_scheduled_messages_active(after_expiry, &remaining_active)
+            .unwrap();
+        assert_eq!(recovered.claimed.len(), 1);
+        assert!(matches!(
             store
-                .claim_due_scheduled_messages_with_capacity(after_expiry, 0)
+                .scheduled_messages(false)
                 .unwrap()
-                .is_empty()
-        );
+                .iter()
+                .find(|msg| msg.id() == active_ids[0])
+                .unwrap()
+                .state,
+            ScheduledState::Waiting {
+                failed_attempts: 1,
+                ..
+            } | ScheduledState::Sending { attempt: 2, .. }
+        ));
     }
 }

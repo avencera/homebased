@@ -100,16 +100,43 @@ pub(super) async fn insert_route(
     terms: ReleaseTerms,
     priority: Priority,
 ) -> Result<OriginRoute, AppError> {
+    insert_route_with(state, route, terms, priority, false).await
+}
+
+/// Save an already-admitted held route and atomically cancel any older
+/// coalesced waiting routes for the same key and execution machine
+pub(super) async fn insert_admitted_held_route(
+    state: &AppState,
+    route: OriginRoute,
+    terms: ReleaseTerms,
+    priority: Priority,
+) -> Result<OriginRoute, AppError> {
+    insert_route_with(state, route, terms, priority, true).await
+}
+
+async fn insert_route_with(
+    state: &AppState,
+    route: OriginRoute,
+    terms: ReleaseTerms,
+    priority: Priority,
+    supersede_older: bool,
+) -> Result<OriginRoute, AppError> {
     let request = route.request;
     let inserted = call(&state.store, |reply| StoreMsg::InsertOriginRoute {
         route: Box::new(route),
         terms,
         priority,
+        supersede_older,
         reply,
     })
     .await;
     let error = match inserted {
-        Ok(saved) => return Ok(saved),
+        Ok(saved) => {
+            for id in saved.superseded {
+                let _ = state.supervisor.cast(SupervisorMsg::DispatchInbox { id });
+            }
+            return Ok(saved.route);
+        }
         Err(error) => error,
     };
 

@@ -44,7 +44,7 @@ pub(crate) use changes::{CommitWatch, Look};
 pub use container::TaskContainerRecord;
 pub use dependency::{HeldCancel, PriorityChange, UnlaunchedTask};
 pub(crate) use events::EventRetentionBatch;
-pub use identity::{IdentityError, OwedTarget};
+pub use identity::{IdentityError, InsertedOriginRoute, OwedTarget};
 pub use lifecycle::CancelResult;
 pub use memory::PeakChange;
 pub use pool::{PoolInsert, StoredActivity};
@@ -53,6 +53,7 @@ pub(crate) use retention::{
     HistoryGuards, HistoryPruneReport, RecordFact, RetentionFacts, ServiceFact, ServiceState,
     Standing, Tombstone,
 };
+pub use scheduled_message::ClaimedScheduledMessages;
 pub use task::{NewTask, new_queued_task};
 pub use thread_watch::{WatchRecord, WatchUpdate, WorkerThread};
 

@@ -153,11 +153,11 @@ async fn admit_or_hold(
     if let Some(after) = &body.after
         && let Admission::Pending = admit(state, after).await?
     {
-        return hold(state, body).await;
+        return hold(state, body, true).await;
     }
     // the release loop admits it in submit order, behind the work ahead of it
     if body.mem_peak.is_some() {
-        return hold(state, body).await;
+        return hold(state, body, true).await;
     }
     if body.machine_wait.is_none() {
         return launch(state, body).await;
@@ -174,7 +174,7 @@ async fn hold_and_send(
     state: &AppState,
     body: SubmitBody,
 ) -> Result<(TaskId, TaskStatus), AppError> {
-    let (task, _) = hold(state, body).await?;
+    let (task, _) = hold(state, body, false).await?;
     let route = call(&state.store, |reply| StoreMsg::OriginRoute {
         id: task,
         reply,
@@ -580,7 +580,11 @@ async fn launch(state: &AppState, body: SubmitBody) -> Result<(TaskId, TaskStatu
 ///
 /// The execution machine may be offline while the task waits, so a remote
 /// spec is checked by its executor only at launch
-async fn hold(state: &AppState, body: SubmitBody) -> Result<(TaskId, TaskStatus), AppError> {
+async fn hold(
+    state: &AppState,
+    body: SubmitBody,
+    admitted: bool,
+) -> Result<(TaskId, TaskStatus), AppError> {
     let terms = body.terms();
     let SubmitBody {
         spec,
@@ -611,7 +615,11 @@ async fn hold(state: &AppState, body: SubmitBody) -> Result<(TaskId, TaskStatus)
         callback,
         spec,
     });
-    let saved = origin_submit::insert_route(state, route, terms, priority).await?;
+    let saved = if admitted {
+        origin_submit::insert_admitted_held_route(state, route, terms, priority).await?
+    } else {
+        origin_submit::insert_route(state, route, terms, priority).await?
+    };
     let SubmissionState::Held { phase } = &saved.submission else {
         // an identical concurrent request saved a route that already launched
         return Err(origin_submit::conflict(
