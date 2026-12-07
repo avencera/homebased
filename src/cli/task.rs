@@ -1158,12 +1158,13 @@ async fn log_cmd(
         return print_single_log_page(ctx, value, true);
     }
     if offset.is_some() || limit.is_some() {
-        let mut query = format!("/v1/tasks/{id}/log/page?offset={}", offset.unwrap_or(0));
+        let requested_offset = offset.unwrap_or(0);
+        let mut query = format!("/v1/tasks/{id}/log/page?offset={requested_offset}");
         if let Some(limit) = limit {
             query.push_str(&format!("&limit={limit}"));
         }
         let value = fetch_log_page(&client, &query).await?;
-        validate_log_page(&value)?;
+        validate_log_page(&value, requested_offset)?;
         // preserve exact byte slices when callers concatenate explicit pages
         return print_single_log_page(ctx, value, false);
     }
@@ -1176,7 +1177,7 @@ async fn log_cmd(
             ),
         )
         .await?;
-        validate_log_page(&value)?;
+        validate_log_page(&value, 0)?;
         ctx.print_json(value)?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -1190,7 +1191,7 @@ async fn log_cmd(
             crate::home::MAX_LOG_CHUNK_BYTES
         );
         let value = fetch_log_page(&client, &path).await?;
-        let (next, has_more) = validate_log_page(&value)?;
+        let (next, has_more) = validate_log_page(&value, cursor)?;
         let text = value
             .get("log")
             .and_then(Value::as_str)
@@ -1201,7 +1202,7 @@ async fn log_cmd(
             stdout.write_all(text.as_bytes())?;
             ends_with_newline = text.ends_with('\n');
         }
-        if !has_more || next <= cursor {
+        if !has_more {
             break;
         }
         cursor = next;
@@ -1224,13 +1225,22 @@ async fn fetch_log_page(client: &Client, path: &str) -> Result<Value, AppError> 
     })
 }
 
-/// Verify required paging metadata is present before writing or forwarding a page
-fn validate_log_page(value: &Value) -> Result<(u64, bool), AppError> {
+/// Verify required paging metadata and cursor progress before writing or forwarding a page
+fn validate_log_page(value: &Value, expected_offset: u64) -> Result<(u64, bool), AppError> {
     let offset = value.get("offset").and_then(Value::as_u64);
     let next_offset = value.get("next_offset").and_then(Value::as_u64);
     let has_more = value.get("has_more").and_then(Value::as_bool);
     match (offset, next_offset, has_more) {
-        (Some(_), Some(next), Some(more)) => Ok((next, more)),
+        (Some(got), Some(next), Some(more))
+            if got == expected_offset && next >= expected_offset && (!more || next > expected_offset) =>
+        {
+            Ok((next, more))
+        }
+        (Some(_), Some(_), Some(_)) => Err(AppError::Internal {
+            message: format!(
+                "daemon returned an invalid log page cursor for offset {expected_offset}"
+            ),
+        }),
         _ => Err(AppError::Usage {
             message: "daemon response is missing log paging fields; restart the daemon after updating, or use --tail".into(),
         }),
@@ -1534,5 +1544,47 @@ mod tests {
         assert!(!retries_local_submit(&AppError::Internal {
             message: "boom".into()
         }));
+    }
+
+    #[test]
+    fn validate_log_page_rejects_mismatched_offset_and_stalled_cursor() {
+        use super::validate_log_page;
+        use serde_json::json;
+
+        assert_eq!(
+            validate_log_page(
+                &json!({"offset": 0, "next_offset": 10, "has_more": true}),
+                0
+            )
+            .unwrap(),
+            (10, true)
+        );
+        assert_eq!(
+            validate_log_page(
+                &json!({"offset": 10, "next_offset": 10, "has_more": false}),
+                10
+            )
+            .unwrap(),
+            (10, false)
+        );
+        // mismatched offset must fail
+        assert!(
+            validate_log_page(
+                &json!({"offset": 0, "next_offset": 10, "has_more": false}),
+                10
+            )
+            .is_err()
+        );
+        // has_more with non-advancing cursor must fail rather than silently truncating
+        assert!(
+            validate_log_page(
+                &json!({"offset": 10, "next_offset": 10, "has_more": true}),
+                10
+            )
+            .is_err()
+        );
+        // missing paging fields from an older daemon returns usage error
+        let missing = validate_log_page(&json!({"log": "hi", "truncated": false}), 0).unwrap_err();
+        assert_eq!(missing.code(), "usage");
     }
 }

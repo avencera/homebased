@@ -266,6 +266,37 @@ async fn inspection_follows_route_to_executor_outside_peer_snapshot() {
     let (ok, log) = inspect_cli(&viewer, "log", task);
     assert!(ok, "{log}");
     assert_eq!(log["log"], "saved-output\n");
+
+    // continuation pages against an origin-hinted executor reuse the verified hint
+    // and still succeed even after the origin goes offline
+    let mut origin = origin;
+    origin.stop();
+    let cont = viewer
+        .cmd()
+        .args([
+            "--json",
+            "task",
+            "log",
+            &task.to_string(),
+            "--offset",
+            "6",
+            "--limit",
+            "7",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cont.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cont.stderr)
+    );
+    let cont_body: Value = serde_json::from_slice(&cont.stdout).unwrap();
+    assert_eq!(cont_body["log"], "output\n");
+    assert_eq!(cont_body["origin_machine"], origin.machine_id().to_string());
+    assert_eq!(
+        cont_body["execution_machine"],
+        executor.machine_id().to_string()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

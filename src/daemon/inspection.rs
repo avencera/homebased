@@ -12,8 +12,8 @@ use tokio::task::JoinSet;
 use crate::cancellation::{CancellationOwner, CancellationRoute};
 use crate::daemon::AppState;
 use crate::daemon::actors::{StoreMsg, call};
-use crate::daemon::api::LogReadMode;
 use crate::daemon::api::views::TaskSummary;
+use crate::daemon::api::{LogPage, LogReadMode};
 use crate::daemon::cluster::{
     CallbackFailureSummary, ExecutionBody, ExecutionView, IdentitySummary, IdentitySummaryBody,
     OriginBody, OriginSummary,
@@ -311,10 +311,12 @@ async fn unlaunched_detail(state: &AppState, id: TaskId) -> Result<Option<Value>
 const LOG_OWNER_CACHE_TTL: Duration = Duration::from_secs(60);
 const LOG_OWNER_CACHE_MAX: usize = 256;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CachedLogOwner {
     origin: MachineId,
     execution: MachineId,
+    /// Origin-supplied address when the executor is not in this daemon's Fleet directory
+    origin_hint: Option<MachineAddress>,
     cached_at: Instant,
 }
 
@@ -332,7 +334,7 @@ fn cached_log_owner(local: MachineId, id: TaskId) -> Option<CachedLogOwner> {
         cache.remove(&(local, id));
         return None;
     }
-    Some(*entry)
+    Some(entry.clone())
 }
 
 fn remember_log_owner(local: MachineId, id: TaskId, owner: CachedLogOwner) {
@@ -385,10 +387,25 @@ pub(super) async fn log(
         && let Some(cached) = cached_log_owner(local, id)
         && let Some(fleet) = state.fleet.handle()
     {
-        match fleet.connect(cached.execution).await {
-            Ok(destination) => {
+        let resolved = match fleet.connect(cached.execution).await {
+            Ok(destination) => Some(destination),
+            Err(error @ AppError::DuplicateMachineIdentity { .. }) => {
+                evict_log_owner(local, id);
+                return Err(error);
+            }
+            // if page 0 reached an executor outside this daemon's peer directory via an
+            // origin-supplied hint, re-probe that hint to verify identity without a full lookup
+            Err(AppError::MachineNotFound { .. }) => match cached.origin_hint.as_ref() {
+                Some(hint) => probe_hint(hint, cached.execution).await,
+                None => None,
+            },
+            Err(_) => None,
+        };
+        match resolved {
+            Some(destination) => {
                 match remote_log_read(&destination, cached.execution, id, mode).await {
-                    Ok(mut value) => {
+                    Ok(page) => {
+                        let mut value = serde_json::to_value(page)?;
                         annotate(
                             &mut value,
                             cached.origin,
@@ -408,12 +425,8 @@ pub(super) async fn log(
                     Err(_) => evict_log_owner(local, id),
                 }
             }
-            Err(error @ AppError::DuplicateMachineIdentity { .. }) => {
-                evict_log_owner(local, id);
-                return Err(error);
-            }
-            // peer forgotten or only reachable via origin hints: evict and re-run full lookup
-            Err(_) => evict_log_owner(local, id),
+            // peer forgotten or hint unreachable: evict and re-run full lookup
+            None => evict_log_owner(local, id),
         }
     }
     let records = lookup(state, id).await?;
@@ -426,10 +439,17 @@ pub(super) async fn log(
             .addresses
             .get(machine)
             .map_or(&[][..], std::slice::from_ref);
-        let destination = connect_or_hints(fleet, *machine, hints)
-            .await
-            .map_err(|error| preserve_remote_log_error(error, id, *machine))?;
-        let mut value = remote_log_read(&destination, *machine, id, mode)
+        let (destination, used_origin_hint) = match fleet.connect(*machine).await {
+            Ok(destination) => (destination, false),
+            Err(error @ AppError::DuplicateMachineIdentity { .. }) => return Err(error),
+            Err(_) => {
+                let destination = probe_hints(*machine, hints)
+                    .await
+                    .map_err(|error| preserve_remote_log_error(error, id, *machine))?;
+                (destination, true)
+            }
+        };
+        let page = remote_log_read(&destination, *machine, id, mode)
             .await
             .map_err(|error| preserve_remote_log_error(error, id, *machine))?;
         let origin = origin_for(&records, *machine);
@@ -440,14 +460,40 @@ pub(super) async fn log(
                 CachedLogOwner {
                     origin,
                     execution: *machine,
+                    origin_hint: used_origin_hint.then(|| destination.address.clone()),
                     cached_at: Instant::now(),
                 },
             );
         }
+        let mut value = serde_json::to_value(page)?;
         annotate(&mut value, origin, *machine, *machine, "available");
         return Ok(value);
     }
     execution_missing(id, &records)
+}
+
+async fn probe_hint(address: &MachineAddress, machine: MachineId) -> Option<VerifiedDestination> {
+    let client = ClusterClient::default();
+    let probed = probe(&client, address, SUPPORTED_PROTOCOLS).await.ok()?;
+    check_probed(address, machine, probed).ok()
+}
+
+async fn probe_hints(
+    machine: MachineId,
+    hints: &[MachineAddress],
+) -> Result<VerifiedDestination, AppError> {
+    let client = ClusterClient::default();
+    for address in hints {
+        if let Ok(probed) = probe(&client, address, SUPPORTED_PROTOCOLS).await
+            && let Ok(destination) = check_probed(address, machine, probed)
+        {
+            return Ok(destination);
+        }
+    }
+    Err(AppError::MachineUnavailable {
+        machine,
+        message: "no verified executor address".into(),
+    })
 }
 
 async fn remote_log_read(
@@ -455,14 +501,14 @@ async fn remote_log_read(
     machine: MachineId,
     id: TaskId,
     mode: LogReadMode,
-) -> Result<Value, AppError> {
+) -> Result<LogPage, AppError> {
     let mut path = format!("/v1/cluster/tasks/{id}/log");
     if let Some(query) = mode.query_fragment() {
         path.push('?');
         path.push_str(&query);
     }
     match remote_get_destination(destination, machine, &path, id, LOG_MAX_BODY).await {
-        Ok(value) => Ok(value),
+        Ok(value) => parse_remote_log_page(value, machine, mode),
         Err(RemoteReadError::UnsupportedLogPaging) => Err(AppError::Usage {
             message: format!(
                 "remote machine {machine} is on an older homebased release that does not support paged log reads; update that machine or use --tail"
@@ -470,6 +516,38 @@ async fn remote_log_read(
         }),
         Err(error) => Err(error.into_app_error()),
     }
+}
+
+/// Parse a typed log page at the Fleet boundary and enforce paging cursor invariants so a
+/// malformed or stalled peer response cannot silently truncate a streamed log
+fn parse_remote_log_page(
+    value: Value,
+    machine: MachineId,
+    mode: LogReadMode,
+) -> Result<LogPage, AppError> {
+    let page: LogPage = serde_json::from_value(value).map_err(|error| AppError::Internal {
+        message: format!("remote machine {machine} returned an invalid log page: {error}"),
+    })?;
+    if let LogReadMode::Chunk {
+        offset: expected_offset,
+        ..
+    } = mode
+    {
+        match (page.offset, page.next_offset, page.has_more) {
+            (Some(got_offset), Some(next), Some(more))
+                if got_offset == expected_offset
+                    && next >= expected_offset
+                    && (!more || next > expected_offset) => {}
+            _ => {
+                return Err(AppError::Internal {
+                    message: format!(
+                        "remote machine {machine} returned an invalid log page cursor"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(page)
 }
 
 /// Preserve real peer or payload-limit failures instead of misreporting them as `TaskUnavailable`
@@ -934,18 +1012,7 @@ async fn connect_or_hints(
     if let Ok(destination) = fleet.connect(machine).await {
         return Ok(destination);
     }
-    let client = ClusterClient::default();
-    for address in hints {
-        if let Ok(probed) = probe(&client, address, SUPPORTED_PROTOCOLS).await
-            && let Ok(destination) = check_probed(address, machine, probed)
-        {
-            return Ok(destination);
-        }
-    }
-    Err(AppError::MachineUnavailable {
-        machine,
-        message: "no verified executor address".into(),
-    })
+    probe_hints(machine, hints).await
 }
 
 async fn origin_address_hints(
@@ -1544,5 +1611,83 @@ mod tests {
             StatusCode::BAD_REQUEST,
             &usage_body
         ));
+    }
+
+    #[test]
+    fn parse_remote_log_page_enforces_typed_cursor_invariants() {
+        use serde_json::json;
+
+        use super::LogReadMode;
+        use crate::domain::API_VERSION;
+
+        let machine = MachineId::new();
+        let task = TaskId::new();
+        let mode = LogReadMode::Chunk {
+            offset: 64,
+            limit: 64,
+        };
+
+        let valid = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "chunk",
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 128,
+                "total_bytes": 256,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        )
+        .expect("valid paged response");
+        assert_eq!(valid.offset, Some(64));
+        assert_eq!(valid.next_offset, Some(128));
+        assert_eq!(valid.has_more, Some(true));
+
+        let stalled = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "",
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 64,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(stalled, Err(AppError::Internal { .. })));
+
+        let mismatched = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "chunk",
+                "truncated": true,
+                "offset": 0,
+                "next_offset": 128,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(mismatched, Err(AppError::Internal { .. })));
+
+        let bad_shape = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "truncated": false,
+                "offset": 64,
+                "next_offset": 64,
+                "has_more": false
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(bad_shape, Err(AppError::Internal { .. })));
     }
 }
