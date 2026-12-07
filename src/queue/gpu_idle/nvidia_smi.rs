@@ -1,14 +1,16 @@
 //! GPU readings and compute-process probes via native NVML or `nvidia-smi`
 //!
 //! On dynamically-linked Linux builds, tries `libnvidia-ml.so.1` first on a
-//! single detached OS worker thread so periodic probes run in-process without
-//! spawning `nvidia-smi`, cannot accumulate blocking tasks, and never hold
-//! Tokio runtime shutdown open if the driver stalls. When NVML is absent,
-//! disabled (static musl CRT or a scripted `nvidia-smi` shim on `PATH`),
-//! stalls, or returns an error (and on non-Linux hosts), falls back to one
-//! bounded `nvidia-smi` child process. A field the driver cannot report reads
-//! `[N/A]` (or `NVML_ERROR_NOT_SUPPORTED`) and is missing, never zero, so a
-//! failed or partial probe never makes a GPU look idle
+//! single detached OS worker thread serialized by a 1-permit semaphore so
+//! concurrent probes (such as lease guard and GPU idle watcher) share NVML
+//! cleanly without spawning `nvidia-smi`, cannot accumulate blocking tasks,
+//! and never hold Tokio runtime shutdown open if the driver stalls. When NVML
+//! is absent, disabled (static musl CRT or a scripted `nvidia-smi` shim on
+//! `PATH`), or returns an error (and on non-Linux hosts), falls back to one
+//! bounded `nvidia-smi` child process. A driver timeout fails without spawning
+//! `nvidia-smi` into the same wedged kernel call. A field the driver cannot
+//! report reads `[N/A]` (or `NVML_ERROR_NOT_SUPPORTED`) and is missing, never
+//! zero, so a failed or partial probe never makes a GPU look idle
 
 #[cfg(target_os = "linux")]
 mod nvml;
@@ -23,15 +25,13 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 #[cfg(any(target_os = "linux", test))]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(target_os = "linux", test))]
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 #[cfg(any(target_os = "linux", test))]
 use std::time::Instant;
 
 #[cfg(any(target_os = "linux", test))]
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 #[cfg(any(target_os = "linux", test))]
 use tracing::debug;
 
@@ -136,24 +136,48 @@ async fn run_program(program: &str, query: &str, timeout: Duration) -> Result<St
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+#[cfg(any(target_os = "linux", test))]
+struct WorkerState {
+    next_id: u64,
+    active_job: Option<u64>,
+    stalled: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+enum NvmlCallError {
+    /// NVML returned an error or failed to initialize; caller may fall back to `nvidia-smi`
+    Failed(String),
+    /// NVML driver call exceeded `timeout` or is still stalled from an earlier timeout
+    TimedOut(String),
+}
+
 /// Single detached OS worker for blocking NVML calls
 ///
 /// Running NVML outside Tokio's blocking pool guarantees a hung NVIDIA driver
 /// ioctl cannot accumulate threads across ticks or block `Runtime::drop` on
-/// daemon shutdown
+/// daemon shutdown, while the 1-permit semaphore serializes normal overlapping
+/// probes (lease guard + GPU idle watcher) without falling back to `nvidia-smi`
 #[cfg(any(target_os = "linux", test))]
 struct NvmlWorker {
-    busy: Arc<AtomicBool>,
+    gate: Arc<Semaphore>,
+    state: Arc<Mutex<WorkerState>>,
+    stalled_notify: Arc<Notify>,
     tx: mpsc::SyncSender<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 #[cfg(any(target_os = "linux", test))]
-struct BusyReset(Arc<AtomicBool>);
+struct WorkerGuard {
+    state: Arc<Mutex<WorkerState>>,
+    // dropped after `WorkerGuard::drop` clears `active_job`/`stalled`
+    _permit: OwnedSemaphorePermit,
+}
 
 #[cfg(any(target_os = "linux", test))]
-impl Drop for BusyReset {
+impl Drop for WorkerGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.active_job = None;
+        guard.stalled = false;
     }
 }
 
@@ -170,38 +194,125 @@ impl NvmlWorker {
             })
             .map_err(|err| format!("spawn NVML worker thread: {err}"))?;
         Ok(Self {
-            busy: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(Semaphore::new(1)),
+            state: Arc::new(Mutex::new(WorkerState {
+                next_id: 0,
+                active_job: None,
+                stalled: false,
+            })),
+            stalled_notify: Arc::new(Notify::new()),
             tx,
         })
     }
 
-    /// Dispatch `op` if the worker is idle; returns `Err` immediately when a prior call is still running
-    fn dispatch<T, F>(&self, op: F) -> Result<oneshot::Receiver<Result<T, String>>, &'static str>
+    fn is_stalled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stalled
+    }
+
+    fn mark_stalled(&self, job_id: u64) {
+        let should_notify = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.active_job == Some(job_id) {
+                guard.stalled = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.stalled_notify.notify_waiters();
+        }
+    }
+
+    async fn run<T, F>(&self, timeout: Duration, op: F) -> Result<T, NvmlCallError>
     where
         T: Send + 'static,
         F: FnOnce() -> Result<T, String> + Send + 'static,
     {
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err("NVML worker busy with a stalled probe");
+        if self.is_stalled() {
+            return Err(NvmlCallError::TimedOut(
+                "NVML probe skipped while a prior driver call is stalled".to_owned(),
+            ));
         }
-        let guard = BusyReset(Arc::clone(&self.busy));
+
+        let started = Instant::now();
+        let notified = self.stalled_notify.notified();
+        tokio::pin!(notified);
+        // register before checking `stalled` so we cannot miss a stall transition
+        notified.as_mut().enable();
+        if self.is_stalled() {
+            return Err(NvmlCallError::TimedOut(
+                "NVML probe skipped while a prior driver call is stalled".to_owned(),
+            ));
+        }
+
+        let permit = tokio::select! {
+            biased;
+            () = &mut notified => {
+                return Err(NvmlCallError::TimedOut(
+                    "NVML probe skipped while a prior driver call is stalled".to_owned(),
+                ));
+            }
+            acquired = tokio::time::timeout(timeout, Arc::clone(&self.gate).acquire_owned()) => {
+                match acquired {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => return Err(NvmlCallError::Failed("NVML worker closed".to_owned())),
+                    Err(_) => {
+                        return Err(NvmlCallError::TimedOut(format!(
+                            "NVML probe did not answer within {timeout:?}"
+                        )));
+                    }
+                }
+            }
+        };
+
+        let job_id = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.next_id = guard.next_id.wrapping_add(1);
+            guard.active_job = Some(guard.next_id);
+            guard.stalled = false;
+            guard.next_id
+        };
+        let worker_guard = WorkerGuard {
+            state: Arc::clone(&self.state),
+            _permit: permit,
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = Box::new(move || {
-            let guard = guard;
+            let guard = worker_guard;
             let result = op();
-            // clear busy before waking the caller so an immediate follow-up probe
-            // never sees a transient Busy after the previous call already finished
+            // release permit and clear state before waking the caller so an immediate
+            // follow-up probe never waits unnecessarily
             drop(guard);
             let _ = reply_tx.send(result);
         });
-        match self.tx.try_send(job) {
-            Ok(()) => Ok(reply_rx),
-            Err(mpsc::TrySendError::Full(_)) => Err("NVML worker queue full"),
-            Err(mpsc::TrySendError::Disconnected(_)) => Err("NVML worker stopped"),
+        if self.tx.try_send(job).is_err() {
+            return Err(NvmlCallError::Failed("NVML worker unavailable".to_owned()));
+        }
+
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            self.mark_stalled(job_id);
+            return Err(NvmlCallError::TimedOut(format!(
+                "NVML probe did not answer within {timeout:?}"
+            )));
+        }
+
+        match tokio::time::timeout(remaining, reply_rx).await {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(err))) => Err(NvmlCallError::Failed(err)),
+            Ok(Err(_)) => Err(NvmlCallError::Failed(
+                "NVML worker dropped reply".to_owned(),
+            )),
+            Err(_) => {
+                self.mark_stalled(job_id);
+                Err(NvmlCallError::TimedOut(format!(
+                    "NVML probe did not answer within {timeout:?}"
+                )))
+            }
         }
     }
 }
@@ -267,34 +378,22 @@ where
         return fallback(timeout).await;
     };
     let started = Instant::now();
-    // cap NVML wait to half the probe timeout so a stalled driver leaves budget for CLI fallback
-    let nvml_budget = (timeout / 2).max(Duration::from_millis(1));
-    match worker.dispatch(nvml_op) {
-        Ok(reply_rx) => match tokio::time::timeout(nvml_budget, reply_rx).await {
-            Ok(Ok(Ok(value))) => return Ok(value),
-            Ok(Ok(Err(err))) => {
-                debug!(error = %err, "NVML query failed; falling back to nvidia-smi");
+    match worker.run(timeout, nvml_op).await {
+        Ok(value) => Ok(value),
+        Err(NvmlCallError::TimedOut(err)) => {
+            // do not spawn nvidia-smi into a wedged driver ioctl
+            debug!(error = %err, "NVML probe timed out or stalled");
+            Err(err)
+        }
+        Err(NvmlCallError::Failed(err)) => {
+            debug!(error = %err, "NVML query failed; falling back to nvidia-smi");
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(format!("nvidia-smi did not answer within {timeout:?}"));
             }
-            Ok(Err(_)) => {
-                debug!("NVML worker dropped reply; falling back to nvidia-smi");
-            }
-            Err(_) => {
-                debug!(
-                    budget = ?nvml_budget,
-                    "NVML query timed out; falling back to nvidia-smi"
-                );
-            }
-        },
-        Err(reason) => {
-            debug!(reason, "Skipping NVML; falling back to nvidia-smi");
+            fallback(remaining).await
         }
     }
-
-    let remaining = timeout.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Err(format!("nvidia-smi did not answer within {timeout:?}"));
-    }
-    fallback(remaining).await
 }
 
 /// Read every GPU once
@@ -436,24 +535,43 @@ garbage line
     }
 
     #[tokio::test]
-    async fn nvml_success_skips_nvidia_smi_fallback() {
-        let worker = NvmlWorker::spawn().unwrap();
+    async fn nvml_success_and_concurrent_overlap_skip_nvidia_smi_fallback() {
+        let worker = Arc::new(NvmlWorker::spawn().unwrap());
         let fallback_calls = Arc::new(AtomicUsize::new(0));
-        let fallback_calls_clone = Arc::clone(&fallback_calls);
 
-        let value = try_nvml_or_fallback(
-            Some(&worker),
-            Duration::from_secs(2),
-            || Ok(42_u32),
-            move |_| async move {
-                fallback_calls_clone.fetch_add(1, Ordering::SeqCst);
-                Ok(99_u32)
-            },
-        )
-        .await
-        .unwrap();
+        // two overlapping probes (like lease_guard + gpu_idle) serialize on NVML
+        // instead of sending the second probe to nvidia-smi
+        let w1 = Arc::clone(&worker);
+        let fb1 = Arc::clone(&fallback_calls);
+        let w2 = Arc::clone(&worker);
+        let fb2 = Arc::clone(&fallback_calls);
 
-        assert_eq!(value, 42);
+        let (first, second) = tokio::join!(
+            try_nvml_or_fallback(
+                Some(&w1),
+                Duration::from_secs(2),
+                || {
+                    std::thread::sleep(Duration::from_millis(40));
+                    Ok(11_u32)
+                },
+                move |_| async move {
+                    fb1.fetch_add(1, Ordering::SeqCst);
+                    Ok(99_u32)
+                },
+            ),
+            try_nvml_or_fallback(
+                Some(&w2),
+                Duration::from_secs(2),
+                || Ok(22_u32),
+                move |_| async move {
+                    fb2.fetch_add(1, Ordering::SeqCst);
+                    Ok(99_u32)
+                },
+            )
+        );
+
+        assert_eq!(first.unwrap(), 11);
+        assert_eq!(second.unwrap(), 22);
         assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -533,9 +651,18 @@ garbage line
     }
 
     #[test]
-    fn stalled_nvml_falls_back_skips_queued_calls_and_does_not_block_runtime_shutdown() {
+    fn stalled_nvml_fails_without_spawning_cli_and_does_not_block_runtime_shutdown() {
         let worker = NvmlWorker::spawn().unwrap();
         let (release_tx, release_rx) = mpsc::channel::<()>();
+        // watchdog guarantees the blocked worker always exits even if a regression
+        // makes `drop(runtime)` wait, so the test fails its assertion instead of hanging
+        let watchdog_tx = release_tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            let _ = watchdog_tx.send(());
+        });
+
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
         let started_runtime = Instant::now();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -543,36 +670,43 @@ garbage line
             .build()
             .unwrap();
         runtime.block_on(async {
-            // first probe stalls inside NVML past half-budget and falls back to CLI
+            // first probe stalls inside NVML and times out without spawning nvidia-smi
+            let fb1 = Arc::clone(&fallback_calls);
             let first = try_nvml_or_fallback(
                 Some(&worker),
-                Duration::from_millis(120),
+                Duration::from_millis(100),
                 move || {
                     let _ = release_rx.recv();
                     Ok(1_u32)
                 },
-                |_| async { Ok(100_u32) },
+                move |_| async move {
+                    fb1.fetch_add(1, Ordering::SeqCst);
+                    Ok(100_u32)
+                },
             )
-            .await
-            .unwrap();
-            assert_eq!(first, 100);
+            .await;
+            assert!(first.is_err());
 
-            // while first call is still stalled, second probe skips NVML immediately without waiting
+            // while first call is still stalled, second probe fails fast without waiting or spawning CLI
             let second_started = Instant::now();
+            let fb2 = Arc::clone(&fallback_calls);
             let second = try_nvml_or_fallback(
                 Some(&worker),
                 Duration::from_secs(5),
                 || Ok(2_u32),
-                |_| async { Ok(200_u32) },
+                move |_| async move {
+                    fb2.fetch_add(1, Ordering::SeqCst);
+                    Ok(200_u32)
+                },
             )
-            .await
-            .unwrap();
-            assert_eq!(second, 200);
+            .await;
+            assert!(second.is_err());
             assert!(
                 second_started.elapsed() < Duration::from_millis(100),
                 "second probe waited on stalled worker: {:?}",
                 second_started.elapsed()
             );
+            assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
         });
 
         // dropping the Tokio runtime must return immediately even while the detached worker is blocked
@@ -583,7 +717,6 @@ garbage line
             started_runtime.elapsed()
         );
 
-        // release the stalled thread so it exits cleanly before the test ends
         let _ = release_tx.send(());
     }
 }

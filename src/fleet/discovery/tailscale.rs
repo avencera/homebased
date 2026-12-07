@@ -200,14 +200,10 @@ async fn scan_with(
     let mut socket_error: Option<String> = None;
 
     #[cfg(unix)]
-    let localapi_deadline = started + (timeout / 2).max(Duration::from_millis(1));
-
-    #[cfg(unix)]
     for socket in sockets {
-        let remaining = localapi_deadline.saturating_duration_since(Instant::now());
+        let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            socket_error = Some(format!("tailscale localapi timed out after {timeout:?}"));
-            break;
+            return Err(format!("tailscale localapi timed out after {timeout:?}"));
         }
         match fetch_localapi(socket, remaining).await {
             Ok(body) => match parse_status(&body, port) {
@@ -216,29 +212,22 @@ async fn scan_with(
                     debug!(
                         socket = %socket.display(),
                         error = %err,
-                        "Tailscale localapi status parse failed; falling back to CLI"
+                        "Tailscale localapi status parse failed; trying next source"
                     );
                     socket_error = Some(err);
-                    break;
                 }
             },
             Err(LocalApiError::Unavailable) => continue,
             Err(LocalApiError::Timeout) => {
-                debug!(
-                    socket = %socket.display(),
-                    "Tailscale localapi timed out; falling back to CLI"
-                );
-                socket_error = Some(format!("tailscale localapi timed out after {timeout:?}"));
-                break;
+                return Err(format!("tailscale localapi timed out after {timeout:?}"));
             }
             Err(LocalApiError::Failed(err)) => {
                 debug!(
                     socket = %socket.display(),
                     error = %err,
-                    "Tailscale localapi request failed; falling back to CLI"
+                    "Tailscale localapi request failed; trying next source"
                 );
                 socket_error = Some(err);
-                break;
             }
         }
     }
@@ -664,25 +653,22 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn localapi_timeout_falls_back_to_cli_and_surfaces_timeout_without_cli() {
+    async fn localapi_timeout_fails_promptly_and_second_socket_recovers_from_http_error() {
         let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("slow.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
+        let slow_sock = dir.path().join("slow.sock");
+        let slow_listener = UnixListener::bind(&slow_sock).unwrap();
 
-        // accept connections and hold them open without replying
-        let _server = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                held.push(stream);
-            }
+        // accept and hold open without replying
+        let _slow_server = tokio::spawn(async move {
+            let (_stream, _) = slow_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
         });
 
-        // without CLI, timeout error surfaces promptly
         let cache = CliPathCache::new();
         let err = scan_with(
             7677,
-            Duration::from_millis(120),
-            &[sock_path.as_path()],
+            Duration::from_millis(100),
+            &[slow_sock.as_path()],
             &cache,
             || None,
         )
@@ -690,21 +676,52 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("timed out"), "unexpected error: {err}");
 
-        // with a working CLI, stalled socket falls back within the remaining timeout budget
-        let fake_cli = write_fake_cli(
-            dir.path(),
-            &format!("printf '%s' '{}'", SAMPLE_STATUS.replace('\n', " ")),
-        );
+        // HTTP 403 on the first socket still tries a working second socket without CLI
+        let err_sock = dir.path().join("err.sock");
+        let ok_sock = dir.path().join("ok.sock");
+        let err_listener = UnixListener::bind(&err_sock).unwrap();
+        let ok_listener = UnixListener::bind(&ok_sock).unwrap();
+
+        let err_server = tokio::spawn(async move {
+            let (mut stream, _) = err_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let ok_server = tokio::spawn(async move {
+            let (mut stream, _) = ok_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                SAMPLE_STATUS.len(),
+                SAMPLE_STATUS
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let cli_resolves = AtomicUsize::new(0);
         let addresses = scan_with(
             7677,
-            Duration::from_secs(1),
-            &[sock_path.as_path()],
+            Duration::from_secs(2),
+            &[err_sock.as_path(), ok_sock.as_path()],
             &cache,
-            || Some(fake_cli.clone()),
+            || {
+                cli_resolves.fetch_add(1, Ordering::SeqCst);
+                None
+            },
         )
         .await
         .unwrap();
+        err_server.await.unwrap();
+        ok_server.await.unwrap();
         assert_eq!(addresses.len(), 2);
+        assert_eq!(cli_resolves.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(unix)]

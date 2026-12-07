@@ -524,12 +524,14 @@ mod tests {
     use std::ffi::c_uint;
     use std::mem::{align_of, offset_of, size_of};
     use std::path::Path;
+    #[cfg(not(target_feature = "crt-static"))]
     use std::process::Command;
 
     use super::{
         MAX_PROCESS_CAPACITY, NVML_ERROR_INSUFFICIENT_SIZE, NVML_ERROR_NOT_SUPPORTED, NVML_SUCCESS,
         Nvml, NvmlMemory, NvmlProcessInfo, NvmlReturn, NvmlUtilization, collect_compute_processes,
     };
+    #[cfg(not(target_feature = "crt-static"))]
     use crate::queue::gpu::GpuUuid;
 
     #[test]
