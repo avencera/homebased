@@ -1142,4 +1142,16 @@ fn observed_exit_file_roundtrips_and_ignores_corrupt_json() {
 
     std::fs::write(&path, "{ corrupt").unwrap();
     assert_eq!(super::read_observed_exit(&path).unwrap(), None);
+
+    // invalid UTF-8 and inconsistent reason/exit_code are also rejected
+    std::fs::write(&path, [0xff, 0xfe]).unwrap();
+    assert_eq!(super::read_observed_exit(&path).unwrap(), None);
+
+    let inconsistent = ObservedContainerExit {
+        container_id: ContainerId::parse(&"ef".repeat(32)).unwrap(),
+        exit_code: 1,
+        reason: ExitReason::Exit { code: 0 },
+    };
+    super::write_observed_exit(&path, &inconsistent).unwrap();
+    assert_eq!(super::read_observed_exit(&path).unwrap(), None);
 }

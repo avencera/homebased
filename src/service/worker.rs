@@ -290,6 +290,7 @@ async fn supervise(
                         |at| record_ready(store, service.id, at),
                         READY_EXIT_RETRY_INITIAL,
                         READY_EXIT_RETRY_ATTEMPTS,
+                        READY_EXIT_RETRY_BUDGET,
                     )
                     .await
                 {
@@ -444,6 +445,12 @@ const READY_EXIT_RETRY_INITIAL: Duration = Duration::from_millis(50);
 /// Maximum attempts to persist an observed `ready_at` before recording child exit
 const READY_EXIT_RETRY_ATTEMPTS: usize = 6;
 
+/// Total wall-clock budget for retrying `ready_at` persistence after child exit
+///
+/// Caps total delay even when an individual SQLite write blocks on busy timeout,
+/// preventing repeated 120s waits from stalling exit recording
+const READY_EXIT_RETRY_BUDGET: Duration = Duration::from_secs(5);
+
 /// Retry persisting an already-observed `ready_at` timestamp when the child
 /// exits before SQLite confirmed readiness
 async fn retry_persist_ready_on_exit<PersistFn, PersistFut>(
@@ -451,19 +458,24 @@ async fn retry_persist_ready_on_exit<PersistFn, PersistFut>(
     mut persist: PersistFn,
     mut delay: Duration,
     max_attempts: usize,
+    budget: Duration,
 ) -> bool
 where
     PersistFn: FnMut(DateTime<Utc>) -> PersistFut,
     PersistFut: Future<Output = bool>,
 {
+    let deadline = Instant::now() + budget;
     for attempt in 0..max_attempts {
         if persist(at).await {
             return true;
         }
-        if attempt + 1 < max_attempts {
-            time::sleep(delay).await;
-            delay = delay.saturating_mul(2);
+        let now = Instant::now();
+        if attempt + 1 >= max_attempts || now >= deadline {
+            break;
         }
+        let sleep_for = delay.min(deadline.saturating_duration_since(now));
+        time::sleep(sleep_for).await;
+        delay = delay.saturating_mul(2);
     }
     false
 }
@@ -670,8 +682,16 @@ impl LineScan {
                                 PartialLine::Buffering(pending) => {
                                     let matched = if pending.is_empty() {
                                         // never match a truncated prefix as a complete line
-                                        segment.len() <= self.max_partial_bytes
-                                            && line_matches(pattern, segment)
+                                        if segment.len() <= self.max_partial_bytes {
+                                            line_matches(pattern, segment)
+                                        } else {
+                                            warn!(
+                                                path = %self.path.display(),
+                                                limit = self.max_partial_bytes,
+                                                "service output line exceeded readiness scan limit; skipping oversized line"
+                                            );
+                                            false
+                                        }
                                     } else if pending.len().saturating_add(segment.len())
                                         <= self.max_partial_bytes
                                     {
@@ -680,6 +700,11 @@ impl LineScan {
                                         pending.clear();
                                         matched
                                     } else {
+                                        warn!(
+                                            path = %self.path.display(),
+                                            limit = self.max_partial_bytes,
+                                            "service output line exceeded readiness scan limit; skipping oversized line"
+                                        );
                                         pending.clear();
                                         false
                                     };
@@ -705,6 +730,11 @@ impl LineScan {
                                     } else {
                                         // drop oversized unterminated lines without matching
                                         // a truncated prefix as a complete line
+                                        warn!(
+                                            path = %self.path.display(),
+                                            limit = self.max_partial_bytes,
+                                            "service output line exceeded readiness scan limit; skipping oversized line"
+                                        );
                                         self.partial = PartialLine::DiscardingUntilNewline;
                                     }
                                 }
@@ -951,9 +981,29 @@ mod tests {
             },
             Duration::from_millis(1),
             5,
+            Duration::from_secs(1),
         )
         .await;
         assert!(ok);
         assert_eq!(attempts, 3);
+
+        // stops immediately once wall-clock budget is exhausted without repeating slow waits
+        let mut slow_attempts = 0_usize;
+        let ok = retry_persist_ready_on_exit(
+            observed_at,
+            |_| {
+                slow_attempts += 1;
+                async {
+                    time::sleep(Duration::from_millis(30)).await;
+                    false
+                }
+            },
+            Duration::from_millis(10),
+            6,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(slow_attempts, 1);
     }
 }

@@ -42,12 +42,35 @@ pub struct ObservedContainerExit {
     pub reason: ExitReason,
 }
 
-/// Read an observed container exit file if present; corrupt JSON is logged and
-/// treated as absent so recovery never loops forever
+impl ObservedContainerExit {
+    /// Whether `reason` agrees with `exit_code` (either a natural exit with the
+    /// same code or cancellation)
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        matches!(self.reason, ExitReason::Cancelled)
+            || self.reason
+                == (ExitReason::Exit {
+                    code: self.exit_code,
+                })
+    }
+}
+
+/// Read an observed container exit file if present; corrupt or internally
+/// inconsistent records are logged and treated as absent so recovery never
+/// commits a damaged outcome or loops forever
 pub fn read_observed_exit(path: &Path) -> Result<Option<ObservedContainerExit>, io::Error> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(observed) => Ok(Some(observed)),
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<ObservedContainerExit>(&bytes) {
+            Ok(observed) if observed.is_consistent() => Ok(Some(observed)),
+            Ok(observed) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    exit_code = observed.exit_code,
+                    reason = ?observed.reason,
+                    "inconsistent observed container exit file, ignoring"
+                );
+                Ok(None)
+            }
             Err(error) => {
                 tracing::warn!(
                     path = %path.display(),

@@ -170,24 +170,32 @@ pub fn signal_cancel_worker(result: &store::CancelResult) -> SignalWorkerOutcome
     }
 }
 
-/// Verify `pid` is running the `homebased` binary (matching the expected
-/// executable path or binary file name `homebased`)
+/// Verify `pid` is running the expected `homebased` executable (exact or canonical path)
 fn is_homebased_executable(pid: Pid) -> bool {
     let Some(actual) = worker_executable_path(pid) else {
         return false;
     };
-    if actual.file_name() == Some(std::ffi::OsStr::new("homebased")) {
-        return true;
-    }
     let Ok(expected) = task_run_executable() else {
         return false;
     };
+    #[cfg(test)]
+    {
+        paths_match(&actual, &expected)
+            || paths_match(&actual, &crate::test_support::homebased_binary())
+    }
+    #[cfg(not(test))]
+    {
+        paths_match(&actual, &expected)
+    }
+}
+
+fn paths_match(actual: &Path, expected: &Path) -> bool {
     if actual == expected {
         return true;
     }
     match (
-        std::fs::canonicalize(&actual),
-        std::fs::canonicalize(&expected),
+        std::fs::canonicalize(actual),
+        std::fs::canonicalize(expected),
     ) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -219,36 +227,108 @@ fn worker_executable_path(pid: Pid) -> Option<std::path::PathBuf> {
     )))
 }
 
-fn is_verified_task_worker(pid: Pid, id: TaskId) -> bool {
-    is_homebased_executable(pid) && cleanup::is_task_worker(pid, id)
+#[cfg(target_os = "linux")]
+fn process_argv(pid: Pid) -> Option<Vec<Vec<u8>>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(
+        raw.split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect(),
+    )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn process_argv(pid: Pid) -> Option<Vec<Vec<u8>>> {
+    let mut mib_max = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: `mib_max` has 2 elements and `argmax` is a writable `c_int`
+    if unsafe {
+        libc::sysctl(
+            mib_max.as_mut_ptr(),
+            2,
+            std::ptr::from_mut(&mut argmax).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let cap = usize::try_from(argmax).ok()?;
+    let mut buffer = vec![0_u8; cap];
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.as_raw()];
+    let mut len = buffer.len();
+    // SAFETY: `mib` has 3 elements and kernel writes at most `len` bytes into `buffer`
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let bytes = buffer.get(..len)?;
+    let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    let argc = usize::try_from(argc).ok()?;
+    let mut rest = bytes.get(4..)?;
+    let path_end = rest.iter().position(|byte| *byte == 0)?;
+    // xnu aligns the saved path plus its stripped `executable_path=` prefix to 8 bytes
+    let arg_start =
+        (path_end + 1 + "executable_path=".len()).next_multiple_of(8) - "executable_path=".len();
+    if rest.get(path_end..arg_start)?.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    rest = rest.get(arg_start..)?;
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        args.push(rest[..end].to_vec());
+        rest = &rest[end + 1..];
+    }
+    Some(args)
+}
+
+/// Verify `args` is `<exe> <subcommand> ... --id <id> ...` with the worker
+/// subcommand strictly at `argv[1]`
+fn argv_matches_worker(args: &[Vec<u8>], subcommand: &[u8], id: &str) -> bool {
+    if args.get(1).map(Vec::as_slice) != Some(subcommand) {
+        return false;
+    }
+    let id_bytes = id.as_bytes();
+    args[2..]
+        .windows(2)
+        .any(|pair| pair[0].as_slice() == b"--id" && pair[1].as_slice() == id_bytes)
+}
+
+fn is_verified_task_worker(pid: Pid, id: TaskId) -> bool {
+    if !is_homebased_executable(pid) {
+        return false;
+    }
+    let Some(args) = process_argv(pid) else {
+        return false;
+    };
+    argv_matches_worker(&args, b"task-run", &id.to_string())
+}
+
 fn is_verified_service_worker(pid: Pid, id: crate::service::ServiceId) -> bool {
     if !is_homebased_executable(pid) {
         return false;
     }
-    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+    let Some(args) = process_argv(pid) else {
         return false;
     };
-    if raw.is_empty() {
-        return false;
-    }
-    let args: Vec<&[u8]> = raw
-        .split(|byte| *byte == 0)
-        .filter(|arg| !arg.is_empty())
-        .collect();
-    let id_bytes = id.to_string().into_bytes();
-    let has_subcommand = args.contains(&&b"service-run"[..]);
-    let has_id = args
-        .windows(2)
-        .any(|pair| pair[0] == b"--id" && pair[1] == id_bytes.as_slice());
-    has_subcommand && has_id
-}
-
-#[cfg(not(target_os = "linux"))]
-fn is_verified_service_worker(pid: Pid, _id: crate::service::ServiceId) -> bool {
-    is_homebased_executable(pid)
+    argv_matches_worker(&args, b"service-run", &id.to_string())
 }
 
 /// Send `SIGTERM` to `raw_pid` only if the kernel confirms it is the live
@@ -2191,5 +2271,45 @@ mod tests {
             super::signal_task_worker(target_id, verified_pid),
             super::SignalWorkerOutcome::AlreadyExited(Pid::from_raw(verified_pid))
         );
+    }
+
+    #[test]
+    fn argv_matches_worker_requires_subcommand_at_argv1_and_exact_id() {
+        let to_vec = |items: &[&str]| -> Vec<Vec<u8>> {
+            items.iter().map(|s| s.as_bytes().to_vec()).collect()
+        };
+        assert!(super::argv_matches_worker(
+            &to_vec(&[
+                "/usr/bin/homebased",
+                "task-run",
+                "--home",
+                "/tmp",
+                "--id",
+                "abc",
+                "--lock-fd",
+                "3"
+            ]),
+            b"task-run",
+            "abc"
+        ));
+        // subcommand token buried inside another command's args must be rejected
+        assert!(!super::argv_matches_worker(
+            &to_vec(&[
+                "/usr/bin/homebased",
+                "service",
+                "start",
+                "--",
+                "task-run",
+                "--id",
+                "abc"
+            ]),
+            b"task-run",
+            "abc"
+        ));
+        assert!(!super::argv_matches_worker(
+            &to_vec(&["/usr/bin/homebased", "service-run", "--id", "other"]),
+            b"service-run",
+            "abc"
+        ));
     }
 }

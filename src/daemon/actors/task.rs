@@ -775,15 +775,17 @@ async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, Ap
         return Ok(AfterLock::Settled);
     }
     let paths = actor.home.task_paths(id);
-    // re-verify the runner lock is free so a delayed retry never settles a task
-    // whose lock was acquired by a newly spawned or adopting worker
-    if matches!(paths.runner_lock.try_exists(), Ok(true)) {
+    // hold the runner lock across settlement (or pass it into adoption) so a
+    // concurrent launch retry cannot acquire the lock while we commit Lost/Exit
+    let held_lock = if matches!(paths.runner_lock.try_exists(), Ok(true)) {
         match home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking) {
-            Ok(_lock) => {}
+            Ok(lock) => Some(lock),
             Err(AppError::LockHeld { .. }) => return Ok(AfterLock::WorkerRunning(row.pid())),
             Err(err) => return Err(err),
         }
-    }
+    } else {
+        None
+    };
     match read_exit_json_for_recovery(&paths.exit_json)? {
         ExitJsonState::Present(exit) => match validate_exit_json_for_row(&row, &exit) {
             Ok(()) => {
@@ -795,14 +797,14 @@ async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, Ap
                     path = %paths.exit_json.display(),
                     "inconsistent exit.json, falling back to recovery: {reason}"
                 );
-                settle_corrupt_exit_json(actor, row).await?;
+                return settle_corrupt_exit_json(actor, row, held_lock).await;
             }
         },
         ExitJsonState::Missing
             if matches!(row.workload, Workload::Container(_))
                 && matches!(row.state, TaskState::Running { .. }) =>
         {
-            return adopt_container(actor, row).await;
+            return adopt_container(actor, row, held_lock).await;
         }
         ExitJsonState::Missing => {
             apply_lost(actor, row).await?;
@@ -813,18 +815,42 @@ async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, Ap
                 path = %paths.exit_json.display(),
                 "corrupt exit.json, falling back to recovery: {err}"
             );
-            settle_corrupt_exit_json(actor, row).await?;
+            return settle_corrupt_exit_json(actor, row, held_lock).await;
         }
     };
+    drop(held_lock);
     Ok(AfterLock::Settled)
 }
 
-async fn settle_corrupt_exit_json(actor: &TaskActor, row: TaskRow) -> Result<TaskRow, AppError> {
-    if matches!(row.workload, Workload::Container(_)) {
-        apply_observed_container_exit_or_lost(actor, row).await
-    } else {
-        apply_lost(actor, row).await
+async fn settle_corrupt_exit_json(
+    actor: &TaskActor,
+    row: TaskRow,
+    held_lock: Option<std::fs::File>,
+) -> Result<AfterLock, AppError> {
+    let paths = actor.home.task_paths(row.id);
+    if matches!(row.workload, Workload::Container(_))
+        && matches!(row.state, TaskState::Running { .. })
+    {
+        if apply_observed_container_exit(actor, &row).await? {
+            drop(held_lock);
+            return Ok(AfterLock::Settled);
+        }
+        // no valid observed exit record exists; remove the corrupt exit.json and
+        // adopt the container so a still-running container is not stranded in Docker
+        if let Err(err) = std::fs::remove_file(&paths.exit_json)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                id = %row.id,
+                path = %paths.exit_json.display(),
+                "remove corrupt exit.json before adoption: {err}"
+            );
+        }
+        return adopt_container(actor, row, held_lock).await;
     }
+    apply_lost(actor, row).await?;
+    drop(held_lock);
+    Ok(AfterLock::Settled)
 }
 
 /// Start a worker that adopts a running container task's container
@@ -833,7 +859,11 @@ async fn settle_corrupt_exit_json(actor: &TaskActor, row: TaskRow) -> Result<Tas
 /// The new worker finds the container by its saved ID, ID file, or name, and
 /// finishes the witness. A streak of workers that never reach the container
 /// ends with the task lost (unless an observed container exit was already persisted)
-async fn adopt_container(actor: &TaskActor, row: TaskRow) -> Result<AfterLock, AppError> {
+async fn adopt_container(
+    actor: &TaskActor,
+    row: TaskRow,
+    held_lock: Option<std::fs::File>,
+) -> Result<AfterLock, AppError> {
     let id = row.id;
     let claimed = call(&actor.store, |reply| StoreMsg::ClaimContainerAdoption {
         id,
@@ -844,14 +874,18 @@ async fn adopt_container(actor: &TaskActor, row: TaskRow) -> Result<AfterLock, A
     if !claimed {
         tracing::warn!(%id, "container workers stopped {CONTAINER_ADOPTION_LIMIT} times in a row before they reached the container");
         apply_observed_container_exit_or_lost(actor, row).await?;
+        drop(held_lock);
         return Ok(AfterLock::Settled);
     }
     let paths = actor.home.task_paths(id);
-    let lock = match home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking) {
-        Ok(lock) => lock,
-        // another worker took the lock first, so watch that worker
-        Err(AppError::LockHeld { .. }) => return Ok(AfterLock::WorkerRunning(None)),
-        Err(err) => return Err(err),
+    let lock = match held_lock {
+        Some(lock) => lock,
+        None => match home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking) {
+            Ok(lock) => lock,
+            // another worker took the lock first, so watch that worker
+            Err(AppError::LockHeld { .. }) => return Ok(AfterLock::WorkerRunning(None)),
+            Err(err) => return Err(err),
+        },
     };
     let pid = match runner::spawn_task_run(&actor.home, id, lock) {
         Ok(pid) => pid,
@@ -872,36 +906,62 @@ async fn adopt_container(actor: &TaskActor, row: TaskRow) -> Result<AfterLock, A
     Ok(AfterLock::WorkerRunning(pid_i32))
 }
 
-/// Preserve a persisted observed container exit when adoption cannot continue,
-/// falling back to `Lost` only when no exit was observed
-async fn apply_observed_container_exit_or_lost(
-    actor: &TaskActor,
-    row: TaskRow,
-) -> Result<TaskRow, AppError> {
+/// Apply a verified persisted observed container exit if present and consistent
+/// with the saved container ID, returning `true` when it settled the task
+async fn apply_observed_container_exit(actor: &TaskActor, row: &TaskRow) -> Result<bool, AppError> {
     let observed_path = actor.home.task_paths(row.id).dir.join(OBSERVED_EXIT_FILE);
-    match read_observed_exit(&observed_path) {
-        Ok(Some(observed)) => {
-            apply_exit(
-                actor,
-                row,
-                &observed.reason,
-                TaskExitEvidence {
-                    process_group: ProcessGroupExitEvidence::Unconfirmed,
-                    container: ContainerExitEvidence::Unconfirmed,
-                },
-            )
-            .await
-        }
-        Ok(None) => apply_lost(actor, row).await,
+    let observed = match read_observed_exit(&observed_path) {
+        Ok(Some(observed)) => observed,
+        Ok(None) => return Ok(false),
         Err(err) => {
             tracing::warn!(
                 id = %row.id,
                 path = %observed_path.display(),
                 "read observed container exit: {err}"
             );
-            apply_lost(actor, row).await
+            return Ok(false);
         }
+    };
+    let saved_id = call(&actor.store, |reply| StoreMsg::TaskContainer {
+        id: row.id,
+        reply,
+    })
+    .await?
+    .and_then(|record| record.container_id);
+    if let Some(saved_id) = saved_id
+        && saved_id != observed.container_id
+    {
+        tracing::warn!(
+            id = %row.id,
+            saved = %saved_id,
+            observed = %observed.container_id,
+            "observed container exit ID does not match saved container ID; ignoring"
+        );
+        return Ok(false);
     }
+    apply_exit(
+        actor,
+        row.clone(),
+        &observed.reason,
+        TaskExitEvidence {
+            process_group: ProcessGroupExitEvidence::Unconfirmed,
+            container: ContainerExitEvidence::Unconfirmed,
+        },
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Preserve a persisted observed container exit when adoption cannot continue,
+/// falling back to `Lost` only when no valid exit was observed
+async fn apply_observed_container_exit_or_lost(
+    actor: &TaskActor,
+    row: TaskRow,
+) -> Result<TaskRow, AppError> {
+    if apply_observed_container_exit(actor, &row).await? {
+        return require_task(&actor.store, row.id).await;
+    }
+    apply_lost(actor, row).await
 }
 
 /// The worker released the lock without writing `exit.json`
@@ -1880,6 +1940,52 @@ mod tests {
         assert_eq!(
             direct_store.require_task(container_id).unwrap().status(),
             ProcessStatus::Succeeded
+        );
+
+        // case 4: observed container exit with mismatched saved container ID is ignored
+        let mismatch_id = TaskId::new();
+        let mismatch_paths = home.prepare_task(mismatch_id).unwrap();
+        let saved_cid = crate::domain::ContainerId::parse(&"aa".repeat(32)).unwrap();
+        let other_cid = crate::domain::ContainerId::parse(&"bb".repeat(32)).unwrap();
+        crate::container::lifecycle::write_observed_exit(
+            &mismatch_paths.dir.join(super::OBSERVED_EXIT_FILE),
+            &crate::container::lifecycle::ObservedContainerExit {
+                container_id: other_cid,
+                exit_code: 0,
+                reason: crate::domain::ExitReason::Exit { code: 0 },
+            },
+        )
+        .unwrap();
+        let mut mismatch_row = container_row;
+        mismatch_row.id = mismatch_id;
+        direct_store.insert_task(&mismatch_row).unwrap();
+        direct_store
+            .save_task_container_id(mismatch_id, &saved_cid)
+            .unwrap();
+        for _ in 0..super::CONTAINER_ADOPTION_LIMIT {
+            assert!(
+                direct_store
+                    .claim_task_container_adoption(mismatch_id, super::CONTAINER_ADOPTION_LIMIT)
+                    .unwrap()
+            );
+        }
+        let (_a4, h4) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            mismatch_id,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), h4)
+            .await
+            .expect("mismatched observed container exit must settle Lost")
+            .unwrap();
+        assert_eq!(
+            direct_store.require_task(mismatch_id).unwrap().status(),
+            ProcessStatus::Lost
         );
 
         store.stop(None);
