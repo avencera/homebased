@@ -32,12 +32,14 @@
 //!   thread
 //! - A finished subagent's result reaches its parent later:
 //!   `orchestration_v2_projection_subagents.completion_delivery_state` stays
-//!   `pending` or `claimed` until then. A provider-native subagent has none
+//!   `pending` or `claimed` until then. A provider-native subagent has none,
+//!   and T3 before `0.1.13` has no such column
 //! - A thread with `delegatedFrom` runs a task another machine delegated; that
 //!   machine reads its result from here later and leaves no receipt here
 //! - Background work outlives the run that started it: a command, monitor,
-//!   tool, or subagent turn item that has not ended or gone idle, a provider
-//!   thread's `pendingBackgroundTasks`, and a watched pull request link
+//!   tool, or subagent turn item that has not ended or gone idle and whose
+//!   run, if any, T3 still has and did not roll back, a provider thread's
+//!   `pendingBackgroundTasks`, and a watched pull request link
 //! - T3 keeps a receipt per `commandId` and answers a repeated id with it, so
 //!   a refusal would come back for every later delete under the same id
 
@@ -285,10 +287,15 @@ pub(super) fn run(
     }
     let state = env.userdata().join("statev2.sqlite");
     // only a missing file means T3 is not installed; anything else there
-    // that cannot be read is a problem to report
+    // that cannot be read, a link to a missing file too, is a problem to report
     match std::fs::metadata(&state) {
         Ok(metadata) if metadata.is_file() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T3Report::Absent,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&state).is_err() =>
+        {
+            return T3Report::Absent;
+        }
         Ok(_) => {
             return T3Report::Skipped {
                 reason: "statev2.sqlite is not a file".into(),
@@ -500,12 +507,46 @@ const TASK_DONE: &str = "('completed', 'failed', 'cancelled', 'interrupted')";
 // subagent has no delivery state, and one a later T3 adds counts as owed
 const DELIVERY_OWED: &str = "(completion_delivery_state IS NOT NULL
      AND completion_delivery_state NOT IN ('acknowledged', 'delivered', 'disposed'))";
+
+/// What a pass reads differently across the T3 versions it supports
+#[derive(Debug, Clone, Copy)]
+struct Schema {
+    /// T3 `0.1.13` records whether a finished task's result reached its
+    /// parent; an older T3 has no such record, so it owes no result a pass
+    /// could see
+    delivery_state: bool,
+}
+
+impl Schema {
+    fn read(db: &Connection) -> rusqlite::Result<Self> {
+        let delivery_state = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('orchestration_v2_projection_subagents')
+                            WHERE name = 'completion_delivery_state')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(Self { delivery_state })
+    }
+
+    /// SQL true for a subagent row whose result T3 still owes its parent
+    const fn delivery_owed(self) -> &'static str {
+        if self.delivery_state {
+            DELIVERY_OWED
+        } else {
+            "0"
+        }
+    }
+}
 // the first two lines match the predicate of T3's
 // `turn_items_shell_pending_idx`; a command, monitor, tool, or subagent item
-// can outlive the run that started it, and T3 counts an idle one as no work
-const ITEM_BUSY: &str = "(type IN ('command_execution', 'dynamic_tool', 'subagent')
-     AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
-     AND status <> 'idle')";
+// can outlive the run that started it, and T3 counts an idle one, or one of a
+// run it rolled back or no longer has, as no work
+const ITEM_BUSY: &str = "(item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+     AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+     AND item.status <> 'idle'
+     AND (item.run_id IS NULL
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
+                     WHERE r.run_id = item.run_id AND r.status <> 'rolled_back')))";
 // matches the predicate of T3's `provider_threads_pending_tasks_idx`
 const PROVIDER_TASKS: &str = "CASE WHEN json_valid(payload_json)
      THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0 ELSE 0 END";
@@ -603,14 +644,15 @@ fn pending_requests_sql() -> String {
 // task delegated from another machine is recorded only there, and its parent
 // reads the result from here whenever it is back, with no receipt here; T3
 // sets `delegatedFrom` at launch, so the plan alone sees it
-fn open_tasks_sql() -> String {
+fn open_tasks_sql(schema: Schema) -> String {
+    let owed = schema.delivery_owed();
     format!(
         "SELECT s.child_thread_id FROM orchestration_v2_projection_subagents s
          JOIN orchestration_v2_projection_threads p ON p.thread_id = s.thread_id
          WHERE s.child_thread_id IS NOT NULL AND p.deleted_at IS NULL
-           AND (s.status NOT IN {TASK_DONE} OR {DELIVERY_OWED})
+           AND (s.status NOT IN {TASK_DONE} OR {owed})
          UNION SELECT thread_id FROM orchestration_v2_projection_subagents
-         WHERE {DELIVERY_OWED}
+         WHERE {owed}
          UNION SELECT thread_id FROM orchestration_v2_projection_threads
          WHERE deleted_at IS NULL AND CASE WHEN json_valid(payload_json)
                THEN json_type(payload_json, '$.delegatedFrom') END = 'object'"
@@ -621,7 +663,7 @@ fn open_tasks_sql() -> String {
 // going after a run ends, and wakes the thread when they report
 fn background_work_sql() -> String {
     format!(
-        "SELECT thread_id FROM orchestration_v2_projection_turn_items
+        "SELECT item.thread_id FROM orchestration_v2_projection_turn_items item
          INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx
          WHERE {ITEM_BUSY}
          UNION SELECT thread_id FROM orchestration_v2_projection_provider_threads
@@ -637,18 +679,20 @@ fn pending_effects_sql() -> String {
 
 /// Open T3's database read-only; each query runs in its own short
 /// autocommit read, so no snapshot stays open while T3 checkpoints
-fn connect(path: &Path) -> Result<Connection, String> {
+fn connect(path: &Path) -> Result<(Connection, Schema), String> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection =
         Connection::open_with_flags(path, flags).map_err(|_| "statev2.sqlite cannot be read")?;
     connection
         .busy_timeout(Duration::from_secs(1))
         .map_err(|_| "statev2.sqlite cannot be read")?;
-    Ok(connection)
+    let schema = Schema::read(&connection)
+        .map_err(|error| format!("statev2.sqlite cannot be read: {error}"))?;
+    Ok((connection, schema))
 }
 
 fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
-    let db = connect(path)?;
+    let (db, schema) = connect(path)?;
     let failed = |what: &str, error: rusqlite::Error| match error {
         rusqlite::Error::SqliteFailure(failure, _)
             if matches!(
@@ -699,7 +743,7 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
     let active_runs = ids(&active_runs_sql(), "runs")?;
     let pending_requests = ids(&pending_requests_sql(), "runtime requests")?;
     let scheduled = ids(SCHEDULED_SQL, "scheduled tasks")?;
-    let open_tasks = ids(&open_tasks_sql(), "subagents")?;
+    let open_tasks = ids(&open_tasks_sql(schema), "subagents")?;
     let pending_effects = ids(&pending_effects_sql(), "effect outbox")?;
     let background_work = ids(&background_work_sql(), "background work")?;
     let storage = read_storage(&db).map_err(|error| failed("page counts", error))?;
@@ -1039,8 +1083,8 @@ fn apply(
         applied.unavailable = Some(reason);
         return applied;
     }
-    let db = match connect(state) {
-        Ok(db) => db,
+    let (db, schema) = match connect(state) {
+        Ok(connected) => connected,
         Err(reason) => {
             applied.unavailable = Some(reason);
             return applied;
@@ -1059,7 +1103,7 @@ fn apply(
         {
             continue;
         }
-        match recheck(&db, &thread.id, cutoff, &gone) {
+        match recheck(&db, schema, &thread.id, cutoff, &gone) {
             Ok(true) => {}
             Ok(false) => continue,
             Err(error) => {
@@ -1115,7 +1159,8 @@ const DEPENDENTS_SQL: &str = concat!(
      WHERE c.type = 'fork' AND c.source_thread_id = ?1 AND t.deleted_at IS NULL"
 );
 
-fn busy_sql() -> String {
+fn busy_sql(schema: Schema) -> String {
+    let owed = schema.delivery_owed();
     format!(
         "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
                         WHERE thread_id = ?1 AND status NOT IN {RUN_DONE})
@@ -1127,13 +1172,13 @@ fn busy_sql() -> String {
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
                         JOIN orchestration_v2_projection_threads p ON p.thread_id = s.thread_id
                         WHERE s.child_thread_id = ?1 AND p.deleted_at IS NULL
-                          AND (s.status NOT IN {TASK_DONE} OR {DELIVERY_OWED}))
+                          AND (s.status NOT IN {TASK_DONE} OR {owed}))
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents
-                        WHERE thread_id = ?1 AND {DELIVERY_OWED})
+                        WHERE thread_id = ?1 AND {owed})
              OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
                         WHERE thread_id = ?1 AND {EFFECT_BUSY})
-             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
-                        WHERE thread_id = ?1 AND {ITEM_BUSY})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items item
+                        WHERE item.thread_id = ?1 AND {ITEM_BUSY})
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads
                         WHERE thread_id = ?1 AND {PROVIDER_TASKS})
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_threads t, {WATCHES}
@@ -1148,6 +1193,7 @@ fn busy_sql() -> String {
 /// wake meanwhile; T3's delete would cancel its new run
 fn recheck(
     db: &Connection,
+    schema: Schema,
     thread: &str,
     cutoff: DateTime<Utc>,
     gone: &HashSet<&str>,
@@ -1182,7 +1228,7 @@ fn recheck(
         return Ok(false);
     }
     let busy: bool = db
-        .query_row(&busy_sql(), [thread], |row| row.get(0))
+        .query_row(&busy_sql(schema), [thread], |row| row.get(0))
         .map_err(read)?;
     if busy {
         return Ok(false);

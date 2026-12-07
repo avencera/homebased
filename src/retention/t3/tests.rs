@@ -95,11 +95,11 @@ impl State {
                 thread_id TEXT PRIMARY KEY, provider_name TEXT NOT NULL,
                 resume_cursor_json TEXT, last_seen_at TEXT NOT NULL);
              CREATE TABLE orchestration_v2_projection_turn_items (
-                turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, type TEXT NOT NULL,
-                status TEXT NOT NULL, updated_at TEXT NOT NULL,
+                turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT,
+                type TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL,
                 payload_json TEXT NOT NULL DEFAULT '{}');
              CREATE INDEX orchestration_v2_projection_turn_items_shell_pending_idx
-                ON orchestration_v2_projection_turn_items(thread_id)
+                ON orchestration_v2_projection_turn_items(thread_id, run_id)
                 WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
                   AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled');
              CREATE TABLE scheduled_tasks (
@@ -215,6 +215,22 @@ impl State {
              (turn_item_id, thread_id, type, status, updated_at, payload_json)
              VALUES (?1, ?2, ?3, ?4, '2026-10-01T00:00:00Z', ?5)",
             &[id, thread, kind, status, &payload.to_string()],
+        )
+    }
+
+    /// A run of `thread`, and a command it started that T3 still has running
+    fn command_in_run(&self, item: &str, thread: &str, run: &str, status: &str) -> &Self {
+        self.sql(
+            "INSERT INTO orchestration_v2_projection_runs
+             (run_id, thread_id, ordinal, status, requested_at)
+             VALUES (?1, ?2, 1, ?3, '2026-10-01T00:00:00Z')",
+            &[run, thread, status],
+        )
+        .sql(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             (turn_item_id, thread_id, run_id, type, status, updated_at)
+             VALUES (?1, ?2, ?3, 'command_execution', 'running', '2026-10-01T00:00:00Z')",
+            &[item, thread, run],
         )
     }
 
@@ -1007,6 +1023,20 @@ fn a_machine_without_t3_completes_and_an_unreadable_state_database_does_not() {
     assert!(!odd.completed());
     std::fs::remove_dir(setup.state_path()).unwrap();
 
+    // nor is a link to a database that is gone
+    std::os::unix::fs::symlink(
+        setup.state_path().with_extension("moved"),
+        setup.state_path(),
+    )
+    .unwrap();
+    let dangling = setup.pass(&T3Rule::default(), PassMode::Apply);
+    assert!(
+        matches!(&dangling, T3Report::Skipped { .. }),
+        "{dangling:?}"
+    );
+    assert!(!dangling.completed());
+    std::fs::remove_file(setup.state_path()).unwrap();
+
     // a database without T3's tables is never guessed at
     Connection::open(setup.state_path())
         .unwrap()
@@ -1462,4 +1492,125 @@ fn a_delete_command_id_is_stable_within_a_pass_and_new_in_the_next() {
     assert_eq!(command_id(pass, "thread-1"), command_id(pass, "thread-1"));
     assert_ne!(command_id(pass, "thread-1"), command_id(pass, "thread-2"));
     assert_ne!(command_id(pass, "thread-1"), command_id(next, "thread-1"));
+}
+
+#[test]
+fn a_command_of_a_rolled_back_run_is_no_background_work() {
+    let setup = Setup::new();
+    let state = setup.state();
+    state
+        .thread("first", 30)
+        .thread("rolled-back", 25)
+        .command_in_run("item-1", "rolled-back", "run-1", "rolled_back")
+        .thread("run-gone", 24)
+        .sql(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             (turn_item_id, thread_id, run_id, type, status, updated_at)
+             VALUES ('item-2', 'run-gone', 'run-missing', 'command_execution', 'running',
+                     '2026-10-01T00:00:00Z')",
+            &[],
+        )
+        .thread("ended-run", 23)
+        .command_in_run("item-3", "ended-run", "run-3", "completed")
+        .thread("runless", 22)
+        .turn_item(
+            "item-4",
+            "runless",
+            "command_execution",
+            "running",
+            &json!({}),
+        );
+
+    // T3 counts a command as running only while its run was not rolled back
+    let pass = planned(setup.pass(&T3Rule::default(), PassMode::DryRun));
+    let mut deleted = ids(&pass);
+    deleted.sort_unstable();
+    assert_eq!(deleted, ["first", "rolled-back", "run-gone"]);
+    assert_eq!(pass.kept.get(&T3KeepReason::BackgroundWork), Some(&2));
+
+    // the recheck reads it the same way
+    let fresh = Setup::new();
+    fresh
+        .state()
+        .thread("first", 30)
+        .thread("rolled-back", 25)
+        .thread("ended-run", 23);
+    let snapshot = read_snapshot(&fresh.state_path()).unwrap();
+    let now = Utc::now();
+    let plan = plan(&T3Rule::default(), now, &snapshot, &References::default());
+    assert_eq!(plan.order.len(), 3);
+    let writer = State(Connection::open(fresh.state_path()).unwrap());
+    let on_delete = |thread: &str| {
+        if thread == "first" {
+            writer
+                .command_in_run("item-1", "rolled-back", "run-1", "rolled_back")
+                .command_in_run("item-3", "ended-run", "run-3", "completed");
+        }
+    };
+    let mut recorder = Recorder {
+        deleted: Vec::new(),
+        on_delete: &on_delete,
+    };
+    apply(
+        &fresh.state_path(),
+        &snapshot,
+        &plan,
+        &plan.order,
+        now - chrono::Duration::days(7),
+        &mut recorder,
+        &|| false,
+    );
+    assert_eq!(recorder.deleted, ["first", "rolled-back"]);
+}
+
+#[test]
+fn an_older_t3_without_delivery_state_is_still_cleaned() {
+    let setup = Setup::new();
+    let state = setup.state();
+    // T3 before 0.1.13 has no delivery state for a task's result
+    state
+        .sql(
+            "ALTER TABLE orchestration_v2_projection_subagents
+             DROP COLUMN completion_delivery_state",
+            &[],
+        )
+        .thread("old", 30)
+        .thread("parent", 1)
+        .subagent("running-child", "parent", 25)
+        .subagent("done-child", "parent", 24)
+        .sql(
+            "INSERT INTO orchestration_v2_projection_subagents
+             (subagent_id, thread_id, child_thread_id, status)
+             VALUES ('task-1', 'parent', 'running-child', 'running'),
+                    ('task-2', 'parent', 'done-child', 'completed')",
+            &[],
+        );
+
+    let report = setup.pass(&T3Rule::default(), PassMode::DryRun);
+    assert!(report.completed(), "{report:?}");
+    let pass = planned(report);
+    let mut deleted = ids(&pass);
+    deleted.sort_unstable();
+    assert_eq!(deleted, ["done-child", "old"]);
+    assert_eq!(pass.kept.get(&T3KeepReason::OpenDelegatedTask), Some(&1));
+
+    let snapshot = read_snapshot(&setup.state_path()).unwrap();
+    let now = Utc::now();
+    let plan = plan(&T3Rule::default(), now, &snapshot, &References::default());
+    let mut recorder = Recorder {
+        deleted: Vec::new(),
+        on_delete: &|_| {},
+    };
+    let applied = apply(
+        &setup.state_path(),
+        &snapshot,
+        &plan,
+        &plan.order,
+        now - chrono::Duration::days(7),
+        &mut recorder,
+        &|| false,
+    );
+    assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+    recorder.deleted.sort_unstable();
+    assert_eq!(recorder.deleted, ["done-child", "old"]);
 }
