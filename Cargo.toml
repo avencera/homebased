@@ -15,13 +15,14 @@ bytes = "1.12.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 color-eyre = "0.6.5"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 http = "1.5.0"
 http-body-util = "0.1.5"
 humantime = "2.4.0"
 humantime-serde = "1.1.1"
 hyper = { version = "1.11.1", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1.20", features = ["service", "tokio"] }
+hyper-util = { version = "0.1.20", features = ["client-legacy", "http1", "service", "tokio"] }
 if-addrs = "0.15.0"
 iroh = { version = "1.5.0", default-features = false, features = ["tls-ring", "portmapper", "fast-apple-datapath"] }
 jsonc-parser = { version = "0.33.2", features = ["serde"] }
@@ -31,13 +32,16 @@ mime_guess = "2"
 nix = { version = "0.31.3", features = ["fs", "hostname", "process", "signal", "user"] }
 ractor = "0.16.5"
 regex = "1.13.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 rust-embed = { version = "8.12.0", features = ["mime-guess"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = { version = "1.2.2", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
 serde_path_to_error = "0.1.20"
 sha2 = "0.11.0"
+tar = { version = "0.4", default-features = false }
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = [
     "fs",
@@ -51,6 +55,7 @@ tokio = { version = "1.53.1", features = [
     "time",
 ] }
 toml = "1.1.6"
+tower-service = "0.3.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

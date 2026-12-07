@@ -77,8 +77,8 @@ use sha2::{Digest, Sha256};
 use uuid::{Builder, Uuid};
 
 use crate::callback::send_check::{SendCheck, SendFailure};
-use crate::curl::{CurlMethod, CurlRequest};
 use crate::domain::ThreadId;
+use crate::http::{HttpMethod, HttpRequest};
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 /// Orchestration protocol this client speaks
@@ -1408,8 +1408,8 @@ fn connect(userdata: &Path) -> Result<Server, ApiFailure> {
 
 /// Fail unless the server at `origin` speaks [`ORCHESTRATION_PROTOCOL`]
 fn require_protocol(origin: &str) -> Result<(), ApiFailure> {
-    let response = crate::curl::send(&CurlRequest {
-        method: CurlMethod::Get,
+    let response = crate::http::send(&HttpRequest {
+        method: HttpMethod::Get,
         url: &format!("{origin}/.well-known/t3/environment"),
         bearer: None,
         json_body: None,
@@ -1883,10 +1883,6 @@ mod tests {
         }))])
     }
 
-    fn curl_available() -> bool {
-        which::which("curl").is_ok()
-    }
-
     fn thread_id() -> ThreadId {
         ThreadId(Uuid::parse_str(SESSION_ID).unwrap())
     }
@@ -1926,9 +1922,6 @@ mod tests {
 
     #[test]
     fn codex_thread_maps_by_provider_and_thread_id_and_wakes() {
-        if !curl_available() {
-            return;
-        }
         let server = FakeT3Server::start(Some(2), vec![ticket(), dispatched()]);
         let fixture = Fixture::empty(Some(&server), live_pid());
         fixture
@@ -1976,9 +1969,6 @@ mod tests {
 
     #[test]
     fn compaction_sends_compact_with_ids_keyed_by_idle_period() {
-        if !curl_available() {
-            return;
-        }
         let server = FakeT3Server::start(
             Some(2),
             vec![
@@ -2019,9 +2009,6 @@ mod tests {
 
     #[test]
     fn wake_dispatches_a_message_over_the_websocket_with_stable_ids() {
-        if !curl_available() {
-            return;
-        }
         let server = FakeT3Server::start(
             Some(2),
             vec![ticket(), dispatched(), ticket(), dispatched()],
@@ -2219,9 +2206,6 @@ mod tests {
 
     #[test]
     fn finds_a_session_of_a_configured_provider_instance_by_its_driver() {
-        if !curl_available() {
-            return;
-        }
         let server = FakeT3Server::start(Some(2), Vec::new());
         let fixture = Fixture::empty(Some(&server), live_pid());
         fixture
@@ -2237,9 +2221,6 @@ mod tests {
 
     #[test]
     fn wakes_an_imported_session_and_unarchives_its_thread_first() {
-        if !curl_available() {
-            return;
-        }
         let server = FakeT3Server::start(
             Some(2),
             vec![ticket(), dispatched(), ticket(), dispatched()],
@@ -2270,9 +2251,6 @@ mod tests {
 
     #[test]
     fn reply_after_the_request_left_is_uncertain_unless_t3_refused() {
-        if !curl_available() {
-            return;
-        }
         let malformed = FakeResponse::WebSocket(vec![rpc_exit(json!({ "_tag": "Weird" }))]);
         let lost = FakeResponse::WebSocket(Vec::new());
         let server = FakeT3Server::start(
@@ -2296,9 +2274,6 @@ mod tests {
 
     #[test]
     fn probe_reports_the_protocol_and_accepts_the_typed_unknown_thread_error() {
-        if !curl_available() {
-            return;
-        }
         let server = FakeT3Server::start(Some(2), vec![ticket(), unknown_thread_error()]);
         let fixture = Fixture::empty(Some(&server), live_pid());
         fixture.v2_state();
@@ -2317,9 +2292,6 @@ mod tests {
 
     #[test]
     fn probe_flags_a_rejected_websocket_protocol() {
-        if !curl_available() {
-            return;
-        }
         let rejected = FakeResponse::http(
             426,
             &json!({ "code": "orchestration_protocol_incompatible", "orchestrationProtocolVersion": 3 }),
@@ -2341,9 +2313,6 @@ mod tests {
 
     #[test]
     fn unsupported_protocol_is_an_api_change() {
-        if !curl_available() {
-            return;
-        }
         let server = FakeT3Server::start(Some(3), Vec::new());
         let fixture = Fixture::mapped(Some(&server), live_pid());
 
@@ -2363,9 +2332,6 @@ mod tests {
 
     #[test]
     fn t3_older_than_protocol_2_is_an_api_change_that_says_to_update() {
-        if !curl_available() {
-            return;
-        }
         let detail = "T3 Code older than 0.1.0 is not supported; update T3 Code";
         // T3 `0.0.42` and earlier omit the protocol field
         for protocol in [None, Some(1)] {
@@ -2482,9 +2448,6 @@ mod tests {
     #[test]
     fn t3_notice_rechecks_eligibility_after_preparation() {
         use crate::callback::send_check::{SendCheck, SendFailure};
-        if !curl_available() {
-            return;
-        }
         let server =
             std::sync::Arc::new(FakeT3Server::start(Some(2), vec![ticket(), dispatched()]));
         let fixture = Fixture::mapped(Some(&server), live_pid());

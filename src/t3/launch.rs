@@ -49,7 +49,7 @@ use super::rpc::{self, Exit};
 use super::{
     ApiFailure, IssueError, T3Cli, T3Env, connect, deterministic_id, state_connection, state_path,
 };
-use crate::curl::{self, CurlMethod, CurlRequest};
+use crate::http::{self, HttpMethod, HttpRequest};
 
 const LAUNCH_METHOD: &str = "orchestration.launchThread";
 const LAUNCH_ERROR: &str = "OrchestrationV2ThreadLaunchError";
@@ -676,8 +676,8 @@ fn set_icon(env: &T3Env, project_id: &str, change: &IconChange) -> Result<(), La
         "projectId": project_id,
         "projectIcon": icon,
     });
-    let response = curl::send(&CurlRequest {
-        method: CurlMethod::Post,
+    let response = http::send(&HttpRequest {
+        method: HttpMethod::Post,
         url: &format!("{}{PROJECT_MUTATE_PATH}", server.origin),
         bearer: Some(&token.value),
         json_body: Some(&update),
@@ -1343,10 +1343,6 @@ mod tests {
         launch_thread, projects, providers,
     };
 
-    fn curl_available() -> bool {
-        which::which("curl").is_ok()
-    }
-
     fn spec(project: &str) -> LaunchSpec {
         LaunchSpec {
             request_id: Uuid::now_v7(),
@@ -1409,9 +1405,6 @@ mod tests {
 
     #[test]
     fn a_launch_sends_one_rpc_whose_retry_returns_the_same_thread() {
-        if !curl_available() {
-            return;
-        }
         let mut spec = spec("~/code/app");
         spec.workspace = Workspace::Worktree {
             base_ref: "main".into(),
@@ -1535,9 +1528,6 @@ mod tests {
 
     #[test]
     fn a_launch_that_cannot_resolve_contacts_no_t3_and_a_refusal_names_why() {
-        if !curl_available() {
-            return;
-        }
         let refusal = FakeResponse::WebSocket(vec![rpc_exit(json!({
             "_tag": "Failure",
             "cause": [{ "_tag": "Fail", "error": {
@@ -1593,9 +1583,6 @@ mod tests {
 
     #[test]
     fn a_provider_refusal_lists_the_instances_t3_has_enabled() {
-        if !curl_available() {
-            return;
-        }
         let refusal = FakeResponse::WebSocket(vec![rpc_exit(json!({
             "_tag": "Failure",
             "cause": [{ "_tag": "Fail", "error": {
@@ -1700,9 +1687,6 @@ mod tests {
         let Ok(sqlite) = which::which("sqlite3") else {
             return;
         };
-        if !curl_available() {
-            return;
-        }
         let server = FakeT3Server::start(Some(2), Vec::new());
         let fixture = Fixture::empty(Some(&server), live_pid());
         let state = fixture.userdata().join("statev2.sqlite");
@@ -1747,9 +1731,6 @@ mod tests {
 
     #[test]
     fn an_icon_change_reaches_t3_only_for_an_existing_project_and_reports_a_refusal() {
-        if !curl_available() {
-            return;
-        }
         let server = FakeT3Server::start(
             Some(2),
             vec![

@@ -35,7 +35,7 @@ use tungstenite::handshake::HandshakeError;
 use tungstenite::{Message, WebSocket};
 use uuid::{Builder, Uuid};
 
-use crate::curl::{self, CurlMethod, CurlRequest};
+use crate::http::{self, HttpMethod, HttpRequest};
 use crate::t3::T3Env;
 
 /// The only orchestration protocol whose `thread.delete` this pass knows
@@ -282,8 +282,8 @@ fn authority(origin: &str) -> Option<&str> {
 
 /// Require a server whose `thread.delete` this pass knows and that purges
 fn require_server(origin: &str) -> Result<(), String> {
-    let response = curl::send(&CurlRequest {
-        method: CurlMethod::Get,
+    let response = http::send(&HttpRequest {
+        method: HttpMethod::Get,
         url: &format!("{origin}/.well-known/t3/environment"),
         bearer: None,
         json_body: None,
@@ -518,8 +518,8 @@ impl Drop for Revoker {
 }
 
 fn issue_ticket(origin: &str, token: &str) -> Result<String, String> {
-    let response = curl::send(&CurlRequest {
-        method: CurlMethod::Post,
+    let response = http::send(&HttpRequest {
+        method: HttpMethod::Post,
         url: &format!("{origin}/api/auth/websocket-ticket"),
         bearer: Some(token),
         json_body: None,

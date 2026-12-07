@@ -4,9 +4,7 @@
 //! The coordinator calls it with the app's client token; a temporary machine
 //! calls it with its own lease token, which can renew or release only that
 //! lease. The contract is the "Temporary machines contract" section of the
-//! cloudlease design note, mirrored in `docs/temporary-machines.md`.
-//! Requests go through the system `curl`, so callers run them off the async
-//! runtime
+//! cloudlease design note, mirrored in `docs/temporary-machines.md`
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,7 +17,7 @@ use uuid::Uuid;
 
 use super::boot::BootPayload;
 use super::{LeaseId, MachineClass, PoolName, PoolSettings, ReleaseReason, RunId, SlotId};
-use crate::curl::{CurlMethod, CurlRequest, send};
+use crate::http::{self, HttpMethod, HttpRequest, HttpResponse};
 use crate::machine::MachineName;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -241,22 +239,61 @@ impl CloudleaseClient {
         if let Some(cap) = settings.spend_cap_cents {
             body["spend_cap_cents"] = json!(cap);
         }
-        self.call(CurlMethod::Post, "/v1/runs", Some(&body))
+        self.call(HttpMethod::Post, "/v1/runs", Some(&body))
+    }
+
+    /// Create a pool's run asynchronously
+    pub async fn create_run_async(
+        &self,
+        request_id: Uuid,
+        pool: &PoolName,
+        settings: &PoolSettings,
+    ) -> Result<Run, CloudleaseError> {
+        let mut body = json!({
+            "request_id": request_id,
+            "name": pool,
+            "class": settings.machine_class,
+            "max_machines": settings.max_machines,
+            "deadline_at": settings.deadline_at,
+        });
+        if let Some(cap) = settings.spend_cap_cents {
+            body["spend_cap_cents"] = json!(cap);
+        }
+        self.call_async(HttpMethod::Post, "/v1/runs", Some(&body))
+            .await
     }
 
     /// Read a run with every lease
     pub fn run(&self, run: &RunId) -> Result<Run, CloudleaseError> {
-        self.call(CurlMethod::Get, &format!("/v1/runs/{run}"), None)
+        self.call(HttpMethod::Get, &format!("/v1/runs/{run}"), None)
+    }
+
+    /// Read a run with every lease asynchronously
+    pub async fn run_async(&self, run: &RunId) -> Result<Run, CloudleaseError> {
+        self.call_async(HttpMethod::Get, &format!("/v1/runs/{run}"), None)
+            .await
     }
 
     /// Stop a run taking machines and release all of its leases
     pub fn release_run(&self, run: &RunId) -> Result<(), CloudleaseError> {
         let body = json!({ "reason": "requested" });
         self.call::<Value>(
-            CurlMethod::Post,
+            HttpMethod::Post,
             &format!("/v1/runs/{run}/release"),
             Some(&body),
         )
+        .map(drop)
+    }
+
+    /// Stop a run taking machines and release all of its leases asynchronously
+    pub async fn release_run_async(&self, run: &RunId) -> Result<(), CloudleaseError> {
+        let body = json!({ "reason": "requested" });
+        self.call_async::<Value>(
+            HttpMethod::Post,
+            &format!("/v1/runs/{run}/release"),
+            Some(&body),
+        )
+        .await
         .map(drop)
     }
 
@@ -274,31 +311,74 @@ impl CloudleaseClient {
             "boot": boot,
         });
         self.call(
-            CurlMethod::Post,
+            HttpMethod::Post,
             &format!("/v1/runs/{run}/machines"),
             Some(&body),
         )
+    }
+
+    /// Ask for one machine asynchronously
+    pub async fn create_machine_async(
+        &self,
+        run: &RunId,
+        slot: SlotId,
+        hostname: &MachineName,
+        boot: &BootPayload,
+    ) -> Result<Lease, CloudleaseError> {
+        let body = json!({
+            "request_id": slot,
+            "hostname": hostname,
+            "boot": boot,
+        });
+        self.call_async(
+            HttpMethod::Post,
+            &format!("/v1/runs/{run}/machines"),
+            Some(&body),
+        )
+        .await
     }
 
     /// Release one lease
     pub fn release_lease(&self, lease: &LeaseId) -> Result<(), CloudleaseError> {
         let body = json!({ "reason": "requested" });
         self.call::<Value>(
-            CurlMethod::Post,
+            HttpMethod::Post,
             &format!("/v1/leases/{lease}/release"),
             Some(&body),
         )
         .map(drop)
     }
 
+    /// Release one lease asynchronously
+    pub async fn release_lease_async(&self, lease: &LeaseId) -> Result<(), CloudleaseError> {
+        let body = json!({ "reason": "requested" });
+        self.call_async::<Value>(
+            HttpMethod::Post,
+            &format!("/v1/leases/{lease}/release"),
+            Some(&body),
+        )
+        .await
+        .map(drop)
+    }
+
     fn call<T: DeserializeOwned>(
         &self,
-        method: CurlMethod,
+        method: HttpMethod,
         path: &str,
         body: Option<&Value>,
     ) -> Result<T, CloudleaseError> {
         let token = read_token(&self.token_file)?;
         request(method, &format!("{}{path}", self.base), &token, body)
+    }
+
+    async fn call_async<T: DeserializeOwned>(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, CloudleaseError> {
+        let token = read_token(&self.token_file)?;
+        request_async(method, &format!("{}{path}", self.base), &token, body).await
     }
 }
 
@@ -350,21 +430,44 @@ impl LeaseCredential {
     /// Move the heartbeat deadline; `410 lease_ended` means the machine is going away
     pub fn renew(&self) -> Result<Renewed, CloudleaseError> {
         request(
-            CurlMethod::Post,
+            HttpMethod::Post,
             &self.url("renew"),
             &self.token,
             Some(&json!({})),
         )
     }
 
+    /// Move the heartbeat deadline asynchronously
+    pub async fn renew_async(&self) -> Result<Renewed, CloudleaseError> {
+        request_async(
+            HttpMethod::Post,
+            &self.url("renew"),
+            &self.token,
+            Some(&json!({})),
+        )
+        .await
+    }
+
     /// Release this lease
     pub fn release(&self, reason: SelfRelease) -> Result<(), CloudleaseError> {
         request::<Value>(
-            CurlMethod::Post,
+            HttpMethod::Post,
             &self.url("release"),
             &self.token,
             Some(&json!({ "reason": reason })),
         )
+        .map(drop)
+    }
+
+    /// Release this lease asynchronously
+    pub async fn release_async(&self, reason: SelfRelease) -> Result<(), CloudleaseError> {
+        request_async::<Value>(
+            HttpMethod::Post,
+            &self.url("release"),
+            &self.token,
+            Some(&json!({ "reason": reason })),
+        )
+        .await
         .map(drop)
     }
 
@@ -400,12 +503,12 @@ struct ErrorDetail {
 }
 
 fn request<T: DeserializeOwned>(
-    method: CurlMethod,
+    method: HttpMethod,
     url: &str,
     token: &str,
     body: Option<&Value>,
 ) -> Result<T, CloudleaseError> {
-    let response = send(&CurlRequest {
+    let response = http::send(&HttpRequest {
         method,
         url,
         bearer: Some(token),
@@ -413,6 +516,31 @@ fn request<T: DeserializeOwned>(
         timeout: REQUEST_TIMEOUT,
     })
     .map_err(|message| CloudleaseError::Unavailable { message })?;
+    decode_response(url, &response)
+}
+
+async fn request_async<T: DeserializeOwned>(
+    method: HttpMethod,
+    url: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Result<T, CloudleaseError> {
+    let response = http::send_async(&HttpRequest {
+        method,
+        url,
+        bearer: Some(token),
+        json_body: body,
+        timeout: REQUEST_TIMEOUT,
+    })
+    .await
+    .map_err(|message| CloudleaseError::Unavailable { message })?;
+    decode_response(url, &response)
+}
+
+fn decode_response<T: DeserializeOwned>(
+    url: &str,
+    response: &HttpResponse,
+) -> Result<T, CloudleaseError> {
     if (200..300).contains(&response.status) {
         return serde_json::from_str(&response.body).map_err(|error| {
             CloudleaseError::Unavailable {
@@ -472,5 +600,67 @@ mod tests {
             lease(60).renew_interval(configured),
             Duration::from_secs(15)
         );
+    }
+
+    #[tokio::test]
+    async fn renew_async_parses_success_and_maps_refusal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        use super::CloudleaseError;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let responses = [
+                (
+                    200,
+                    serde_json::json!({
+                        "heartbeat_deadline_at": "2026-11-25T01:03:00Z",
+                        "hard_deadline_at": "2026-11-25T02:00:00Z",
+                        "idle_hold_until": null,
+                    })
+                    .to_string(),
+                ),
+                (
+                    410,
+                    serde_json::json!({
+                        "error": {
+                            "code": "lease_ended",
+                            "message": "lease already released",
+                            "retryable": false
+                        }
+                    })
+                    .to_string(),
+                ),
+            ];
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let cred: LeaseCredential = serde_json::from_value(serde_json::json!({
+            "lease_id": "run_1-1",
+            "token": "cll_secret",
+            "api_base": format!("http://{addr}"),
+            "hard_deadline_at": "2026-11-25T02:00:00Z",
+            "heartbeat_ttl_secs": 180,
+        }))
+        .unwrap();
+
+        let renewed = cred.renew_async().await.unwrap();
+        assert_eq!(renewed.hard_deadline_at, cred.hard_deadline_at);
+
+        let err = cred.renew_async().await.unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, CloudleaseError::Refused { status: 410, .. }));
+        assert!(err.is_gone());
     }
 }

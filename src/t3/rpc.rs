@@ -20,7 +20,7 @@ use tungstenite::handshake::HandshakeError;
 use tungstenite::{Message, WebSocket};
 
 use super::{ApiFailure, non_empty_string, percent_encode};
-use crate::curl::{self, CurlMethod, CurlRequest};
+use crate::http::{self, HttpMethod, HttpRequest};
 
 const REQUEST_ID: &str = "1";
 
@@ -138,8 +138,8 @@ impl Write for DeadlineStream {
 }
 
 fn issue_ticket(origin: &str, token: &str, timeout: Duration) -> Result<String, ApiFailure> {
-    let response = curl::send(&CurlRequest {
-        method: CurlMethod::Post,
+    let response = http::send(&HttpRequest {
+        method: HttpMethod::Post,
         url: &format!("{origin}/api/auth/websocket-ticket"),
         bearer: Some(token),
         json_body: None,

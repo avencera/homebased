@@ -272,18 +272,23 @@ fn encode(raw: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Netdata {
     address: MachineAddress,
-    timeout: Duration,
+    client: ClusterClient,
 }
 
 impl Netdata {
     /// Client for the agent at `address`, with a bound on each request
     #[must_use]
     pub fn new(address: MachineAddress, timeout: Duration) -> Self {
-        Self { address, timeout }
+        Self {
+            address,
+            client: ClusterClient::new(timeout, DATA_LIMIT),
+        }
     }
 
     async fn get(&self, path: &str, limit: usize) -> Result<Vec<u8>, String> {
-        let response = ClusterClient::new(self.timeout, limit)
+        let response = self
+            .client
+            .with_max_body(limit)
             .get(&self.address, path)
             .await
             .map_err(|error| error.to_string())?;
@@ -415,5 +420,95 @@ mod tests {
             query.path(),
             "/api/v1/data?chart=nvidia_smi_a.gpu_gpu-x_gpu_utilization&after=10&before=19&points=10&group=max&format=json&options=seconds,unaligned"
         );
+    }
+
+    #[tokio::test]
+    async fn netdata_reuses_one_pooled_connection_across_charts_and_ranges() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::Response;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        use super::Netdata;
+        use crate::fleet::address::MachineAddress;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(|req| async move {
+                                let body = if req.uri().path() == "/api/v1/charts" {
+                                    serde_json::json!({
+                                        "charts": {
+                                            "gpu_util": {
+                                                "id": "gpu_util",
+                                                "context": "nvidia_smi.gpu_utilization",
+                                                "update_every": 1,
+                                                "chart_labels": { "uuid": UUID }
+                                            }
+                                        }
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "labels": ["time", "gpu"],
+                                        "data": [[1_700_000_010, 42.0]]
+                                    })
+                                };
+                                Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(
+                                    body.to_string(),
+                                ))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let netdata = Netdata::new(MachineAddress::from_socket(addr), Duration::from_secs(5));
+        let wanted = [GpuUuid::parse(UUID).unwrap()];
+        let charts = netdata.charts(&wanted).await.unwrap();
+        assert_eq!(
+            charts[&wanted[0]].utilization.as_ref().unwrap().id,
+            "gpu_util"
+        );
+
+        for _ in 0..3 {
+            let series = netdata
+                .range(&RangeQuery {
+                    chart: "gpu_util",
+                    after: 1_700_000_000,
+                    before: 1_700_000_020,
+                    points: 10,
+                    group: Group::Max,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                series.values("gpu").collect::<Vec<_>>(),
+                [(1_700_000_010, 42.0)]
+            );
+        }
+
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "charts and range queries should reuse one keep-alive connection"
+        );
+        server.abort();
     }
 }
