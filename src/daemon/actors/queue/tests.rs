@@ -1381,9 +1381,10 @@ fn an_idle_queue_sleeps_until_its_next_deadline_and_a_waiting_one_polls() {
         Pace::Until(Some(now + chrono::Duration::hours(1))).wait(now),
         CHANGE_FALLBACK
     );
+    // a time the pass already reached never runs the next pass at once
     assert_eq!(
         Pace::Until(Some(now - chrono::Duration::seconds(1))).wait(now),
-        Duration::ZERO
+        RECONCILE_INTERVAL
     );
     // a queued job waits on memory or admission, which no commit announces
     assert_eq!(

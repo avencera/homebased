@@ -302,14 +302,35 @@ pub(super) async fn run(state: AppState) {
                 warn!("job dependency release: {error}");
                 Pace::Poll
             });
-        let backoff = earliest(
-            retries.values().map(|retry| retry.next()).min(),
-            job_retries.values().map(|retry| retry.next()).min(),
-        );
-        next = match tasks.or(jobs) {
-            Pace::Poll => earliest(backoff, Some(Instant::now() + POLL_INTERVAL)),
-            Pace::Commit => backoff,
-        };
+        next = wake_at(tasks.or(jobs), &retries, &job_retries, Instant::now());
+    }
+}
+
+/// When the release loop runs its next pass without a commit: at the earliest
+/// backoff still ahead, and within [`POLL_INTERVAL`] while a route waits on
+/// something outside the store
+///
+/// A backoff that already passed stays in its map while its route makes no
+/// new attempt, such as a CI job with no free slot, so it never counts
+fn wake_at(
+    pace: Pace,
+    retries: &HashMap<TaskId, Retry>,
+    job_retries: &HashMap<JobId, Retry>,
+    now: Instant,
+) -> Option<Instant> {
+    let backoff = earliest(
+        retries
+            .values()
+            .filter_map(|retry| retry.waiting_until(now))
+            .min(),
+        job_retries
+            .values()
+            .filter_map(|retry| retry.waiting_until(now))
+            .min(),
+    );
+    match pace {
+        Pace::Poll => earliest(backoff, Some(now + POLL_INTERVAL)),
+        Pace::Commit => backoff,
     }
 }
 
@@ -804,4 +825,44 @@ async fn cancel_held(
         state.supervisor.cast(SupervisorMsg::DispatchInbox { id })?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::{POLL_INTERVAL, Pace, wake_at};
+    use crate::daemon::event_sender::Retry;
+    use crate::domain::TaskId;
+    use crate::queue::JobId;
+
+    #[test]
+    fn a_passed_backoff_never_wakes_the_release_loop_at_once() {
+        let now = Instant::now();
+        let task = TaskId::new();
+        let job = JobId::new();
+        // a CI job that failed a send long ago and now waits for a free slot
+        // keeps its passed backoff
+        let passed = Retry::after_failure(None, now - Duration::from_secs(10));
+        let jobs = HashMap::from([(job, passed)]);
+        let mut tasks = HashMap::new();
+        assert_eq!(wake_at(Pace::Commit, &tasks, &jobs, now), None);
+        assert_eq!(
+            wake_at(Pace::Poll, &tasks, &jobs, now),
+            Some(now + POLL_INTERVAL)
+        );
+
+        let ahead = Retry::after_failure(Some(passed), now);
+        tasks.insert(task, ahead);
+        let until = ahead.waiting_until(now).unwrap();
+        assert!(until > now);
+        assert_eq!(wake_at(Pace::Commit, &tasks, &jobs, now), Some(until));
+        assert_eq!(
+            wake_at(Pace::Poll, &tasks, &jobs, now),
+            Some(until.min(now + POLL_INTERVAL))
+        );
+    }
 }

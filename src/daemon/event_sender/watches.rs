@@ -179,10 +179,11 @@ async fn schedule(
         if active.contains(&id) {
             continue;
         }
-        if let Some(retry) = retries.get(&id)
-            && !retry.ready(Instant::now())
+        if let Some(until) = retries
+            .get(&id)
+            .and_then(|retry| retry.waiting_until(Instant::now()))
         {
-            next_retry = earliest(next_retry, Some(retry.next()));
+            next_retry = earliest(next_retry, Some(until));
             continue;
         }
         active.insert(id);

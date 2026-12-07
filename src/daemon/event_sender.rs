@@ -65,9 +65,13 @@ impl Retry {
         self.next <= now
     }
 
-    /// When this key may be tried again
-    pub(super) fn next(self) -> Instant {
-        self.next
+    /// When this key may be tried again, while that is still after `now`
+    ///
+    /// A loop sleeps until the earliest of these, so a deadline that already
+    /// passed, kept by a key that made no new attempt, must not end its
+    /// sleep at once
+    pub(super) fn waiting_until(self, now: Instant) -> Option<Instant> {
+        (!self.ready(now)).then_some(self.next)
     }
 }
 
@@ -221,10 +225,11 @@ async fn schedule(
         if active.contains(&task) {
             continue;
         }
-        if let Some(retry) = retries.get(&task)
-            && !retry.ready(Instant::now())
+        if let Some(until) = retries
+            .get(&task)
+            .and_then(|retry| retry.waiting_until(Instant::now()))
         {
-            next_retry = earliest(next_retry, Some(retry.next()));
+            next_retry = earliest(next_retry, Some(until));
             continue;
         }
         active.insert(task);

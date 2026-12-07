@@ -102,6 +102,10 @@ impl Pace {
     }
 
     /// How long the queue sleeps before its next pass with no commit
+    ///
+    /// A time the pass already reached was acted on in that pass, so it waits
+    /// the poll interval rather than running the next pass at once, which
+    /// would spin while nothing changes
     fn wait(self, now: DateTime<Utc>) -> Duration {
         match self {
             Self::Poll => RECONCILE_INTERVAL,
@@ -109,7 +113,7 @@ impl Pace {
             Self::Until(Some(at)) => (at - now)
                 .to_std()
                 .unwrap_or(Duration::ZERO)
-                .min(CHANGE_FALLBACK),
+                .clamp(RECONCILE_INTERVAL, CHANGE_FALLBACK),
         }
     }
 }
@@ -255,11 +259,7 @@ async fn reconcile<P: RunProcesses>(
     .await?;
     let mut pace = Pace::Until(None);
     for run in resources.into_iter().filter_map(|resource| resource.run) {
-        if let RunPhase::Launching { reserved_at } = run.phase {
-            let bound = chrono::Duration::from_std(LAUNCH_CONFIRMATION_BOUND).unwrap_or_default();
-            pace = pace.min(Pace::Until(Some(reserved_at + bound)));
-        }
-        reconcile_run(myself, state, run).await?;
+        pace = pace.min(reconcile_run(myself, state, run).await?);
     }
 
     let args = &state.args;
@@ -457,11 +457,17 @@ async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<Pace, AppEr
     Ok(Pace::Poll)
 }
 
+/// Move one stored run along, returning when it next needs a pass that no
+/// commit announces
+///
+/// Only a launch whose worker has not started yet has such a time: its
+/// confirmation bound, when the pass abandons it. A worker that started
+/// commits its child's start, and any other phase moves by commits
 async fn reconcile_run<P: RunProcesses>(
     myself: &ActorRef<QueueMsg>,
     state: &mut QueueState<P>,
     run: ActiveRun,
-) -> Result<(), AppError> {
+) -> Result<Pace, AppError> {
     let args = &state.args;
     match run.phase {
         RunPhase::Launching { reserved_at } => {
@@ -473,18 +479,19 @@ async fn reconcile_run<P: RunProcesses>(
             .ok_or(AppError::TaskNotFound { id: run.task })?;
             if row.status() == ProcessStatus::Running {
                 observe_run(args, run.task).await?;
-            } else if (args.clock.now() - reserved_at)
-                .to_std()
-                .unwrap_or(Duration::ZERO)
-                >= LAUNCH_CONFIRMATION_BOUND
-            {
-                call(&args.store, |reply| StoreMsg::QueueAbandon {
-                    resource: run.resource,
-                    task: run.task,
-                    reply,
-                })
-                .await?;
+                return Ok(Pace::Until(None));
             }
+            let bound = chrono::Duration::from_std(LAUNCH_CONFIRMATION_BOUND)
+                .map_or(reserved_at, |bound| reserved_at + bound);
+            if args.clock.now() < bound {
+                return Ok(Pace::Until(Some(bound)));
+            }
+            call(&args.store, |reply| StoreMsg::QueueAbandon {
+                resource: run.resource,
+                task: run.task,
+                reply,
+            })
+            .await?;
         }
         RunPhase::Executing { .. } => observe_run(args, run.task).await?,
         RunPhase::Stopping { cause, .. } => {
@@ -496,7 +503,7 @@ async fn reconcile_run<P: RunProcesses>(
         }
         RunPhase::Cleaning { .. } | RunPhase::Attention { .. } => {}
     }
-    Ok(())
+    Ok(Pace::Until(None))
 }
 
 async fn observe_run<P: RunProcesses>(args: &QueueArgs<P>, task: TaskId) -> Result<(), AppError> {
