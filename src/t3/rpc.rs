@@ -1,4 +1,4 @@
-//! One blocking call over T3's client WebSocket RPC
+//! Async multiplexed client for T3's Effect-RPC WebSocket
 //!
 //! T3 serves Effect RPC (`effect` `4.0.0-rc.115`, `RpcSerialization.layerJson`)
 //! on `/ws`. Each text frame holds one JSON message or an array of them. A call
@@ -11,22 +11,30 @@
 //! bearer token, passed as `wsTicket`, and `orchestrationProtocol=2`; without
 //! the protocol the upgrade returns HTTP 426
 
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use futures_util::{SinkExt, StreamExt};
+use http::Uri;
 use serde_json::{Value, json};
-use tungstenite::handshake::HandshakeError;
-use tungstenite::{Message, WebSocket};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time;
+use tokio_websockets::{ClientBuilder, Error as WsError, Message, WebSocketStream, upgrade};
 
-use super::{ApiFailure, non_empty_string, percent_encode};
-use crate::http::{self, HttpMethod, HttpRequest};
+use super::{ApiFailure, ORCHESTRATION_PROTOCOL, percent_encode};
 
-const REQUEST_ID: &str = "1";
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Decoded `Exit` of one RPC call
 #[derive(Debug)]
-pub(super) enum Exit {
+pub(crate) enum Exit {
     /// The handler succeeded with this value
     Success(Value),
     /// The handler failed; each item is one encoded cause
@@ -35,10 +43,10 @@ pub(super) enum Exit {
 
 /// A failed call, and whether any request bytes may have reached T3
 #[derive(Debug)]
-pub(super) struct CallError {
-    pub(super) failure: ApiFailure,
-    /// After a send, a failure no longer proves that T3 did not act
-    pub(super) sent: bool,
+pub(crate) struct CallError {
+    pub(crate) failure: ApiFailure,
+    /// After a send starts, a failure no longer proves that T3 did not act
+    pub(crate) sent: bool,
 }
 
 impl From<ApiFailure> for CallError {
@@ -50,233 +58,419 @@ impl From<ApiFailure> for CallError {
     }
 }
 
-/// Send `payload` to RPC `tag` and wait for its `Exit` until `timeout` passes
-pub(super) fn call(
-    origin: &str,
-    token: &str,
-    tag: &str,
-    payload: &Value,
-    timeout: Duration,
-) -> Result<Exit, CallError> {
-    call_checked(origin, token, tag, payload, timeout, None)
+/// Failure connecting or upgrading the WebSocket
+#[derive(Debug)]
+pub(super) enum UpgradeError {
+    /// Server rejected the HTTP upgrade with this status code
+    Http(u16),
+    /// Transport, DNS/address, or protocol handshake failure
+    Unavailable(String),
 }
 
-/// Check eligibility after connection setup, before writing request bytes
-pub(super) fn call_checked(
-    origin: &str,
-    token: &str,
-    tag: &str,
-    payload: &Value,
-    timeout: Duration,
-    before_send: Option<&crate::callback::send_check::SendCheck>,
-) -> Result<Exit, CallError> {
-    let deadline = Instant::now() + timeout;
-    let ticket = issue_ticket(origin, token, timeout)?;
-    let mut socket = connect(origin, &ticket, deadline)?;
-    let sent = |failure| CallError {
-        failure,
-        sent: true,
-    };
-    let request = json!({
-        "_tag": "Request",
-        "id": REQUEST_ID,
-        "tag": tag,
-        "payload": payload,
-        "headers": []
-    });
-    if let Some(check) = before_send {
-        check().map_err(ApiFailure::Delivery)?;
-    }
-    socket
-        .send(Message::text(request.to_string()))
-        .map_err(|error| sent(ApiFailure::Unavailable(format!("send RPC {tag}: {error}"))))?;
-
-    let exit = read_exit(&mut socket).map_err(sent);
-    // the stream fails at once after the deadline, so cleanup cannot block
-    let _ = socket.close(None);
-    let _ = socket.flush();
-    exit
+/// Persistent multiplexed Effect-RPC WebSocket connection
+#[derive(Clone)]
+pub(super) struct WsConnection {
+    id: u64,
+    cmd_tx: mpsc::UnboundedSender<MuxCommand>,
+    alive: Arc<AtomicBool>,
+    next_request: Arc<AtomicU64>,
 }
 
-/// TCP stream whose every read and write waits only until one shared deadline
-///
-/// A socket timeout bounds one wait, and one WebSocket read can make many
-struct DeadlineStream {
-    stream: TcpStream,
-    deadline: Instant,
+enum MuxCommand {
+    Request {
+        id: String,
+        frame: String,
+        reply: oneshot::Sender<Result<Exit, CallError>>,
+    },
+    Cancel {
+        id: String,
+        close_if_idle: bool,
+    },
+    Close {
+        done: oneshot::Sender<()>,
+    },
 }
 
-impl DeadlineStream {
-    fn arm(&self) -> io::Result<()> {
-        let left = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or_else(|| io::Error::from(ErrorKind::TimedOut))?;
-        self.stream.set_read_timeout(Some(left))?;
-        self.stream.set_write_timeout(Some(left))
-    }
-}
+impl WsConnection {
+    /// Connect to `origin/ws` with `ticket` and spawn the multiplexer task
+    pub(super) async fn connect(
+        origin: &str,
+        ticket: &str,
+        timeout: Duration,
+    ) -> Result<Self, UpgradeError> {
+        let deadline = Instant::now() + timeout;
+        let authority = origin
+            .strip_prefix("http://")
+            .ok_or_else(|| UpgradeError::Unavailable("T3 origin is not http".into()))?;
+        // avoid blocking DNS lookups; T3 writes a numeric origin or localhost
+        let address = authority
+            .replacen("localhost:", "127.0.0.1:", 1)
+            .parse::<SocketAddr>()
+            .map_err(|_| {
+                UpgradeError::Unavailable(format!("T3 origin {authority} is not an IP address"))
+            })?;
 
-impl Read for DeadlineStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.arm()?;
-        self.stream.read(buf)
-    }
-}
+        let stream = time::timeout(remaining(deadline)?, TcpStream::connect(&address))
+            .await
+            .map_err(|_| UpgradeError::Unavailable("T3 WebSocket connect timed out".into()))?
+            .map_err(|error| {
+                UpgradeError::Unavailable(format!("connect to T3 WebSocket: {error}"))
+            })?;
+        let _ = stream.set_nodelay(true);
 
-impl Write for DeadlineStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.arm()?;
-        self.stream.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.arm()?;
-        self.stream.flush()
-    }
-}
-
-fn issue_ticket(origin: &str, token: &str, timeout: Duration) -> Result<String, ApiFailure> {
-    let response = http::send_direct(&HttpRequest {
-        method: HttpMethod::Post,
-        url: &format!("{origin}/api/auth/websocket-ticket"),
-        bearer: Some(token),
-        json_body: None,
-        timeout,
-    })
-    .map_err(ApiFailure::Unavailable)?;
-    if matches!(response.status, 401 | 403 | 404) {
-        return Err(ApiFailure::Changed(format!(
-            "WebSocket ticket returned HTTP {} with a fresh session token",
-            response.status
-        )));
-    }
-    if response.status != 200 {
-        return Err(ApiFailure::Unavailable(format!(
-            "WebSocket ticket returned HTTP {}",
-            response.status
-        )));
-    }
-
-    serde_json::from_str::<Value>(&response.body)
-        .ok()
-        .and_then(|value| non_empty_string(value.get("ticket")))
-        .ok_or_else(|| ApiFailure::Changed("WebSocket ticket response has no ticket".into()))
-}
-
-fn connect(
-    origin: &str,
-    ticket: &str,
-    deadline: Instant,
-) -> Result<WebSocket<DeadlineStream>, ApiFailure> {
-    // the runtime file check accepts only `http://` origins without a path
-    let authority = origin
-        .strip_prefix("http://")
-        .ok_or_else(|| ApiFailure::Unavailable("T3 origin is not http".into()))?;
-    // a name lookup could block past the deadline, and T3 writes a numeric origin
-    let address = authority
-        .replacen("localhost:", "127.0.0.1:", 1)
-        .parse::<SocketAddr>()
-        .map_err(|_| {
-            ApiFailure::Unavailable(format!("T3 origin {authority} is not an IP address"))
+        let url = format!(
+            "ws://{authority}/ws?wsTicket={}&orchestrationProtocol={ORCHESTRATION_PROTOCOL}",
+            percent_encode(ticket)
+        );
+        let uri: Uri = url.parse().map_err(|error| {
+            UpgradeError::Unavailable(format!("invalid T3 WebSocket URI: {error}"))
         })?;
-    let stream = TcpStream::connect_timeout(&address, remaining(deadline)?)
-        .map_err(|error| ApiFailure::Unavailable(format!("connect to T3 WebSocket: {error}")))?;
-    let stream = DeadlineStream { stream, deadline };
+        let builder = ClientBuilder::from_uri(uri);
+        let (socket, _) = time::timeout(remaining(deadline)?, builder.connect_on(stream))
+            .await
+            .map_err(|_| UpgradeError::Unavailable("T3 WebSocket upgrade timed out".into()))?
+            .map_err(|error| match error {
+                WsError::Upgrade(upgrade::Error::DidNotSwitchProtocols(status)) => {
+                    UpgradeError::Http(status)
+                }
+                other => UpgradeError::Unavailable(format!("T3 WebSocket upgrade failed: {other}")),
+            })?;
 
-    let url = format!(
-        "ws://{authority}/ws?wsTicket={}&orchestrationProtocol=2",
-        percent_encode(ticket)
-    );
-    match tungstenite::client(url.as_str(), stream) {
-        Ok((socket, _)) => Ok(socket),
-        Err(HandshakeError::Failure(tungstenite::Error::Http(response))) => {
-            Err(upgrade_failure(response.status().as_u16()))
+        let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+        let alive = Arc::new(AtomicBool::new(true));
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_mux(socket, cmd_rx, Arc::clone(&alive)));
+
+        Ok(Self {
+            id,
+            cmd_tx,
+            alive,
+            next_request: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.cmd_tx.is_closed()
+    }
+
+    /// Send one Effect-RPC request and await its matching `Exit` within `timeout`
+    pub(super) async fn call(
+        &self,
+        tag: &str,
+        payload: &Value,
+        timeout: Duration,
+    ) -> Result<Exit, CallError> {
+        if !self.is_alive() {
+            return Err(CallError {
+                failure: ApiFailure::Unavailable("T3 WebSocket is closed".into()),
+                sent: false,
+            });
         }
-        Err(error) => Err(ApiFailure::Unavailable(format!(
-            "T3 WebSocket upgrade failed: {error}"
-        ))),
+        let id = self
+            .next_request
+            .fetch_add(1, Ordering::Relaxed)
+            .to_string();
+        let frame = json!({
+            "_tag": "Request",
+            "id": id,
+            "tag": tag,
+            "payload": payload,
+            "headers": []
+        })
+        .to_string();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(MuxCommand::Request {
+                id: id.clone(),
+                frame,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Err(CallError {
+                failure: ApiFailure::Unavailable("T3 WebSocket is closed".into()),
+                sent: false,
+            });
+        }
+
+        // clean up the pending entry if the caller cancels this future mid-flight
+        let mut cancel_guard = CancelOnDrop {
+            cmd_tx: self.cmd_tx.clone(),
+            id: Some(id.clone()),
+        };
+
+        match time::timeout(timeout, reply_rx).await {
+            Ok(Ok(result)) => {
+                cancel_guard.disarm();
+                result
+            }
+            Ok(Err(_)) => {
+                cancel_guard.disarm();
+                Err(CallError {
+                    failure: ApiFailure::Unavailable(
+                        "T3 closed the WebSocket before the RPC reply".into(),
+                    ),
+                    sent: true,
+                })
+            }
+            Err(_) => {
+                cancel_guard.disarm();
+                // close an idle wedged/trickling socket so the next call reconnects cleanly
+                let _ = self.cmd_tx.send(MuxCommand::Cancel {
+                    id,
+                    close_if_idle: true,
+                });
+                Err(CallError {
+                    failure: ApiFailure::Unavailable("T3 RPC reply timed out".into()),
+                    sent: true,
+                })
+            }
+        }
+    }
+
+    /// Close the WebSocket cleanly within a bounded timeout
+    pub(super) async fn close(&self) {
+        self.alive.store(false, Ordering::Release);
+        let (done_tx, done_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(MuxCommand::Close { done: done_tx })
+            .is_ok()
+        {
+            let _ = time::timeout(WS_CLOSE_TIMEOUT + Duration::from_millis(100), done_rx).await;
+        }
     }
 }
 
-fn upgrade_failure(status: u16) -> ApiFailure {
-    match status {
-        426 => ApiFailure::Changed(
-            "WebSocket upgrade returned HTTP 426; T3 no longer accepts orchestration protocol 2"
-                .into(),
-        ),
-        401 | 403 | 404 => ApiFailure::Changed(format!(
-            "WebSocket upgrade returned HTTP {status} with a fresh ticket"
-        )),
-        _ => ApiFailure::Unavailable(format!("WebSocket upgrade returned HTTP {status}")),
+struct CancelOnDrop {
+    cmd_tx: mpsc::UnboundedSender<MuxCommand>,
+    id: Option<String>,
+}
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.id = None;
     }
 }
 
-fn read_exit(socket: &mut WebSocket<DeadlineStream>) -> Result<Exit, ApiFailure> {
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let _ = self.cmd_tx.send(MuxCommand::Cancel {
+                id,
+                close_if_idle: false,
+            });
+        }
+    }
+}
+
+async fn run_mux(
+    mut socket: WebSocketStream<TcpStream>,
+    mut cmd_rx: mpsc::UnboundedReceiver<MuxCommand>,
+    alive: Arc<AtomicBool>,
+) {
+    let mut pending: HashMap<String, oneshot::Sender<Result<Exit, CallError>>> = HashMap::new();
+    let mut close_done: Option<oneshot::Sender<()>> = None;
+    let mut failure: Option<ApiFailure> = None;
+
     loop {
-        let text = match socket.read() {
-            Ok(Message::Text(text)) => text,
-            Ok(Message::Close(_)) => {
-                return Err(ApiFailure::Unavailable(
-                    "T3 closed the WebSocket before the RPC reply".into(),
-                ));
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(MuxCommand::Request { id, frame, reply }) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        match time::timeout(WS_WRITE_TIMEOUT, socket.send(Message::text(frame))).await {
+                            Ok(Ok(())) => {
+                                pending.insert(id, reply);
+                            }
+                            Ok(Err(error)) => {
+                                let detail = format!("send RPC: {error}");
+                                let _ = reply.send(Err(CallError {
+                                    failure: ApiFailure::Unavailable(detail.clone()),
+                                    sent: true,
+                                }));
+                                failure = Some(ApiFailure::Unavailable(detail));
+                                break;
+                            }
+                            Err(_) => {
+                                let detail = "send RPC timed out".to_string();
+                                let _ = reply.send(Err(CallError {
+                                    failure: ApiFailure::Unavailable(detail.clone()),
+                                    sent: true,
+                                }));
+                                failure = Some(ApiFailure::Unavailable(detail));
+                                break;
+                            }
+                        }
+                    }
+                    Some(MuxCommand::Cancel { id, close_if_idle }) => {
+                        pending.remove(&id);
+                        if close_if_idle && pending.is_empty() {
+                            break;
+                        }
+                    }
+                    Some(MuxCommand::Close { done }) => {
+                        close_done = Some(done);
+                        let _ = time::timeout(WS_CLOSE_TIMEOUT, socket.close()).await;
+                        failure = Some(ApiFailure::Unavailable(
+                            "T3 WebSocket closed".into(),
+                        ));
+                        break;
+                    }
+                    None => {
+                        let _ = time::timeout(Duration::from_millis(200), socket.close()).await;
+                        break;
+                    }
+                }
             }
-            Ok(_) => continue,
-            Err(tungstenite::Error::Io(error))
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-            {
-                return Err(ApiFailure::Unavailable("T3 RPC reply timed out".into()));
-            }
-            Err(error) => {
-                return Err(ApiFailure::Unavailable(format!(
-                    "read T3 RPC reply: {error}"
-                )));
-            }
-        };
-
-        let value: Value = serde_json::from_str(text.as_str())
-            .map_err(|_| ApiFailure::Changed("T3 RPC frame is not valid JSON".into()))?;
-        let messages = match value {
-            Value::Array(messages) => messages,
-            message => vec![message],
-        };
-        for message in messages {
-            if let Some(exit) = handle_message(socket, &message)? {
-                return Ok(exit);
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(message)) => {
+                        if message.is_text() {
+                            let Some(text) = message.as_text() else {
+                                continue;
+                            };
+                            let Ok(value) = serde_json::from_str::<Value>(text) else {
+                                failure = Some(ApiFailure::Changed(
+                                    "T3 RPC frame is not valid JSON".into(),
+                                ));
+                                break;
+                            };
+                            let messages = match value {
+                                Value::Array(messages) => messages,
+                                single => vec![single],
+                            };
+                            let mut fatal: Option<ApiFailure> = None;
+                            for entry in &messages {
+                                match entry.get("_tag").and_then(Value::as_str) {
+                                    Some("Exit") => {
+                                        if let Some(req_id) = request_id_string(entry.get("requestId"))
+                                            && let Some(reply) = pending.remove(&req_id)
+                                        {
+                                            let outcome = decode_exit(entry.get("exit")).map_err(
+                                                |error| CallError {
+                                                    failure: error,
+                                                    sent: true,
+                                                },
+                                            );
+                                            let _ = reply.send(outcome);
+                                        }
+                                    }
+                                    Some("Ping") => {
+                                        let pong = json!({ "_tag": "Pong" }).to_string();
+                                        match time::timeout(
+                                            WS_WRITE_TIMEOUT,
+                                            socket.send(Message::text(pong)),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(error)) => {
+                                                fatal = Some(ApiFailure::Unavailable(format!(
+                                                    "answer RPC ping: {error}"
+                                                )));
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                fatal = Some(ApiFailure::Unavailable(
+                                                    "answer RPC ping timed out".into(),
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Some("Defect" | "ClientProtocolError") => {
+                                        fatal = Some(ApiFailure::Changed(
+                                            "T3 RPC reported a protocol error".into(),
+                                        ));
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(error) = fatal {
+                                failure = Some(error);
+                                break;
+                            }
+                        } else if message.is_close() {
+                            failure = Some(ApiFailure::Unavailable(
+                                "T3 closed the WebSocket before the RPC reply".into(),
+                            ));
+                            break;
+                        } else if message.is_ping() {
+                            // tokio-websockets already queued a Pong frame; flush it promptly
+                            let _ = time::timeout(WS_WRITE_TIMEOUT, socket.flush()).await;
+                        }
+                    }
+                    Some(Err(error)) => {
+                        failure = Some(ApiFailure::Unavailable(format!(
+                            "read T3 RPC reply: {error}"
+                        )));
+                        break;
+                    }
+                    None => {
+                        failure = Some(ApiFailure::Unavailable(
+                            "T3 closed the WebSocket before the RPC reply".into(),
+                        ));
+                        break;
+                    }
+                }
             }
         }
     }
-}
 
-/// The `Exit` for this call, if `message` is it
-fn handle_message(
-    socket: &mut WebSocket<DeadlineStream>,
-    message: &Value,
-) -> Result<Option<Exit>, ApiFailure> {
-    match message.get("_tag").and_then(Value::as_str) {
-        Some("Exit") if is_this_request(message.get("requestId")) => {
-            decode_exit(message.get("exit")).map(Some)
+    alive.store(false, Ordering::Release);
+    cmd_rx.close();
+
+    // in-flight requests were already written to the socket (`sent: true`)
+    let sent_detail = failure.as_ref().map_or_else(
+        || "T3 closed the WebSocket before the RPC reply".to_string(),
+        ApiFailure::detail,
+    );
+    for (_, reply) in pending.drain() {
+        let error = match &failure {
+            Some(ApiFailure::Changed(detail)) => ApiFailure::Changed(detail.clone()),
+            _ => ApiFailure::Unavailable(sent_detail.clone()),
+        };
+        let _ = reply.send(Err(CallError {
+            failure: error,
+            sent: true,
+        }));
+    }
+
+    // queued requests never touched the socket (`sent: false`), so callers can safely reconnect
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            MuxCommand::Request { reply, .. } => {
+                let _ = reply.send(Err(CallError {
+                    failure: ApiFailure::Unavailable("T3 WebSocket closed".into()),
+                    sent: false,
+                }));
+            }
+            MuxCommand::Close { done } => {
+                let _ = done.send(());
+            }
+            MuxCommand::Cancel { .. } => {}
         }
-        Some("Ping") => {
-            let pong = json!({ "_tag": "Pong" }).to_string();
-            socket
-                .send(Message::text(pong))
-                .map_err(|error| ApiFailure::Unavailable(format!("answer RPC ping: {error}")))?;
-            Ok(None)
-        }
-        Some("Defect" | "ClientProtocolError") => Err(ApiFailure::Changed(
-            "T3 RPC reported a protocol error".into(),
-        )),
-        _ => Ok(None),
+    }
+
+    if let Some(done) = close_done {
+        let _ = done.send(());
     }
 }
 
-fn is_this_request(id: Option<&Value>) -> bool {
+fn request_id_string(id: Option<&Value>) -> Option<String> {
     match id {
-        Some(Value::String(id)) => id == REQUEST_ID,
-        Some(Value::Number(id)) => id.to_string() == REQUEST_ID,
-        _ => false,
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(Value::Number(id)) => Some(id.to_string()),
+        _ => None,
     }
 }
 
@@ -297,51 +491,109 @@ fn decode_exit(exit: Option<&Value>) -> Result<Exit, ApiFailure> {
     }
 }
 
-fn remaining(deadline: Instant) -> Result<Duration, ApiFailure> {
+fn remaining(deadline: Instant) -> Result<Duration, UpgradeError> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
-        .ok_or_else(|| ApiFailure::Unavailable("T3 RPC timed out".into()))
+        .ok_or_else(|| UpgradeError::Unavailable("T3 WebSocket connect timed out".into()))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::net::TcpListener;
-    use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{ApiFailure, connect, read_exit};
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio_websockets::{Message, ServerBuilder};
 
-    #[test]
-    fn a_trickling_reply_cannot_outlast_the_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    use super::{ApiFailure, Exit, WsConnection};
+
+    #[tokio::test]
+    async fn a_trickling_reply_cannot_outlast_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut socket = tungstenite::accept(stream).unwrap();
-            // a text frame that promises 100 bytes, then one byte at a time
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_, mut socket) = ServerBuilder::new().accept(stream).await.unwrap();
+            let _ = socket.next().await;
+            // a text frame that promises 100 bytes, then trickles one byte at a time
             let stream = socket.get_mut();
-            let _ = stream.write_all(&[0x81, 100]);
+            let _ = stream.write_all(&[0x81, 100]).await;
             for _ in 0..40 {
-                if stream.write_all(b"x").is_err() {
+                if stream.write_all(b"x").await.is_err() {
                     break;
                 }
-                thread::sleep(Duration::from_millis(50));
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         });
 
         let started = Instant::now();
-        let deadline = started + Duration::from_millis(300);
-        let mut socket = connect(&origin, "ticket", deadline).unwrap();
-        let result = read_exit(&mut socket);
+        let conn = WsConnection::connect(&origin, "ticket", Duration::from_secs(2))
+            .await
+            .unwrap();
+        let result = conn
+            .call("test.trickle", &json!({}), Duration::from_millis(300))
+            .await;
 
         assert!(
-            matches!(result, Err(ApiFailure::Unavailable(_))),
+            matches!(
+                result,
+                Err(super::CallError {
+                    failure: ApiFailure::Unavailable(_),
+                    sent: true
+                })
+            ),
             "{result:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(1));
-        drop(socket);
-        server.join().unwrap();
+        conn.close().await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn multiplexes_concurrent_requests_out_of_order_with_sequential_ids() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_, mut socket) = ServerBuilder::new().accept(stream).await.unwrap();
+            let first = socket.next().await.unwrap().unwrap();
+            let second = socket.next().await.unwrap().unwrap();
+            let req1: Value = serde_json::from_str(first.as_text().unwrap()).unwrap();
+            let req2: Value = serde_json::from_str(second.as_text().unwrap()).unwrap();
+            let mut ids = vec![
+                req1["id"].as_str().unwrap().to_owned(),
+                req2["id"].as_str().unwrap().to_owned(),
+            ];
+            ids.sort();
+            assert_eq!(ids, ["1", "2"]);
+
+            // reply in reverse order to prove requestId demultiplexing
+            for req in [req2, req1] {
+                let reply = json!({
+                    "_tag": "Exit",
+                    "requestId": req["id"],
+                    "exit": { "_tag": "Success", "value": req["payload"] }
+                });
+                socket.send(Message::text(reply.to_string())).await.unwrap();
+            }
+            while socket.next().await.is_some() {}
+        });
+
+        let conn = WsConnection::connect(&origin, "ticket", Duration::from_secs(2))
+            .await
+            .unwrap();
+        let p1 = json!({ "n": 1 });
+        let p2 = json!({ "n": 2 });
+        let (first, second) = tokio::join!(
+            conn.call("rpc.one", &p1, Duration::from_secs(2)),
+            conn.call("rpc.two", &p2, Duration::from_secs(2)),
+        );
+        assert!(matches!(first, Ok(Exit::Success(val)) if val == json!({ "n": 1 })));
+        assert!(matches!(second, Ok(Exit::Success(val)) if val == json!({ "n": 2 })));
+        conn.close().await;
+        let _ = server.await;
     }
 }

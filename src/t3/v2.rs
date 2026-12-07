@@ -77,7 +77,8 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::rpc::{self, Exit};
+use super::client::T3Client;
+use super::rpc::Exit;
 use super::state::with_db;
 use super::{
     ApiFailure, COMPACT_COMMAND, MessageReadError, ProbeCheck, ProbeStatus, ProviderThread,
@@ -934,30 +935,31 @@ fn message_from_row(
 ///
 /// An archived thread is unarchived first. V2 would run the turn while the
 /// thread stays archived, where nobody sees it
-pub(super) fn start_turn(
-    origin: &str,
-    state: &Path,
+pub(super) async fn start_turn(
+    client: &T3Client,
+    archived: bool,
     thread_id: &str,
     text: &str,
-    token: &str,
     before_send: Option<&crate::callback::send_check::SendCheck>,
     start: TurnStart,
 ) -> Result<(), ApiFailure> {
     // the turn reaches the agent either way, so a failed unarchive only costs visibility
-    if is_archived(state, thread_id) {
+    if archived {
         let command_id = deterministic_id("homebased-t3-unarchive", thread_id, text);
         let unarchive = json!({
             "type": "thread.unarchive",
             "commandId": command_id,
             "threadId": thread_id
         });
-        let _ = rpc::call(origin, token, DISPATCH_METHOD, &unarchive, RPC_TIMEOUT);
+        let _ = client
+            .call_rpc(DISPATCH_METHOD, &unarchive, RPC_TIMEOUT)
+            .await;
     }
 
     let command_id = deterministic_id("homebased-t3-command", thread_id, text);
     let message_id = deterministic_id("homebased-t3-message", thread_id, text);
     let payload = dispatch_payload(thread_id, &command_id, &message_id, text, start);
-    dispatch(origin, token, &payload, before_send)
+    dispatch(client, &payload, before_send).await
 }
 
 /// Send a `/compact` turn, keyed by `key`
@@ -966,28 +968,26 @@ pub(super) fn start_turn(
 /// run does not compact twice, while a later one can compact again. With
 /// [`TurnStart::Auto`] T3 refuses it while a run is active; with
 /// [`TurnStart::AfterActive`] it waits behind that run
-pub(super) fn compact(
-    origin: &str,
+pub(super) async fn compact(
+    client: &T3Client,
     thread_id: &str,
     key: &str,
-    token: &str,
     start: TurnStart,
 ) -> Result<(), ApiFailure> {
     let command_id = deterministic_id("homebased-t3-compact-command", thread_id, key);
     let message_id = deterministic_id("homebased-t3-compact-message", thread_id, key);
     let payload = dispatch_payload(thread_id, &command_id, &message_id, COMPACT_COMMAND, start);
-    dispatch(origin, token, &payload, None)
+    dispatch(client, &payload, None).await
 }
 
 /// Settle `thread_id` unless a run after `run` has started
 ///
 /// The command id derives from the run, so a retried settle for the same
 /// report is one command to T3
-pub(super) fn settle(
-    origin: &str,
+pub(super) async fn settle(
+    client: &T3Client,
     thread_id: &str,
     run: &str,
-    token: &str,
 ) -> Result<(), ApiFailure> {
     let command_id = deterministic_id("homebased-t3-settle", thread_id, run);
     let payload = json!({
@@ -996,18 +996,17 @@ pub(super) fn settle(
         "threadId": thread_id,
         "expectedLatestRunId": run,
     });
-    dispatch(origin, token, &payload, None)
+    dispatch(client, &payload, None).await
 }
 
 /// End `run` of `thread_id`
 ///
 /// The command id derives from the run, so a retry is one command to T3
-pub(super) fn interrupt(
-    origin: &str,
+pub(super) async fn interrupt(
+    client: &T3Client,
     thread_id: &str,
     run: &str,
     reason: &str,
-    token: &str,
 ) -> Result<(), ApiFailure> {
     let payload = json!({
         "type": "run.interrupt",
@@ -1016,19 +1015,18 @@ pub(super) fn interrupt(
         "runId": run,
         "reason": reason,
     });
-    dispatch(origin, token, &payload, None)
+    dispatch(client, &payload, None).await
 }
 
 /// Stop `thread_id` as its Stop button does, delegated tasks included
 ///
 /// `key` names the state stopped, such as the active run, so a retry is one
 /// command while a stop after a later run is another
-pub(super) fn stop(
-    origin: &str,
+pub(super) async fn stop(
+    client: &T3Client,
     thread_id: &str,
     key: &str,
     reason: &str,
-    token: &str,
 ) -> Result<(), ApiFailure> {
     let payload = json!({
         "type": "thread.stop",
@@ -1037,16 +1035,15 @@ pub(super) fn stop(
         "reason": reason,
         "stopDelegatedTasks": true,
     });
-    dispatch(origin, token, &payload, None)
+    dispatch(client, &payload, None).await
 }
 
 /// Answer the pending question `request` of `thread_id`
-pub(super) fn respond(
-    origin: &str,
+pub(super) async fn respond(
+    client: &T3Client,
     thread_id: &str,
     request: &str,
     answers: &Value,
-    token: &str,
 ) -> Result<(), ApiFailure> {
     let payload = json!({
         "type": "runtime-request.respond",
@@ -1055,7 +1052,7 @@ pub(super) fn respond(
         "requestId": request,
         "answers": answers,
     });
-    dispatch(origin, token, &payload, None)
+    dispatch(client, &payload, None).await
 }
 
 /// Every request a person must answer in any thread, oldest first
@@ -1098,20 +1095,15 @@ pub(super) fn pending_requests(path: &Path) -> Result<Vec<super::PendingRequest>
     })
 }
 
-pub(super) fn dispatch(
-    origin: &str,
-    token: &str,
+pub(super) async fn dispatch(
+    client: &T3Client,
     payload: &Value,
     before_send: Option<&crate::callback::send_check::SendCheck>,
 ) -> Result<(), ApiFailure> {
-    match rpc::call_checked(
-        origin,
-        token,
-        DISPATCH_METHOD,
-        payload,
-        RPC_TIMEOUT,
-        before_send,
-    ) {
+    match client
+        .call_rpc_checked(DISPATCH_METHOD, payload, RPC_TIMEOUT, before_send)
+        .await
+    {
         Ok(Exit::Success(_)) => Ok(()),
         // only T3's typed refusal proves it did not take the message
         Ok(Exit::Failure(cause)) => match dispatch_failure(&cause) {
@@ -1151,7 +1143,7 @@ pub(super) fn is_archived(state: &Path, thread_id: &str) -> bool {
 }
 
 /// Check the dispatch contract with an unknown thread, which starts no turn
-pub(super) fn probe_api(origin: &str, token: &str, checks: &mut Vec<ProbeCheck>) -> ProbeStatus {
+pub(super) async fn probe_api(client: &T3Client, checks: &mut Vec<ProbeCheck>) -> ProbeStatus {
     let payload = dispatch_payload(
         &Uuid::now_v7().to_string(),
         &Uuid::now_v7().to_string(),
@@ -1159,7 +1151,10 @@ pub(super) fn probe_api(origin: &str, token: &str, checks: &mut Vec<ProbeCheck>)
         "homebased compatibility probe",
         TurnStart::Auto,
     );
-    let failure = match rpc::call(origin, token, DISPATCH_METHOD, &payload, RPC_TIMEOUT) {
+    let failure = match client
+        .call_rpc(DISPATCH_METHOD, &payload, RPC_TIMEOUT)
+        .await
+    {
         Ok(Exit::Failure(cause)) => dispatch_failure(&cause),
         Ok(Exit::Success(_)) => {
             ApiFailure::Changed("message dispatch accepted an unknown thread".into())

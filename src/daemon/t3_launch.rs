@@ -39,7 +39,7 @@ use crate::machine::{MachineId, MachineName};
 use crate::t3::{
     AddedProject, CLONE_TIMEOUT, FETCH_TIMEOUT, LaunchError, LaunchSpec, LaunchedThread,
     ProjectSpec, ProviderInstance, T3Env, T3Project, Workspace, add_project, launch_thread,
-    launch_thread_id, names_repository, projects, providers,
+    launch_thread_id, names_repository, projects, providers_async,
 };
 use crate::thread_ref::Caller;
 
@@ -499,9 +499,10 @@ async fn launch_here(machine: MachineId, launch: LaunchSpec) -> Result<LaunchedT
 /// Projects and enabled provider instances of T3 on this machine
 ///
 /// Providers are `None` when T3 cannot say within [`PROVIDERS_BUDGET`]; the
-/// discovery left running then finishes, and revokes its token, on its own
+/// lookup runs asynchronously over the daemon's shared T3 client
 async fn projects_here() -> Result<(Vec<T3Project>, Option<Vec<ProviderInstance>>), AppError> {
-    let discovery = tokio::task::spawn_blocking(|| providers(&T3Env::from_env()));
+    let env = T3Env::from_env();
+    let discovery = tokio::spawn(async move { providers_async(&env).await });
     let projects = tokio::task::spawn_blocking(|| projects(&T3Env::from_env()))
         .await
         .map_err(|error| AppError::Internal {

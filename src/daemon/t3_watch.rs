@@ -1,6 +1,7 @@
 //! Watch the local T3 Code API contract after runtime metadata changes
 
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use crate::notify::{Notice, NoticePriority, Notifier};
-use crate::t3::{ProbeReport, ProbeStatus, T3Env, probe};
+use crate::t3::{ProbeReport, ProbeStatus, T3Env, install_daemon_client, probe_async};
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 // a new server can still be starting when its runtime file appears
@@ -86,74 +87,80 @@ impl WatchState {
 
 /// Probe a changed T3 runtime and alert once for each incompatible API
 /// fingerprint that two consecutive probes report
-pub(crate) async fn run(notifier: Option<Arc<Notifier>>, machine_name: String) {
+///
+/// Installs the daemon-scoped [`crate::t3::T3Client`] synchronously before the
+/// returned future is first polled so every daemon task shares one cached
+/// bearer session and persistent WebSocket; aborting this task on daemon
+/// shutdown drops the guard, closing the socket and revoking the session once
+pub(crate) fn run(
+    notifier: Option<Arc<Notifier>>,
+    machine_name: String,
+) -> impl Future<Output = ()> + Send {
     let env = T3Env::from_env();
-    let runtime = env.home.join(".t3/userdata/server-runtime.json");
-    let mut state = WatchState::default();
-    let mut interval = tokio::time::interval(PROBE_INTERVAL);
-    loop {
-        interval.tick().await;
-        let path = runtime.clone();
-        let content = match tokio::task::spawn_blocking(move || read_runtime(path)).await {
-            Ok(Ok(content)) => content,
-            Ok(Err(error)) => {
-                warn!("read T3 runtime metadata: {error}");
+    let client_guard = install_daemon_client(&env);
+    async move {
+        let client_guard = client_guard;
+        let runtime = env.home.join(".t3/userdata/server-runtime.json");
+        let mut state = WatchState::default();
+        let mut interval = tokio::time::interval(PROBE_INTERVAL);
+        loop {
+            interval.tick().await;
+            let path = runtime.clone();
+            let content = match tokio::task::spawn_blocking(move || read_runtime(path)).await {
+                Ok(Ok(content)) => content,
+                Ok(Err(error)) => {
+                    warn!("read T3 runtime metadata: {error}");
+                    continue;
+                }
+                Err(error) => {
+                    warn!("read T3 runtime metadata join: {error}");
+                    continue;
+                }
+            };
+            if !state.probe_due(content) {
                 continue;
             }
-            Err(error) => {
-                warn!("read T3 runtime metadata join: {error}");
+            // rotate out any cached session tied to an older T3 PID/origin right away
+            client_guard.client().invalidate_if_runtime_changed().await;
+            let report = probe_async(&env).await;
+            state.probe_finished(report.status);
+            let failures = report
+                .checks
+                .iter()
+                .filter(|check| !check.ok)
+                .map(|check| format!("{}: {}", check.name, check.detail))
+                .collect::<Vec<_>>()
+                .join("; ");
+            match report.status {
+                ProbeStatus::Compatible => info!(
+                    protocol = report.orchestration_protocol,
+                    "T3 Code API compatible"
+                ),
+                ProbeStatus::Changed => warn!("T3 Code API changed: {failures}"),
+                ProbeStatus::Unavailable => warn!("T3 Code API probe incomplete: {failures}"),
+                ProbeStatus::NotInstalled | ProbeStatus::NotRunning => {
+                    debug!(status = ?report.status, "T3 Code API probe skipped: {failures}");
+                }
+            }
+            let Some(notifier) = notifier.clone() else {
                 continue;
-            }
-        };
-        if !state.probe_due(content) {
-            continue;
-        }
-        let probe_env = env.clone();
-        let report = match tokio::task::spawn_blocking(move || probe(&probe_env)).await {
-            Ok(report) => report,
-            Err(error) => {
-                state.last_runtime = None;
-                warn!("T3 API probe join: {error}");
+            };
+            let Some(fingerprint) = state.new_alert(&report) else {
                 continue;
+            };
+            let notice = Notice {
+                title: format!("T3 Code API changed on {machine_name}"),
+                message: format!(
+                    "{fingerprint}. Homebased cannot wake T3 Code threads until it is updated. Run homebased t3 check."
+                ),
+                tags: vec!["warning".into()],
+                priority: NoticePriority::High,
+            };
+            match tokio::task::spawn_blocking(move || notifier.send(&notice)).await {
+                Ok(Ok(())) => state.alert_sent(fingerprint),
+                Ok(Err(error)) => warn!("T3 API change push failed: {error}"),
+                Err(error) => warn!("T3 API change push join: {error}"),
             }
-        };
-        state.probe_finished(report.status);
-        let failures = report
-            .checks
-            .iter()
-            .filter(|check| !check.ok)
-            .map(|check| format!("{}: {}", check.name, check.detail))
-            .collect::<Vec<_>>()
-            .join("; ");
-        match report.status {
-            ProbeStatus::Compatible => info!(
-                protocol = report.orchestration_protocol,
-                "T3 Code API compatible"
-            ),
-            ProbeStatus::Changed => warn!("T3 Code API changed: {failures}"),
-            ProbeStatus::Unavailable => warn!("T3 Code API probe incomplete: {failures}"),
-            ProbeStatus::NotInstalled | ProbeStatus::NotRunning => {
-                debug!(status = ?report.status, "T3 Code API probe skipped: {failures}");
-            }
-        }
-        let Some(notifier) = notifier.clone() else {
-            continue;
-        };
-        let Some(fingerprint) = state.new_alert(&report) else {
-            continue;
-        };
-        let notice = Notice {
-            title: format!("T3 Code API changed on {machine_name}"),
-            message: format!(
-                "{fingerprint}. Homebased cannot wake T3 Code threads until it is updated. Run homebased t3 check."
-            ),
-            tags: vec!["warning".into()],
-            priority: NoticePriority::High,
-        };
-        match tokio::task::spawn_blocking(move || notifier.send(&notice)).await {
-            Ok(Ok(())) => state.alert_sent(fingerprint),
-            Ok(Err(error)) => warn!("T3 API change push failed: {error}"),
-            Err(error) => warn!("T3 API change push join: {error}"),
         }
     }
 }

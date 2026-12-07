@@ -44,12 +44,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::git::{BaseProblem, CLONE_TIMEOUT, Git, RepoKey, RepoSelector};
-use super::rpc::{self, Exit};
-use super::{
-    ApiFailure, IssueError, T3Cli, T3Env, connect, deterministic_id, state_connection, state_path,
+use super::client::{
+    IssueError, T3Cli, T3Client, load_runtime, with_client_async, with_client_blocking,
 };
-use crate::http::{self, HttpMethod, HttpRequest};
+use super::git::{BaseProblem, CLONE_TIMEOUT, Git, RepoKey, RepoSelector};
+use super::rpc::Exit;
+use super::{ApiFailure, T3Env, deterministic_id, state_connection, state_path};
 
 const LAUNCH_METHOD: &str = "orchestration.launchThread";
 const LAUNCH_ERROR: &str = "OrchestrationV2ThreadLaunchError";
@@ -578,10 +578,21 @@ pub fn projects(env: &T3Env) -> Result<Vec<T3Project>, LaunchError> {
 /// Enabled provider instances of the running T3 on this machine, by id, or
 /// `None` when T3 is not running or cannot say
 pub fn providers(env: &T3Env) -> Option<Vec<ProviderInstance>> {
-    let server = connect(&env.userdata()).ok()?;
-    let cli = T3Cli::resolve(env, server.pid).ok()?;
-    let token = cli.issue_token().ok()?;
-    enabled_providers(&server.origin, &token.value)
+    with_client_blocking(
+        env,
+        |client| async move { enabled_providers(&client).await },
+    )
+    .ok()
+    .flatten()
+}
+
+/// Async version of [`providers`] for daemon handlers
+pub(crate) async fn providers_async(env: &T3Env) -> Option<Vec<ProviderInstance>> {
+    with_client_async(
+        env,
+        |client| async move { enabled_providers(&client).await },
+    )
+    .await
 }
 
 /// Add a directory on this machine as a T3 project, then apply the spec's icon
@@ -606,7 +617,7 @@ pub fn add_project(env: &T3Env, spec: &ProjectSpec) -> Result<AddedProject, Laun
     };
     if let Some(project) = at_root(projects(env)?) {
         if let Some(change) = &spec.icon {
-            set_icon(env, &project.id, change)?;
+            set_icon_blocking(env, &project.id, change)?;
         }
         return Ok(AddedProject {
             project,
@@ -620,25 +631,30 @@ pub fn add_project(env: &T3Env, spec: &ProjectSpec) -> Result<AddedProject, Laun
         )));
     }
 
-    let server = connect(&env.userdata())?;
-    let cli = T3Cli::resolve(env, server.pid).map_err(LaunchError::Unavailable)?;
-    let root_arg = root.to_string_lossy();
+    let root_arg = root.to_string_lossy().into_owned();
     // `--title=` and `--` keep a title or root that starts with a dash from
     // reading as a flag
     let title_arg = spec
         .title
         .as_deref()
         .map(|title| format!("--title={}", title.trim()));
-    let mut args = vec!["project", "add"];
-    args.extend(title_arg.as_deref());
-    args.extend(["--", &root_arg]);
-    let output = cli
-        .run("t3 project add", &args)
-        .map_err(LaunchError::Unavailable)?;
+    let env_for_add = env.clone();
+    let root_display = root.display().to_string();
+    let output = with_client_blocking(env, move |client| async move {
+        client.check_server().await.map_err(LaunchError::from)?;
+        let runtime = load_runtime(&env_for_add.userdata()).map_err(LaunchError::Unavailable)?;
+        let cli = T3Cli::resolve(&env_for_add, runtime.pid).map_err(LaunchError::Unavailable)?;
+        let mut args = vec!["project", "add"];
+        args.extend(title_arg.as_deref());
+        args.extend(["--", &root_arg]);
+        cli.run_async("t3 project add", &args)
+            .await
+            .map_err(LaunchError::Unavailable)
+    })
+    .map_err(LaunchError::Unavailable)??;
     if !output.success {
         return Err(LaunchError::Refused(format!(
-            "t3 project add failed for {}; run it on that machine to see why",
-            root.display()
+            "t3 project add failed for {root_display}; run it on that machine to see why"
         )));
     }
 
@@ -649,7 +665,7 @@ pub fn add_project(env: &T3Env, spec: &ProjectSpec) -> Result<AddedProject, Laun
         ))
     })?;
     if let Some(change) = &spec.icon {
-        set_icon(env, &project.id, change)?;
+        set_icon_blocking(env, &project.id, change)?;
     }
     Ok(AddedProject {
         project,
@@ -657,14 +673,26 @@ pub fn add_project(env: &T3Env, spec: &ProjectSpec) -> Result<AddedProject, Laun
     })
 }
 
-/// Set or clear a project's icon through `POST /api/projects/mutate`, the route
-/// T3's web client uses, since the `t3` CLI has no icon command. The bearer
-/// token is revoked on return
-fn set_icon(env: &T3Env, project_id: &str, change: &IconChange) -> Result<(), LaunchError> {
-    let server = connect(&env.userdata())?;
-    let cli = T3Cli::resolve(env, server.pid).map_err(LaunchError::Unavailable)?;
-    let token = cli.issue_token()?;
+fn set_icon_blocking(
+    env: &T3Env,
+    project_id: &str,
+    change: &IconChange,
+) -> Result<(), LaunchError> {
+    let project_id = project_id.to_owned();
+    let change = change.clone();
+    with_client_blocking(env, move |client| async move {
+        set_icon(&client, &project_id, &change).await
+    })
+    .map_err(LaunchError::Unavailable)?
+}
 
+/// Set or clear a project's icon through `POST /api/projects/mutate`, the route
+/// T3's web client uses, since the `t3` CLI has no icon command
+async fn set_icon(
+    client: &T3Client,
+    project_id: &str,
+    change: &IconChange,
+) -> Result<(), LaunchError> {
     // `null` clears the icon; T3 leaves an absent field unchanged
     let icon = match change {
         IconChange::Set(icon) => json!(icon),
@@ -676,14 +704,10 @@ fn set_icon(env: &T3Env, project_id: &str, change: &IconChange) -> Result<(), La
         "projectId": project_id,
         "projectIcon": icon,
     });
-    let response = http::send_direct(&HttpRequest {
-        method: HttpMethod::Post,
-        url: &format!("{}{PROJECT_MUTATE_PATH}", server.origin),
-        bearer: Some(&token.value),
-        json_body: Some(&update),
-        timeout: PROJECT_UPDATE_TIMEOUT,
-    })
-    .map_err(LaunchError::Unavailable)?;
+    let response = client
+        .post_json_authed(PROJECT_MUTATE_PATH, &update, PROJECT_UPDATE_TIMEOUT)
+        .await
+        .map_err(LaunchError::from)?;
 
     match response.status {
         200..=299 => Ok(()),
@@ -712,91 +736,81 @@ fn set_icon(env: &T3Env, project_id: &str, change: &IconChange) -> Result<(), La
 /// Launch a thread in T3 on this machine
 ///
 /// Project and model resolve from disk before T3 is contacted, so a request
-/// that cannot launch issues no token. The bearer token is revoked on return
+/// that cannot launch issues no token
 pub fn launch_thread(env: &T3Env, spec: &LaunchSpec) -> Result<LaunchedThread, LaunchError> {
     spec.validate().map_err(LaunchError::Refused)?;
     let (projects, project) = resolve_project(env, spec)?;
-    let project = &project;
     // a retry after a lost reply returns the thread already launched, even
     // when its base has gone since
     if !launched_before(env, spec.request_id) {
-        check_workspace(env, spec, project)?;
+        check_workspace(env, spec, &project)?;
     }
-    let model = model_selection(spec, project)?;
+    let model = model_selection(spec, &project)?;
 
     let userdata = env.userdata();
-    let server = connect(&userdata)?;
-    let cli = T3Cli::resolve(env, server.pid).map_err(LaunchError::Unavailable)?;
-    let token = cli.issue_token()?;
-
     let ids = LaunchIds::new(spec.request_id);
-    let payload = launch_payload(spec, project, &model, &ids, &env.home);
-    let reply = match rpc::call(
-        &server.origin,
-        &token.value,
-        LAUNCH_METHOD,
-        &payload,
-        LAUNCH_TIMEOUT,
-    ) {
-        Ok(Exit::Success(value)) => value,
-        Ok(Exit::Failure(cause)) => {
-            return Err(with_providers(
-                launch_failure(&cause),
-                &server.origin,
-                &token.value,
-            ));
-        }
-        Err(error) if error.sent => return Err(LaunchError::Uncertain(error.failure.detail())),
-        Err(error) => return Err(error.failure.into()),
-    };
-
-    // the thread id is ours, so a reply for another thread is a changed contract
-    if reply.get("threadId").and_then(Value::as_str) != Some(ids.thread.as_str()) {
-        return Err(LaunchError::Changed(
-            "thread launch replied for another thread".into(),
-        ));
-    }
+    let payload = launch_payload(spec, &project, &model, &ids, &env.home);
     let environment = super::read_environment_id(&userdata);
 
-    // a retry with the same request id returns the first launch, whose project
-    // and model may differ from this request's, so report what T3 holds
-    let launched = reply.pointer("/projection/thread");
-    let project = launched
-        .and_then(|thread| thread.get("projectId"))
-        .and_then(Value::as_str)
-        .and_then(|id| projects.iter().find(|project| project.id == id))
-        .unwrap_or(project);
-    let model = launched
-        .and_then(|thread| thread.get("modelSelection"))
-        .filter(|selection| is_model_selection(selection))
-        .cloned()
-        .unwrap_or(model);
-    // instance ids are user-named, such as `claudeGmail`, so only the driver
-    // says which agent runs the thread
-    let driver = model
-        .get("instanceId")
-        .and_then(Value::as_str)
-        .and_then(|instance| {
-            enabled_providers(&server.origin, &token.value)?
-                .into_iter()
-                .find(|provider| provider.id == instance)
-        })
-        .map(|provider| provider.driver);
+    with_client_blocking(env, move |client| async move {
+        let reply = match client
+            .call_rpc(LAUNCH_METHOD, &payload, LAUNCH_TIMEOUT)
+            .await
+        {
+            Ok(Exit::Success(value)) => value,
+            Ok(Exit::Failure(cause)) => {
+                return Err(with_providers(launch_failure(&cause), &client).await);
+            }
+            Err(error) if error.sent => return Err(LaunchError::Uncertain(error.failure.detail())),
+            Err(error) => return Err(error.failure.into()),
+        };
 
-    Ok(LaunchedThread {
-        link: environment
-            .map(|environment| format!("t3code://threads/{environment}/{}", ids.thread)),
-        thread_id: ids.thread,
-        project_id: project.id.clone(),
-        project_title: project.title.clone(),
-        workspace_root: project.workspace_root.clone(),
-        model,
-        driver,
-        resumed: reply
-            .get("resumed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        // the thread id is ours, so a reply for another thread is a changed contract
+        if reply.get("threadId").and_then(Value::as_str) != Some(ids.thread.as_str()) {
+            return Err(LaunchError::Changed(
+                "thread launch replied for another thread".into(),
+            ));
+        }
+
+        // a retry with the same request id returns the first launch, whose project
+        // and model may differ from this request's, so report what T3 holds
+        let launched = reply.pointer("/projection/thread");
+        let project = launched
+            .and_then(|thread| thread.get("projectId"))
+            .and_then(Value::as_str)
+            .and_then(|id| projects.iter().find(|project| project.id == id))
+            .unwrap_or(&project);
+        let model = launched
+            .and_then(|thread| thread.get("modelSelection"))
+            .filter(|selection| is_model_selection(selection))
+            .cloned()
+            .unwrap_or(model);
+        // instance ids are user-named, such as `claudeGmail`, so only the driver
+        // says which agent runs the thread
+        let driver = match model.get("instanceId").and_then(Value::as_str) {
+            Some(instance) => enabled_providers(&client)
+                .await
+                .and_then(|list| list.into_iter().find(|provider| provider.id == instance))
+                .map(|provider| provider.driver),
+            None => None,
+        };
+
+        Ok(LaunchedThread {
+            link: environment
+                .map(|environment| format!("t3code://threads/{environment}/{}", ids.thread)),
+            thread_id: ids.thread,
+            project_id: project.id.clone(),
+            project_title: project.title.clone(),
+            workspace_root: project.workspace_root.clone(),
+            model,
+            driver,
+            resumed: reply
+                .get("resumed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
     })
+    .map_err(LaunchError::Unavailable)?
 }
 
 /// T3 thread id a launch with request id `request` makes, known before it runs
@@ -1242,11 +1256,11 @@ fn model_selection(spec: &LaunchSpec, project: &T3Project) -> Result<Value, Laun
 
 /// A refusal with the enabled provider instances added, since the usual cause
 /// is a `--provider` that is disabled there; any other error as it was
-fn with_providers(error: LaunchError, origin: &str, token: &str) -> LaunchError {
+async fn with_providers(error: LaunchError, client: &T3Client) -> LaunchError {
     let LaunchError::Refused(detail) = error else {
         return error;
     };
-    let Some(providers) = enabled_providers(origin, token) else {
+    let Some(providers) = enabled_providers(client).await else {
         return LaunchError::Refused(detail);
     };
     let enabled = providers
@@ -1261,9 +1275,10 @@ fn with_providers(error: LaunchError, origin: &str, token: &str) -> LaunchError 
 
 /// Enabled instances from `server.getConfig`, or `None` when the call fails
 /// or its answer has no provider list
-fn enabled_providers(origin: &str, token: &str) -> Option<Vec<ProviderInstance>> {
-    let Ok(Exit::Success(config)) =
-        rpc::call(origin, token, CONFIG_METHOD, &json!({}), CONFIG_TIMEOUT)
+async fn enabled_providers(client: &T3Client) -> Option<Vec<ProviderInstance>> {
+    let Ok(Exit::Success(config)) = client
+        .call_rpc(CONFIG_METHOD, &json!({}), CONFIG_TIMEOUT)
+        .await
     else {
         return None;
     };
@@ -1485,9 +1500,10 @@ mod tests {
             Some(format!("t3code://threads/env-1/{thread}").as_str())
         );
         let requests = server.requests();
-        assert_eq!(requests.len(), 8);
+        // each one-shot launch shares one ticket and WebSocket for launchThread + getConfig
+        assert_eq!(requests.len(), 6, "{requests:?}");
         let rpc: Value = serde_json::from_str(&requests[1].body).unwrap();
-        let retried: Value = serde_json::from_str(&requests[5].body).unwrap();
+        let retried: Value = serde_json::from_str(&requests[4].body).unwrap();
         assert_eq!(rpc["tag"], "orchestration.launchThread");
         assert_eq!(rpc["payload"]["commandId"], retried["payload"]["commandId"]);
         assert_eq!(rpc["payload"]["threadId"], retried["payload"]["threadId"]);
@@ -1634,7 +1650,8 @@ mod tests {
             .map(|provider| (provider.id.as_str(), provider.display_name.as_deref()))
             .collect();
         assert_eq!(ids, [("claude", Some("Claude")), ("codex", None)]);
-        let config_request: Value = serde_json::from_str(&server.requests()[3].body).unwrap();
+        // refusal + getConfig share the launch WebSocket, then providers() opens its own
+        let config_request: Value = serde_json::from_str(&server.requests()[2].body).unwrap();
         assert_eq!(config_request["tag"], "server.getConfig");
         // the refusal's lookup reuses the launch session, then each session is revoked
         assert_eq!(fixture.revocations(), ["fake-session", "fake-session"]);

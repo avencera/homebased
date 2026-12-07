@@ -20,6 +20,7 @@ use std::path::Path;
 use rusqlite::params;
 use serde_json::json;
 
+use super::client::T3Client;
 use super::state::with_db;
 use super::v2::dispatch;
 use super::{ApiFailure, deterministic_id};
@@ -90,7 +91,7 @@ pub(super) fn leftover(state: &Path) -> Result<Vec<LeftoverHold>, String> {
 }
 
 /// End a placeholder run, so whatever queued behind it runs
-pub(super) fn end(origin: &str, token: &str, hold: &LeftoverHold) -> Result<(), ApiFailure> {
+pub(super) async fn end(client: &T3Client, hold: &LeftoverHold) -> Result<(), ApiFailure> {
     // no `holdQueue`: that is the Stop button, and it would keep the queue from running
     let payload = json!({
         "type": "run.interrupt",
@@ -99,7 +100,7 @@ pub(super) fn end(origin: &str, token: &str, hold: &LeftoverHold) -> Result<(), 
         "runId": hold.run,
         "reason": "homebased hold ended",
     });
-    dispatch(origin, token, &payload, None)
+    dispatch(client, &payload, None).await
 }
 
 #[cfg(test)]
