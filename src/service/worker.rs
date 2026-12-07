@@ -285,7 +285,13 @@ async fn supervise(
                 // the leader is gone, but what it started may still hold the port
                 runner::cleanup_process_group(pgid).await;
                 if let ReadinessPhase::ObservedPendingPersist { at } = readiness
-                    && record_ready(store, service.id, at).await
+                    && retry_persist_ready_on_exit(
+                        at,
+                        |at| record_ready(store, service.id, at),
+                        READY_EXIT_RETRY_INITIAL,
+                        READY_EXIT_RETRY_ATTEMPTS,
+                    )
+                    .await
                 {
                     return ending(ServiceEnd::Exited, exit, None);
                 }
@@ -430,6 +436,36 @@ where
             }
         }
     }
+}
+
+/// Initial backoff for retrying `ready_at` persistence when a ready service exits
+const READY_EXIT_RETRY_INITIAL: Duration = Duration::from_millis(50);
+
+/// Maximum attempts to persist an observed `ready_at` before recording child exit
+const READY_EXIT_RETRY_ATTEMPTS: usize = 6;
+
+/// Retry persisting an already-observed `ready_at` timestamp when the child
+/// exits before SQLite confirmed readiness
+async fn retry_persist_ready_on_exit<PersistFn, PersistFut>(
+    at: DateTime<Utc>,
+    mut persist: PersistFn,
+    mut delay: Duration,
+    max_attempts: usize,
+) -> bool
+where
+    PersistFn: FnMut(DateTime<Utc>) -> PersistFut,
+    PersistFut: Future<Output = bool>,
+{
+    for attempt in 0..max_attempts {
+        if persist(at).await {
+            return true;
+        }
+        if attempt + 1 < max_attempts {
+            time::sleep(delay).await;
+            delay = delay.saturating_mul(2);
+        }
+    }
+    false
 }
 
 async fn sleep_deadline(deadline: Option<Instant>) {
@@ -633,17 +669,19 @@ impl LineScan {
                             match &mut self.partial {
                                 PartialLine::Buffering(pending) => {
                                     let matched = if pending.is_empty() {
-                                        let capped =
-                                            &segment[..segment.len().min(self.max_partial_bytes)];
-                                        line_matches(pattern, capped)
-                                    } else {
-                                        let room =
-                                            self.max_partial_bytes.saturating_sub(pending.len());
-                                        pending
-                                            .extend_from_slice(&segment[..segment.len().min(room)]);
+                                        // never match a truncated prefix as a complete line
+                                        segment.len() <= self.max_partial_bytes
+                                            && line_matches(pattern, segment)
+                                    } else if pending.len().saturating_add(segment.len())
+                                        <= self.max_partial_bytes
+                                    {
+                                        pending.extend_from_slice(segment);
                                         let matched = line_matches(pattern, pending);
                                         pending.clear();
                                         matched
+                                    } else {
+                                        pending.clear();
+                                        false
                                     };
                                     if matched {
                                         self.offset += cursor as u64;
@@ -665,17 +703,9 @@ impl LineScan {
                                     {
                                         pending.extend_from_slice(segment);
                                     } else {
-                                        // match the bounded prefix once before dropping the rest
-                                        // of an oversized unterminated line
-                                        let room =
-                                            self.max_partial_bytes.saturating_sub(pending.len());
-                                        pending.extend_from_slice(&segment[..room]);
-                                        let matched = line_matches(pattern, pending);
+                                        // drop oversized unterminated lines without matching
+                                        // a truncated prefix as a complete line
                                         self.partial = PartialLine::DiscardingUntilNewline;
-                                        if matched {
-                                            self.offset += cursor as u64;
-                                            return Ok(true);
-                                        }
                                     }
                                 }
                                 PartialLine::DiscardingUntilNewline => {}
@@ -892,5 +922,38 @@ mod tests {
         let mut prompt_scan = LineScan::new(prompt_path.clone(), Regex::new(r"^Ready >$").ok());
         append(&prompt_path, "Ready >").unwrap();
         assert!(prompt_scan.matched().unwrap());
+
+        // oversized line whose prefix matches `^x+$` but continues with non-x text must NOT false-match
+        let anchored_path = dir.path().join("anchored.log");
+        let mut anchored_scan =
+            LineScan::with_limits(anchored_path.clone(), Regex::new(r"^x+$").ok(), 64, 128);
+        let mut oversized_with_tail = "x".repeat(200);
+        oversized_with_tail.push_str(" FAIL\n");
+        append(&anchored_path, &oversized_with_tail).unwrap();
+        assert!(
+            !anchored_scan.matched().unwrap(),
+            "truncated prefix of an oversized line must not match anchored regex"
+        );
+        append(&anchored_path, "xxxx\n").unwrap();
+        assert!(anchored_scan.matched().unwrap());
+    }
+
+    #[tokio::test]
+    async fn retry_persist_ready_on_exit_retries_transient_failures() {
+        let observed_at = Utc::now();
+        let mut attempts = 0_usize;
+        let ok = retry_persist_ready_on_exit(
+            observed_at,
+            |at| {
+                assert_eq!(at, observed_at);
+                attempts += 1;
+                async move { attempts >= 3 }
+            },
+            Duration::from_millis(1),
+            5,
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(attempts, 3);
     }
 }

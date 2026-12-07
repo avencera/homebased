@@ -170,15 +170,110 @@ pub fn signal_cancel_worker(result: &store::CancelResult) -> SignalWorkerOutcome
     }
 }
 
+/// Verify `pid` is running the `homebased` binary (matching the expected
+/// executable path or binary file name `homebased`)
+fn is_homebased_executable(pid: Pid) -> bool {
+    let Some(actual) = worker_executable_path(pid) else {
+        return false;
+    };
+    if actual.file_name() == Some(std::ffi::OsStr::new("homebased")) {
+        return true;
+    }
+    let Ok(expected) = task_run_executable() else {
+        return false;
+    };
+    if actual == expected {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(&actual),
+        std::fs::canonicalize(&expected),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn worker_executable_path(pid: Pid) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let bytes = path.as_os_str().as_bytes();
+    Some(match bytes.strip_suffix(b" (deleted)") {
+        Some(original) => std::path::Path::new(std::ffi::OsStr::from_bytes(original)).to_path_buf(),
+        None => path,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn worker_executable_path(pid: Pid) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let size = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: kernel writes at most `size` bytes into the initialized buffer
+    let length = unsafe { libc::proc_pidpath(pid.as_raw(), buffer.as_mut_ptr().cast(), size) };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    buffer.truncate(length);
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        buffer,
+    )))
+}
+
+fn is_verified_task_worker(pid: Pid, id: TaskId) -> bool {
+    is_homebased_executable(pid) && cleanup::is_task_worker(pid, id)
+}
+
+#[cfg(target_os = "linux")]
+fn is_verified_service_worker(pid: Pid, id: crate::service::ServiceId) -> bool {
+    if !is_homebased_executable(pid) {
+        return false;
+    }
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    if raw.is_empty() {
+        return false;
+    }
+    let args: Vec<&[u8]> = raw
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    let id_bytes = id.to_string().into_bytes();
+    let has_subcommand = args.contains(&&b"service-run"[..]);
+    let has_id = args
+        .windows(2)
+        .any(|pair| pair[0] == b"--id" && pair[1] == id_bytes.as_slice());
+    has_subcommand && has_id
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_verified_service_worker(pid: Pid, _id: crate::service::ServiceId) -> bool {
+    is_homebased_executable(pid)
+}
+
 /// Send `SIGTERM` to `raw_pid` only if the kernel confirms it is the live
-/// `task-run` worker for `id`
+/// `homebased service-run` worker for `id`
+#[must_use]
+pub(crate) fn signal_service_worker(
+    id: crate::service::ServiceId,
+    raw_pid: i32,
+) -> SignalWorkerOutcome {
+    signal_verified_worker(raw_pid, |pid| is_verified_service_worker(pid, id))
+}
+
+/// Send `SIGTERM` to `raw_pid` only if the kernel confirms it is the live
+/// `homebased task-run` worker for `id`
 ///
 /// On Linux the process is pinned with `pidfd_open` before verifying its
-/// identity and argv and signalled through `pidfd_send_signal`, preventing a
-/// PID-reuse race between verification and signaling. Elsewhere, process
-/// identity is verified before and after checking argv
+/// identity, executable, and argv and signalled through `pidfd_send_signal`,
+/// preventing a PID-reuse race between verification and signaling. Elsewhere,
+/// process identity is verified before and after checking executable and argv
 #[must_use]
 pub fn signal_task_worker(id: TaskId, raw_pid: i32) -> SignalWorkerOutcome {
+    signal_verified_worker(raw_pid, |pid| is_verified_task_worker(pid, id))
+}
+
+fn signal_verified_worker(raw_pid: i32, verify: impl Fn(Pid) -> bool) -> SignalWorkerOutcome {
     let pid = Pid::from_raw(raw_pid);
     if raw_pid <= 0 {
         return SignalWorkerOutcome::IdentityMismatch(pid);
@@ -186,7 +281,7 @@ pub fn signal_task_worker(id: TaskId, raw_pid: i32) -> SignalWorkerOutcome {
 
     #[cfg(target_os = "linux")]
     {
-        match pin_and_signal_task_worker_linux(id, pid) {
+        match pin_and_signal_worker_linux(pid, &verify) {
             Ok(outcome) => return outcome,
             // fall back to double-checked kill only when the kernel lacks pidfd syscalls
             Err(Errno::ENOSYS) => {}
@@ -194,11 +289,14 @@ pub fn signal_task_worker(id: TaskId, raw_pid: i32) -> SignalWorkerOutcome {
         }
     }
 
-    signal_task_worker_verified_kill(id, pid)
+    signal_worker_verified_kill(pid, &verify)
 }
 
 #[cfg(target_os = "linux")]
-fn pin_and_signal_task_worker_linux(id: TaskId, pid: Pid) -> Result<SignalWorkerOutcome, Errno> {
+fn pin_and_signal_worker_linux(
+    pid: Pid,
+    verify: &impl Fn(Pid) -> bool,
+) -> Result<SignalWorkerOutcome, Errno> {
     // SAFETY: pidfd_open takes a positive PID and flags and returns an O_CLOEXEC fd or -1
     let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0) };
     if raw_fd < 0 {
@@ -221,7 +319,7 @@ fn pin_and_signal_task_worker_linux(id: TaskId, pid: Pid) -> Result<SignalWorker
         }
         Err(_) => return Ok(SignalWorkerOutcome::IdentityMismatch(pid)),
     }
-    if !cleanup::is_task_worker(pid, id) {
+    if !verify(pid) {
         return Ok(SignalWorkerOutcome::IdentityMismatch(pid));
     }
 
@@ -248,7 +346,7 @@ fn pin_and_signal_task_worker_linux(id: TaskId, pid: Pid) -> Result<SignalWorker
     Ok(SignalWorkerOutcome::Signalled(pid))
 }
 
-fn signal_task_worker_verified_kill(id: TaskId, pid: Pid) -> SignalWorkerOutcome {
+fn signal_worker_verified_kill(pid: Pid, verify: &impl Fn(Pid) -> bool) -> SignalWorkerOutcome {
     let before = match cleanup::process_identity(pid) {
         Ok(identity) => identity,
         Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
@@ -256,7 +354,7 @@ fn signal_task_worker_verified_kill(id: TaskId, pid: Pid) -> SignalWorkerOutcome
         }
         Err(_) => return SignalWorkerOutcome::IdentityMismatch(pid),
     };
-    if !cleanup::is_task_worker(pid, id) {
+    if !verify(pid) {
         return SignalWorkerOutcome::IdentityMismatch(pid);
     }
     if cleanup::process_identity(pid).ok() != Some(before) {
@@ -1981,8 +2079,8 @@ mod tests {
         let _ = other_worker.kill().await;
         let _ = other_worker.wait().await;
 
-        // verified worker for target_id receives SIGTERM and exits
-        let mut verified = TokioCommand::new("/bin/sh")
+        // non-homebased executable spoofing `task-run --id <target_id>` must be rejected
+        let mut spoofed = TokioCommand::new("/bin/sh")
             .args([
                 "-c",
                 "read -r _",
@@ -1997,17 +2095,96 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let _verified_stdin = verified.stdin.take();
-        let verified_pid = i32::try_from(verified.id().unwrap()).unwrap();
+        let _spoofed_stdin = spoofed.stdin.take();
+        let spoofed_pid = i32::try_from(spoofed.id().unwrap()).unwrap();
         assert_eq!(
-            super::signal_task_worker(target_id, verified_pid),
+            super::signal_task_worker(target_id, spoofed_pid),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(spoofed_pid))
+        );
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            spoofed.try_wait().unwrap().is_none(),
+            "non-homebased executable spoofing task-run args must not be signalled"
+        );
+        let _ = spoofed.kill().await;
+        let _ = spoofed.wait().await;
+
+        // verified real `homebased task-run` worker for target_id receives SIGTERM and exits
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let paths = home.prepare_task(target_id).unwrap();
+        let store = Store::open(&home.db_path()).unwrap();
+        let row = store::new_queued_task(crate::store::NewTask {
+            id: target_id,
+            name: crate::domain::TaskName::parse("verified worker signal").unwrap(),
+            thread: crate::domain::ThreadId(uuid::Uuid::now_v7()),
+            workload: crate::domain::Workload::Task(crate::domain::TaskWorkload {
+                command: crate::invocation::CommandLine::try_from_argv(vec![
+                    "/bin/sleep".into(),
+                    "30".into(),
+                ])
+                .unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd: "/tmp".into(),
+            timeout: Duration::from_secs(30),
+            env: crate::domain::TaskEnv {
+                path: "/bin".into(),
+                home: "/tmp".into(),
+            },
+            binary: "/bin/sleep".into(),
+        });
+        store.insert_task(&row).unwrap();
+        let lock = home::flock_exclusive(&paths.runner_lock, LockMode::Blocking).unwrap();
+        let exe = crate::test_support::homebased_binary();
+        let verified_pid = i32::try_from(
+            super::spawn_task_run_with_executable(&exe, &home, target_id, lock).unwrap(),
+        )
+        .unwrap();
+        let (_, mut exited) = super::spawned_worker_exit(target_id).unwrap();
+
+        let ready_deadline = time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = store.require_task(target_id).unwrap();
+            if matches!(current.state, crate::domain::TaskState::Running { .. })
+                && current.child.is_some()
+            {
+                break;
+            }
+            assert!(
+                time::Instant::now() < ready_deadline,
+                "worker did not start child in time: {current:?}"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // a real homebased worker for another task ID must not be signalled for other_id
+        assert_eq!(
+            super::signal_task_worker(other_id, verified_pid),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(verified_pid))
+        );
+        assert!(!*exited.borrow());
+
+        // real homebased worker for target_id is verified and signalled
+        let cancel = store.request_cancel(target_id).unwrap();
+        assert_eq!(
+            cancel.signal_worker(),
             super::SignalWorkerOutcome::Signalled(Pid::from_raw(verified_pid))
         );
-        let status = time::timeout(Duration::from_secs(2), verified.wait())
-            .await
-            .expect("verified worker must exit on SIGTERM")
-            .unwrap();
-        assert!(!status.success());
+        time::timeout(Duration::from_secs(5), async {
+            while !*exited.borrow_and_update() {
+                if exited.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("verified homebased worker must exit on SIGTERM");
+        assert_eq!(
+            store.require_task(target_id).unwrap().status(),
+            crate::domain::ProcessStatus::Cancelled
+        );
 
         // already-exited PID reports AlreadyExited
         assert_eq!(

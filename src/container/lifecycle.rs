@@ -61,7 +61,8 @@ pub fn read_observed_exit(path: &Path) -> Result<Option<ObservedContainerExit>, 
     }
 }
 
-/// Atomically persist an observed container exit with fsync before rename
+/// Atomically persist an observed container exit with fsync of file and parent
+/// directory before container removal begins
 pub fn write_observed_exit(path: &Path, observed: &ObservedContainerExit) -> Result<(), AppError> {
     let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_vec_pretty(observed)?;
@@ -70,6 +71,11 @@ pub fn write_observed_exit(path: &Path, observed: &ObservedContainerExit) -> Res
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp, path)?;
+    // sync the parent directory so the renamed entry survives a power loss
+    // before Docker persists container removal
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 

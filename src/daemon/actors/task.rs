@@ -705,18 +705,64 @@ enum ExitJsonState {
     Present(ExitJson),
     /// No `exit.json` exists on disk
     Missing,
-    /// `exit.json` exists on disk but could not be parsed (corrupt or truncated)
-    Corrupt(serde_json::Error),
+    /// `exit.json` exists on disk but could not be parsed (corrupt, truncated, or non-UTF-8)
+    Corrupt(String),
 }
 
 fn read_exit_json_for_recovery(path: &Path) -> Result<ExitJsonState, io::Error> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<ExitJson>(&text) {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<ExitJson>(&bytes) {
             Ok(exit) => Ok(ExitJsonState::Present(exit)),
-            Err(err) => Ok(ExitJsonState::Corrupt(err)),
+            Err(err) => Ok(ExitJsonState::Corrupt(err.to_string())),
         },
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ExitJsonState::Missing),
         Err(err) => Err(err),
+    }
+}
+
+/// Validate that a parsed `exit.json` satisfies the store's exit-evidence and
+/// transition invariants so a semantically corrupt file never loops forever
+fn validate_exit_json_for_row(row: &TaskRow, exit: &ExitJson) -> Result<(), String> {
+    let from = row.status();
+    let to = ProcessStatus::from(&exit.reason);
+    crate::domain::check_status_transition(from, to).map_err(|err| err.to_string())?;
+    let evidence = exit.evidence();
+    if evidence.process_group == ProcessGroupExitEvidence::ConfirmedExited
+        && from != ProcessStatus::Running
+    {
+        return Err("confirmed process-group exit requires a running task worker".into());
+    }
+    if evidence.process_group == ProcessGroupExitEvidence::NoChildSpawned
+        && from != ProcessStatus::Queued
+        && !matches!(exit.reason, ExitReason::SpawnFailed { .. })
+    {
+        return Err("no-child evidence after start requires a spawn failure".into());
+    }
+    if evidence.container != ContainerExitEvidence::Unconfirmed
+        && !matches!(row.workload, Workload::Container(_))
+    {
+        return Err("container evidence requires a container task".into());
+    }
+    match &evidence.container {
+        ContainerExitEvidence::Unconfirmed => Ok(()),
+        _ if from != ProcessStatus::Running => {
+            Err("container evidence requires a running task worker".into())
+        }
+        ContainerExitEvidence::NeverStarted
+            if !matches!(
+                exit.reason,
+                ExitReason::SpawnFailed { .. } | ExitReason::Cancelled
+            ) =>
+        {
+            Err("never-started container evidence requires a spawn failure or a cancel".into())
+        }
+        ContainerExitEvidence::Confirmed { exit_code, .. }
+            if !matches!(exit.reason, ExitReason::Cancelled)
+                && exit.reason != (ExitReason::Exit { code: *exit_code }) =>
+        {
+            Err("confirmed container evidence must match the task exit code".into())
+        }
+        ContainerExitEvidence::NeverStarted | ContainerExitEvidence::Confirmed { .. } => Ok(()),
     }
 }
 
@@ -739,9 +785,19 @@ async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, Ap
         }
     }
     match read_exit_json_for_recovery(&paths.exit_json)? {
-        ExitJsonState::Present(exit) => {
-            apply_exit(actor, row, &exit.reason, exit.evidence()).await?;
-        }
+        ExitJsonState::Present(exit) => match validate_exit_json_for_row(&row, &exit) {
+            Ok(()) => {
+                apply_exit(actor, row, &exit.reason, exit.evidence()).await?;
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    %id,
+                    path = %paths.exit_json.display(),
+                    "inconsistent exit.json, falling back to recovery: {reason}"
+                );
+                settle_corrupt_exit_json(actor, row).await?;
+            }
+        },
         ExitJsonState::Missing
             if matches!(row.workload, Workload::Container(_))
                 && matches!(row.state, TaskState::Running { .. }) =>
@@ -755,12 +811,20 @@ async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, Ap
             tracing::warn!(
                 %id,
                 path = %paths.exit_json.display(),
-                "corrupt exit.json, marking task lost: {err}"
+                "corrupt exit.json, falling back to recovery: {err}"
             );
-            apply_lost(actor, row).await?;
+            settle_corrupt_exit_json(actor, row).await?;
         }
     };
     Ok(AfterLock::Settled)
+}
+
+async fn settle_corrupt_exit_json(actor: &TaskActor, row: TaskRow) -> Result<TaskRow, AppError> {
+    if matches!(row.workload, Workload::Container(_)) {
+        apply_observed_container_exit_or_lost(actor, row).await
+    } else {
+        apply_lost(actor, row).await
+    }
 }
 
 /// Start a worker that adopts a running container task's container
@@ -1676,6 +1740,147 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(settled.status(), ProcessStatus::Succeeded);
+
+        store.stop(None);
+        let _ = store_handle.await;
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_and_conflicting_exit_json_settle_without_looping_and_preserve_container_exit()
+     {
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
+            .await
+            .unwrap();
+        let direct_store = crate::store::Store::open(&home.db_path()).unwrap();
+
+        // case 1: invalid UTF-8 bytes in exit.json settle Lost promptly
+        let utf8_id = TaskId::new();
+        let utf8_paths = home.prepare_task(utf8_id).unwrap();
+        std::fs::write(&utf8_paths.exit_json, [0xff, 0xfe, 0xfd]).unwrap();
+        let mut utf8_row = new_queued_task(NewTask {
+            id: utf8_id,
+            name: crate::domain::TaskName::parse("bad utf8 exit").unwrap(),
+            thread: "01a0ab97-a7aa-7463-a5b0-8d500e40e431".parse().unwrap(),
+            workload: Workload::Task(crate::domain::TaskWorkload {
+                command: crate::invocation::CommandLine::try_from_argv(vec!["/bin/true".into()])
+                    .unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            binary: Path::new("/bin/true").to_path_buf(),
+        });
+        utf8_row.state = crate::domain::TaskState::Running { pid: None };
+        direct_store.insert_task(&utf8_row).unwrap();
+        let (_a1, h1) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            utf8_id,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), h1)
+            .await
+            .expect("invalid UTF-8 exit.json must settle without looping")
+            .unwrap();
+        assert_eq!(
+            direct_store.require_task(utf8_id).unwrap().status(),
+            ProcessStatus::Lost
+        );
+
+        // case 2: valid JSON with conflicting exit evidence settles Lost promptly
+        let conflict_id = TaskId::new();
+        let conflict_paths = home.prepare_task(conflict_id).unwrap();
+        crate::store::write_exit_json(
+            &conflict_paths.exit_json,
+            &crate::domain::ExitReason::Exit { code: 0 },
+            crate::domain::ProcessGroupExitEvidence::NoChildSpawned,
+        )
+        .unwrap();
+        let mut conflict_row = utf8_row.clone();
+        conflict_row.id = conflict_id;
+        direct_store.insert_task(&conflict_row).unwrap();
+        let (_a2, h2) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            conflict_id,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), h2)
+            .await
+            .expect("conflicting exit.json must settle without looping")
+            .unwrap();
+        assert_eq!(
+            direct_store.require_task(conflict_id).unwrap().status(),
+            ProcessStatus::Lost
+        );
+
+        // case 3: truncated exit.json on a container task with valid container-exit.json preserves exit code
+        let container_id = TaskId::new();
+        let container_paths = home.prepare_task(container_id).unwrap();
+        std::fs::write(&container_paths.exit_json, "{ \"reason\":").unwrap();
+        let cid = crate::domain::ContainerId::parse(&"12".repeat(32)).unwrap();
+        crate::container::lifecycle::write_observed_exit(
+            &container_paths.dir.join(super::OBSERVED_EXIT_FILE),
+            &crate::container::lifecycle::ObservedContainerExit {
+                container_id: cid,
+                exit_code: 0,
+                reason: crate::domain::ExitReason::Exit { code: 0 },
+            },
+        )
+        .unwrap();
+        let workload = crate::container::ContainerWorkload::from_value(&serde_json::json!({
+            "image": format!("sha256:{}", "0".repeat(64)),
+            "memory": "1g"
+        }))
+        .unwrap();
+        let mut container_row = new_queued_task(NewTask {
+            id: container_id,
+            name: crate::domain::TaskName::parse("corrupt exit with container record").unwrap(),
+            thread: "01a0ab97-a7aa-7463-a5b0-8d500e40e431".parse().unwrap(),
+            workload: Workload::Container(Box::new(workload)),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            binary: Path::new("/usr/bin/docker").to_path_buf(),
+        });
+        container_row.state = crate::domain::TaskState::Running { pid: None };
+        direct_store.insert_task(&container_row).unwrap();
+        let (_a3, h3) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            container_id,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), h3)
+            .await
+            .expect("corrupt exit.json with container record must settle promptly")
+            .unwrap();
+        assert_eq!(
+            direct_store.require_task(container_id).unwrap().status(),
+            ProcessStatus::Succeeded
+        );
 
         store.stop(None);
         let _ = store_handle.await;

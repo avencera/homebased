@@ -14,8 +14,6 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
@@ -308,11 +306,23 @@ pub(super) async fn request_stop(
     let Some(pid) = record.worker_pid else {
         return Ok(());
     };
-    // the worker forwards the stop to the service's own process group
-    if pid > 0
-        && let Err(error) = kill(Pid::from_raw(pid), Signal::SIGTERM)
-    {
-        warn!(%id, pid, "SIGTERM service worker: {error}");
+    // the worker forwards the stop to the service's own process group; verify
+    // worker identity so a stale PID during recovery or PID reuse is never hit
+    match runner::signal_service_worker(id, pid) {
+        runner::SignalWorkerOutcome::NotRunning
+        | runner::SignalWorkerOutcome::MissingPid
+        | runner::SignalWorkerOutcome::Signalled(_)
+        | runner::SignalWorkerOutcome::AlreadyExited(_) => {}
+        runner::SignalWorkerOutcome::IdentityMismatch(pid) => {
+            warn!(
+                %id,
+                pid = pid.as_raw(),
+                "skipped SIGTERM service worker: pid is not this service's worker"
+            );
+        }
+        runner::SignalWorkerOutcome::SignalFailed { pid, error } => {
+            warn!(%id, pid = pid.as_raw(), "SIGTERM service worker: {error}");
+        }
     }
     Ok(())
 }
@@ -347,6 +357,22 @@ pub(super) fn worker_alive(state: &AppState, id: ServiceId) -> bool {
 /// a reused process id is never hit. Returns whether the row is now terminal
 pub(super) async fn end_lost(state: &AppState, record: &ServiceRecord) -> bool {
     let id = record.service.id;
+    // hold runner.lock across cleanup and EndService so concurrent liveness,
+    // standing, or stop callers cannot race past in-progress process-group
+    // cleanup after the group leader exits while a descendant still runs
+    let paths = state.home.service_paths(id);
+    if let Err(error) = std::fs::create_dir_all(&paths.dir) {
+        warn!(%id, "prepare lost service dir: {error}");
+        return false;
+    }
+    let _recovery_lock = match home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking) {
+        Ok(lock) => lock,
+        Err(AppError::LockHeld { .. }) => return false,
+        Err(error) => {
+            warn!(%id, "lock lost service for recovery: {error}");
+            return false;
+        }
+    };
     let current = match call(&state.store, |reply| StoreMsg::GetService { id, reply }).await {
         Ok(Some(current)) => current,
         Ok(None) => return true,
@@ -1255,6 +1281,112 @@ mod tests {
         );
         let _ = unrelated.kill().await;
         let _ = unrelated.wait().await;
+
+        state.supervisor.stop(None);
+        sup_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_end_lost_serializes_cleanup_while_grandchild_survives_leader_exit() {
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let (state, sup_handle) = test_service_state(dir.path()).await;
+
+        // leader spawns a grandchild in the same process group that traps SIGTERM
+        // until release_file appears; leader exits immediately on SIGTERM
+        let ready_file = dir.path().join("group_ready");
+        let got_term = dir.path().join("grandchild_term");
+        let release_file = dir.path().join("grandchild_release");
+        let mut leader = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "sh -c 'trap \"echo term > $1; while [ ! -f $2 ]; do sleep 0.02; done; exit 0\" TERM; echo ready > $0; while :; do sleep 0.05; done' \"$1\" \"$2\" \"$3\" & trap 'exit 0' TERM; while :; do sleep 0.05; done",
+                "sh",
+            ])
+            .arg(&ready_file)
+            .arg(&got_term)
+            .arg(&release_file)
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !ready_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let leader_pid = i32::try_from(leader.id().unwrap()).unwrap();
+        let identity =
+            crate::cleanup::process_identity(nix::unistd::Pid::from_raw(leader_pid)).unwrap();
+
+        let id = ServiceId::new();
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(owned_service(dir.path(), id, "grandchild-holder")),
+            reply,
+        })
+        .await
+        .unwrap();
+        crate::store::Store::open(&state.home.db_path())
+            .unwrap()
+            .set_service_started(id, Some(identity), true, Utc::now())
+            .unwrap();
+        let record = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let s1 = state.clone();
+        let r1 = record.clone();
+        let first = tokio::spawn(async move { super::end_lost(&s1, &r1).await });
+
+        // wait for the leader to exit on SIGTERM while the grandchild stays alive
+        let _ = tokio::time::timeout(Duration::from_secs(3), leader.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !got_term.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // leader is now gone, grandchild still lives: a concurrent end_lost (e.g.
+        // standing reconcile racing liveness_pass) must NOT bypass cleanup and end the row
+        assert!(
+            !super::end_lost(&state, &record).await,
+            "concurrent end_lost must defer while first cleanup holds runner.lock"
+        );
+        let still_live = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            still_live.is_live(),
+            "service row must remain live until grandchild exits"
+        );
+
+        // release grandchild; first cleanup finishes and commits Lost
+        std::fs::write(&release_file, b"go").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), first)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let settled = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.ending.as_ref().map(|e| e.end),
+            Some(ServiceEnd::Lost)
+        );
 
         state.supervisor.stop(None);
         sup_handle.await.unwrap();
