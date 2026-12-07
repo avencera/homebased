@@ -71,14 +71,19 @@ impl StandingServices {
 }
 
 /// Keep the standing services running for as long as the daemon runs
+///
+/// Exits cleanly once no standing services are declared and no leftover
+/// standing runs remain in the store
 pub(super) async fn run(state: AppState, notifier: Option<Arc<Notifier>>) {
     let mut alerts = AlertMemory::default();
     let mut tick = tokio::time::interval(state.standing.timing.tick);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        if let Err(error) = pass(&state, &mut alerts, notifier.as_ref()).await {
-            warn!("standing service pass: {error}");
+        match pass(&state, &mut alerts, notifier.as_ref()).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => warn!("standing service pass: {error}"),
         }
     }
 }
@@ -87,7 +92,7 @@ async fn pass(
     state: &AppState,
     alerts: &mut AlertMemory,
     notifier: Option<&Arc<Notifier>>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let declared = &state.standing.declared;
     let live = call(&state.store, |reply| StoreMsg::ListServices {
         owner: None,
@@ -95,10 +100,12 @@ async fn pass(
         reply,
     })
     .await?;
+    let mut had_standing = false;
     for record in &live {
         let Some(standing) = record.service.standing() else {
             continue;
         };
+        had_standing = true;
         // this loop records the worker in the pass that saves the row, so a
         // row without one was left by a daemon that died between the two. Its
         // worker may still run: while it holds its lock the row stays live,
@@ -115,13 +122,17 @@ async fn pass(
         }
     }
 
+    if declared.is_empty() && !had_standing {
+        return Ok(false);
+    }
+
     alerts.retain(declared);
     for service in declared.iter() {
         if let Err(error) = reconcile(state, service, alerts, notifier).await {
             warn!(name = %service.name, "reconcile standing service: {error}");
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn reconcile(
@@ -322,4 +333,195 @@ pub(super) async fn views(state: &AppState) -> Result<Vec<StandingView>, AppErro
         ));
     }
     Ok(views)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use chrono::Utc;
+    use ractor::Actor;
+    use tempfile::tempdir;
+    use tokio::sync::watch;
+
+    use super::{StandingServices, run};
+    use crate::config::MemoryConfig;
+    use crate::daemon::actors::memory::MemoryLimits;
+    use crate::daemon::actors::{StoreMsg, SupervisorActor, SupervisorArgs, SupervisorMsg, call};
+    use crate::daemon::{AppState, DaemonLocks, message_receiver, retention, temporary};
+    use crate::domain::ExitReason;
+    use crate::files::StreamSlots;
+    use crate::fleet::FleetState;
+    use crate::fleet::directory::LocalMachine;
+    use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
+    use crate::home::{Home, LockMode, flock_exclusive};
+    use crate::machine::{LocalIdentity, MachineName};
+    use crate::power::Presence;
+    use crate::retention::RetentionConfig;
+    use crate::service::standing::Timing;
+    use crate::service::{
+        Ending, Readiness, Service, ServiceEnd, ServiceId, ServiceKind, Standing, StandingName,
+        StopRequest,
+    };
+
+    async fn test_state(
+        dir: &std::path::Path,
+        standing: StandingServices,
+    ) -> (AppState, tokio::task::JoinHandle<()>) {
+        let home = Home::resolve(Some(dir.join("state"))).unwrap();
+        home.ensure().unwrap();
+        let limits = MemoryLimits::new(&MemoryConfig::default());
+        let (supervisor, sup_handle) = Actor::spawn(
+            None,
+            SupervisorActor,
+            SupervisorArgs::new(home.clone(), None).with_memory(limits.clone()),
+        )
+        .await
+        .unwrap();
+        let store = call(&supervisor, |reply| SupervisorMsg::GetStore { reply })
+            .await
+            .unwrap();
+        let waiters = call(&supervisor, |reply| SupervisorMsg::GetWaiters { reply })
+            .await
+            .unwrap();
+        let memory = call(&supervisor, |reply| SupervisorMsg::GetMemory { reply })
+            .await
+            .unwrap();
+        let (_tx, shutdown) = watch::channel(false);
+        let (retention_handle, _rx) = retention::Retention::new(RetentionConfig::default());
+        let state = AppState {
+            home: home.clone(),
+            store,
+            supervisor,
+            web: None,
+            content: None,
+            content_https_port: None,
+            stream_slots: StreamSlots::new(),
+            machine: LocalMachine {
+                identity: LocalIdentity::start(&home).unwrap(),
+                name: MachineName::parse("standing-test").unwrap(),
+                protocol: SUPPORTED_PROTOCOLS,
+            },
+            fleet: FleetState::Disabled,
+            presence: Presence::start(Default::default()),
+            message_receiver: message_receiver::MessageReceiver::default(),
+            locks: DaemonLocks::default(),
+            thread_titles: None,
+            waiters,
+            shutdown,
+            ci: Default::default(),
+            memory,
+            memory_limits: limits,
+            retention: retention_handle,
+            pools: None,
+            fleet_link: None,
+            temporary: temporary::Member::new(false),
+            standing,
+            _t3_state: crate::t3::T3State::install(&dir.join("t3")),
+        };
+        (state, sup_handle)
+    }
+
+    #[tokio::test]
+    async fn standing_loop_exits_after_initial_pass_when_none_declared_or_live() {
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let (state, sup_handle) = test_state(dir.path(), StandingServices::default()).await;
+        let supervisor = state.supervisor.clone();
+
+        tokio::time::timeout(Duration::from_secs(2), run(state, None))
+            .await
+            .expect("standing loop should exit when no standing services exist");
+
+        supervisor.stop(None);
+        sup_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn standing_loop_stops_leftover_standing_service_then_exits() {
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let standing = StandingServices {
+            declared: Arc::from([]),
+            timing: Timing::scaled(Duration::from_millis(25)),
+        };
+        let (state, sup_handle) = test_state(dir.path(), standing).await;
+        let supervisor = state.supervisor.clone();
+
+        // insert a leftover standing service whose worker lock is still held
+        let id = ServiceId::new();
+        let paths = state.home.service_paths(id);
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let _lock = flock_exclusive(&paths.runner_lock, LockMode::NonBlocking).unwrap();
+        let name = StandingName::parse("legacy").unwrap();
+        let service = Service {
+            id,
+            name: name.to_string(),
+            cwd: dir.path().to_path_buf(),
+            command: vec!["sleep".into(), "60".into()],
+            readiness: Readiness::Spawned,
+            ready_timeout: Duration::from_secs(5),
+            created_at: Utc::now(),
+            kind: ServiceKind::Standing(Standing {
+                name,
+                digest: "deadbeef".into(),
+                program: None,
+            }),
+        };
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(service),
+            reply,
+        })
+        .await
+        .unwrap();
+
+        let store = state.store.clone();
+        let task = tokio::spawn(run(state, None));
+
+        // loop requests Reconciled stop and stays alive while the leftover run is live
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let record = call(&store, |reply| StoreMsg::GetService { id, reply })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if record.stop_request == Some(StopRequest::Reconciled) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !task.is_finished(),
+            "loop exited before leftover standing service ended"
+        );
+
+        // once the leftover service ends, the standing loop exits cleanly
+        call(&store, |reply| StoreMsg::EndService {
+            id,
+            ending: Ending {
+                end: ServiceEnd::Stopped,
+                exit: Some(ExitReason::Exit { code: 0 }),
+                detail: None,
+                at: Utc::now(),
+            },
+            reply,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("standing loop should exit once leftover standing run ended")
+            .unwrap();
+
+        supervisor.stop(None);
+        sup_handle.await.unwrap();
+    }
 }

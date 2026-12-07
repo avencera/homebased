@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use ractor::ActorRef;
-use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
+use super::actors::store::StoreChanges;
 use super::actors::{StoreMsg, call};
 use crate::error::AppError;
 use crate::home::Home;
@@ -52,6 +52,9 @@ const NO_CHART: &str = "no Netdata utilization chart";
 const PROCESS_SAMPLE: Duration = Duration::from_secs(1);
 
 /// Run the watcher until the daemon stops
+///
+/// Sleeps on store changes when no GPU runs are executing instead of ticking
+/// on the sampling interval forever
 pub(crate) async fn run(
     store: ActorRef<StoreMsg>,
     home: Home,
@@ -61,14 +64,38 @@ pub(crate) async fn run(
     if config.source == SourceChoice::Off || !cfg!(target_os = "linux") {
         return;
     }
+    run_with_observer(store, home, machine, config, |_| {}).await;
+}
+
+async fn run_with_observer(
+    store: ActorRef<StoreMsg>,
+    home: Home,
+    machine: MachineId,
+    config: GpuIdleConfig,
+    mut on_tick: impl FnMut(bool),
+) {
+    let changes = StoreChanges::subscribe(&store).await;
     let mut watcher = Watcher::new(store, home, machine, config);
-    let mut ticks = tokio::time::interval(watcher.config.defaults.interval);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let interval = watcher.config.defaults.interval;
+    let mut active = false;
     loop {
-        ticks.tick().await;
-        if let Err(error) = watcher.tick().await {
-            warn!("GPU idle watcher: {error}");
+        if active {
+            // sample on the configured cadence while GPU runs execute rather
+            // than waking immediately on this loop's own GpuIdleCommit writes
+            tokio::time::sleep(interval).await;
+        } else {
+            changes.changed_or(None).await;
         }
+        active = match watcher.tick().await {
+            Ok(active) => {
+                on_tick(active);
+                active
+            }
+            Err(error) => {
+                warn!("GPU idle watcher: {error}");
+                true
+            }
+        };
     }
 }
 
@@ -135,7 +162,7 @@ impl Watcher {
         }
     }
 
-    async fn tick(&mut self) -> Result<(), AppError> {
+    async fn tick(&mut self) -> Result<bool, AppError> {
         let now = Utc::now();
         let machine = self.machine;
         let targets = call(&self.store, |reply| StoreMsg::GpuIdleTargets {
@@ -146,7 +173,7 @@ impl Watcher {
         .await?;
         if targets.is_empty() {
             self.probes.clear();
-            return Ok(());
+            return Ok(false);
         }
         self.refresh_power_limits().await;
 
@@ -185,7 +212,7 @@ impl Watcher {
         }
         if fallback.is_empty() {
             self.probes.clear();
-            return Ok(());
+            return Ok(true);
         }
         self.probe(&fallback, now).await;
         for target in fallback {
@@ -197,7 +224,7 @@ impl Watcher {
             self.advance(target, Some(SampleSource::NvidiaSmi), samples, now)
                 .await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn util_chart(&self, uuid: &GpuUuid) -> Option<&Chart> {
@@ -619,4 +646,192 @@ fn rounded(value: f64) -> u32 {
 
 fn mebibytes(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use chrono::Utc;
+    use ractor::Actor;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::run_with_observer;
+    use crate::daemon::actors::{StoreActor, StoreMsg, call};
+    use crate::domain::{ExitReason, ProcessGroupExitEvidence, ProcessStatus, TaskEnv, TaskId};
+    use crate::fleet::address::MachineAddress;
+    use crate::fleet::protocol::ClusterProtocolVersion;
+    use crate::home::Home;
+    use crate::machine::MachineId;
+    use crate::queue::gpu::{DetectedResource, GpuUuid};
+    use crate::queue::gpu_idle::{GpuIdleConfig, SourceChoice};
+    use crate::queue::spec::JobSpec;
+    use crate::queue::{JobId, ResourceName};
+    use crate::store::Store;
+    use crate::store::queue::NewJob;
+
+    #[tokio::test]
+    async fn gpu_idle_sleeps_when_idle_and_wakes_promptly_when_gpu_run_executes() {
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        let machine = MachineId::new();
+        let (store, store_handle) = Actor::spawn(None, StoreActor, home.db_path().into())
+            .await
+            .unwrap();
+
+        let mut config = GpuIdleConfig {
+            source: SourceChoice::Netdata,
+            netdata_url: MachineAddress::from_socket(SocketAddr::from(([127, 0, 0, 1], 1))),
+            ..GpuIdleConfig::default()
+        };
+        config.defaults.interval = Duration::from_millis(25);
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let last_active = Arc::new(AtomicBool::new(false));
+        let ticks_ref = Arc::clone(&ticks);
+        let active_ref = Arc::clone(&last_active);
+        let loop_task = tokio::spawn(run_with_observer(
+            store.clone(),
+            home.clone(),
+            machine,
+            config,
+            move |active| {
+                active_ref.store(active, Ordering::SeqCst);
+                ticks_ref.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        // startup runs one check, sees zero GPU targets, and sleeps instead of ticking every 25ms
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ticks.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!last_active.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            1,
+            "idle gpu_idle loop ticked on sampling interval"
+        );
+
+        // seed a detected GPU resource, submit a job, reserve it, and mark it executing
+        let uuid = GpuUuid::parse("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let conn = Store::open(&home.db_path()).unwrap();
+        let resources = conn
+            .ensure_detected_resources(
+                machine,
+                &[DetectedResource {
+                    name: ResourceName::parse("gpu0").unwrap(),
+                    device: Some(0),
+                    uuid: Some(uuid),
+                }],
+            )
+            .unwrap();
+        let resource = resources[0].resource.id;
+        let job = JobId::new();
+        let spec = JobSpec::parse_value(&json!({
+            "api_version": 1,
+            "thread": uuid::Uuid::now_v7(),
+            "name": "gpu-work",
+            "cwd": dir.path(),
+            "priority": "medium",
+            "preempt": { "mode": "wait" },
+            "resource": "gpu0",
+            "steps": [
+                { "type": "task", "command": ["true"] }
+            ]
+        }))
+        .unwrap();
+        conn.submit_job(&NewJob {
+            id: job,
+            machine,
+            origin: machine,
+            spec,
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            origin_protocol: ClusterProtocolVersion(1),
+            submitted_at: None,
+            placement: None,
+        })
+        .unwrap();
+        drop(conn);
+
+        let task = TaskId::new();
+        call(&store, |reply| StoreMsg::QueueReserve {
+            machine,
+            job,
+            resource,
+            task,
+            binary: PathBuf::from("/bin/true"),
+            checkout: None,
+            now: Utc::now(),
+            reply,
+        })
+        .await
+        .unwrap();
+        let conn = Store::open(&home.db_path()).unwrap();
+        conn.cas_status(task, ProcessStatus::Queued, ProcessStatus::Running)
+            .unwrap()
+            .unwrap();
+        conn.mark_run_executing(resource, task, Utc::now()).unwrap();
+        drop(conn);
+        let _ = store.cast(StoreMsg::CheckCommits);
+
+        // watcher wakes via StoreChanges, sees the active GPU run, and resumes cadence ticking
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !last_active.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let active_ticks = ticks.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ticks.load(Ordering::SeqCst) <= active_ticks {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // once the task ends, the watcher drops back to idle sleep
+        let conn = Store::open(&home.db_path()).unwrap();
+        conn.cas_exit_with_evidence(
+            task,
+            ProcessStatus::Running,
+            &ExitReason::Exit { code: 0 },
+            ProcessGroupExitEvidence::ConfirmedExited,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        drop(conn);
+        let _ = store.cast(StoreMsg::CheckCommits);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while last_active.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let idle_ticks = ticks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), idle_ticks);
+
+        loop_task.abort();
+        store.stop(None);
+        store_handle.await.unwrap();
+    }
 }

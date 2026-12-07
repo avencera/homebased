@@ -333,7 +333,7 @@ impl MemoryState {
     /// The room under the bar, after started work and live grants, what
     /// each running task held, and the jobs whose runs claim memory
     ///
-    /// Blocking procfs and cgroupfs reads, each a few files
+    /// Offloads procfs and cgroupfs reads onto the blocking pool
     async fn room(&mut self) -> Result<Measured, AppError> {
         let machine = self.args.machine;
         let claims = call(&self.args.store, |reply| StoreMsg::MemoryClaims {
@@ -341,10 +341,23 @@ impl MemoryState {
             reply,
         })
         .await?;
-        let limits = &self.args.limits;
-        let (mut room, holdings) = match limits.gauge.measure(&claims, &mut self.residence) {
+        let gauge = self.args.limits.gauge.clone();
+        let bar = self.args.limits.bar;
+        // the actor handles one message at a time, so moving the cache into the
+        // blocking task and returning it preserves reuse without a lock
+        let mut residence = std::mem::take(&mut self.residence);
+        let (claims, residence, measured) = tokio::task::spawn_blocking(move || {
+            let measured = gauge.measure(&claims, &mut residence);
+            (claims, residence, measured)
+        })
+        .await
+        .map_err(|error| AppError::Internal {
+            message: format!("memory gauge thread: {error}"),
+        })?;
+        self.residence = residence;
+        let (mut room, holdings) = match measured {
             Ok(usage) => (
-                Room::new(limits.bar, usage.used, usage.outstanding),
+                Room::new(bar, usage.used, usage.outstanding),
                 Holding::running(&claims, &usage.held),
             ),
             Err(error) => (Room::Unreadable { error }, Vec::new()),
@@ -661,5 +674,75 @@ mod tests {
         // launched: its row is a claim now, so the grant goes
         assert_eq!(admit(vec![candidate(behind, "6", false)]).await, [behind]);
         assert_eq!(job_room().await, known(4 * GIB));
+    }
+
+    #[tokio::test]
+    async fn room_offloads_cgroup_reads_and_recovers_from_unreadable_gauge() {
+        let dir = tempdir().unwrap();
+        let cgroup = dir.path().join("homebased.service");
+        fs::create_dir(&cgroup).unwrap();
+        fs::write(cgroup.join("memory.current"), format!("{}\n", 2 * GIB)).unwrap();
+        fs::write(cgroup.join("memory.stat"), "file 0\nshmem 0\n").unwrap();
+        let (store, _) = Actor::spawn(None, StoreActor, dir.path().join("homebased.db").into())
+            .await
+            .unwrap();
+        let (memory, _) = Actor::spawn(
+            None,
+            MemoryActor,
+            MemoryArgs {
+                limits: MemoryLimits {
+                    bar: 10 * GIB,
+                    gauge: Gauge::new(Some(cgroup.clone())),
+                    review_after: REVIEW_AFTER,
+                },
+                store,
+                machine: MachineId::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let room = call(&memory, |reply| MemoryMsg::JobRoom { reply })
+            .await
+            .unwrap();
+        assert_eq!(
+            room,
+            Room::Known {
+                free: i128::from(8 * GIB),
+                bar: 10 * GIB,
+            }
+        );
+
+        // updated cgroup usage is observed on the next blocking read
+        fs::write(cgroup.join("memory.current"), format!("{}\n", 3 * GIB)).unwrap();
+        let room = call(&memory, |reply| MemoryMsg::JobRoom { reply })
+            .await
+            .unwrap();
+        assert_eq!(
+            room,
+            Room::Known {
+                free: i128::from(7 * GIB),
+                bar: 10 * GIB,
+            }
+        );
+
+        // unreadable cgroup returns Unreadable without poisoning actor state
+        fs::remove_file(cgroup.join("memory.current")).unwrap();
+        let room = call(&memory, |reply| MemoryMsg::JobRoom { reply })
+            .await
+            .unwrap();
+        assert!(matches!(room, Room::Unreadable { .. }), "{room:?}");
+
+        fs::write(cgroup.join("memory.current"), format!("{}\n", GIB)).unwrap();
+        let room = call(&memory, |reply| MemoryMsg::JobRoom { reply })
+            .await
+            .unwrap();
+        assert_eq!(
+            room,
+            Room::Known {
+                free: i128::from(9 * GIB),
+                bar: 10 * GIB,
+            }
+        );
     }
 }

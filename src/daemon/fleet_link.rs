@@ -958,6 +958,7 @@ pub(super) async fn serve(state: AppState, link: FleetLink) {
 /// at the time it arrives
 async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connection) {
     let endpoint = connection.remote_id();
+    let mut peer_api: Option<Router> = None;
     loop {
         let grant = link.grant_of(endpoint);
         if grant.is_some() {
@@ -990,7 +991,10 @@ async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connec
         let peer = LinkPeer { endpoint, grant };
         match grant {
             Some(Grant::Peer) => {
-                tokio::spawn(serve_own_api(state.web, send, recv));
+                let router = peer_api
+                    .get_or_insert_with(|| own_api_router(state, peer))
+                    .clone();
+                tokio::spawn(serve_stream(router, send, recv));
                 continue;
             }
             Some(Grant::PoolMember { .. }) => {
@@ -1019,6 +1023,15 @@ fn routes(routes: Router<AppState>, state: &AppState, peer: LinkPeer) -> Router 
     routes.layer(Extension(peer)).with_state(state.clone())
 }
 
+/// Router serving this daemon's Fleet API directly on a [`Grant::Peer`] stream,
+/// avoiding a loopback TCP hop and working even when `--web-listen` is off
+fn own_api_router(state: &AppState, peer: LinkPeer) -> Router {
+    let bind = state
+        .web
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+    super::web::router(state.clone(), bind).layer(Extension(peer))
+}
+
 async fn serve_stream(router: Router, send: SendStream, recv: RecvStream) {
     let io = TokioIo::new(tokio::io::join(recv, send));
     let service = TowerToHyperService::new(router);
@@ -1030,24 +1043,6 @@ async fn serve_stream(router: Router, send: SendStream, recv: RecvStream) {
         .await;
     if let Err(error) = served {
         debug!("fleet link stream: {error}");
-    }
-}
-
-/// Hand a [`Grant::Peer`] stream to this daemon's own listener, so the peer
-/// gets exactly what a plain HTTP Fleet peer gets
-async fn serve_own_api(web: Option<SocketAddr>, send: SendStream, recv: RecvStream) {
-    let Some(web) = web else {
-        debug!("fleet link peer stream: this daemon has no listener");
-        return;
-    };
-    match TcpStream::connect(web).await {
-        Ok(mut tcp) => {
-            let mut stream = tokio::io::join(recv, send);
-            if let Err(error) = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await {
-                debug!("fleet link peer stream: {error}");
-            }
-        }
-        Err(error) => warn!("fleet link to own listener: {error}"),
     }
 }
 
@@ -1144,5 +1139,178 @@ mod tests {
         // end means that end lost it
         assert!(replaces(a, b, Dialer::Local, Dialer::Peer, true));
         assert!(replaces(a, b, Dialer::Peer, Dialer::Local, true));
+    }
+
+    #[tokio::test]
+    async fn grant_peer_serves_own_api_directly_without_web_listener() {
+        use std::collections::BTreeSet;
+        use std::net::SocketAddr;
+
+        use ractor::Actor;
+        use serde_json::Value;
+        use tempfile::tempdir;
+        use tokio::sync::watch;
+
+        use super::{FleetLink, Grant, serve};
+        use crate::config::{IrohConfig, MemoryConfig};
+        use crate::daemon::actors::memory::MemoryLimits;
+        use crate::daemon::actors::{SupervisorActor, SupervisorArgs, SupervisorMsg, call};
+        use crate::daemon::{
+            AppState, DaemonLocks, message_receiver, retention, standing, temporary,
+        };
+        use crate::files::StreamSlots;
+        use crate::fleet::FleetState;
+        use crate::fleet::directory::LocalMachine;
+        use crate::fleet::iroh::{FLEET_ALPN, LinkRelays};
+        use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
+        use crate::home::Home;
+        use crate::machine::{LocalIdentity, MachineName};
+        use crate::power::Presence;
+        use crate::retention::RetentionConfig;
+
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        let limits = MemoryLimits::new(&MemoryConfig::default());
+        let (supervisor, sup_handle) = Actor::spawn(
+            None,
+            SupervisorActor,
+            SupervisorArgs::new(home.clone(), None).with_memory(limits.clone()),
+        )
+        .await
+        .unwrap();
+        let store = call(&supervisor, |reply| SupervisorMsg::GetStore { reply })
+            .await
+            .unwrap();
+        let waiters = call(&supervisor, |reply| SupervisorMsg::GetWaiters { reply })
+            .await
+            .unwrap();
+        let memory = call(&supervisor, |reply| SupervisorMsg::GetMemory { reply })
+            .await
+            .unwrap();
+        let (_tx, shutdown) = watch::channel(false);
+        let (retention_handle, _rx) = retention::Retention::new(RetentionConfig::default());
+
+        let config = IrohConfig {
+            port: 0,
+            relays: LinkRelays::Disabled,
+            peers: BTreeSet::new(),
+        };
+        let link = FleetLink::start(&home, &config, false).await.unwrap();
+        let client_key = iroh::SecretKey::generate();
+        let stranger_key = iroh::SecretKey::generate();
+        link.grant(client_key.public(), Grant::Peer);
+
+        // `web: None` proves Grant::Peer is served directly via serve_stream
+        // without opening a loopback TCP connection to a web listener
+        let state = AppState {
+            home: home.clone(),
+            store,
+            supervisor: supervisor.clone(),
+            web: None,
+            content: None,
+            content_https_port: None,
+            stream_slots: StreamSlots::new(),
+            machine: LocalMachine {
+                identity: LocalIdentity::start(&home).unwrap(),
+                name: MachineName::parse("direct-peer").unwrap(),
+                protocol: SUPPORTED_PROTOCOLS,
+            },
+            fleet: FleetState::Disabled,
+            presence: Presence::start(Default::default()),
+            message_receiver: message_receiver::MessageReceiver::default(),
+            locks: DaemonLocks::default(),
+            thread_titles: None,
+            waiters,
+            shutdown,
+            ci: Default::default(),
+            memory,
+            memory_limits: limits,
+            retention: retention_handle,
+            pools: None,
+            fleet_link: Some(link.clone()),
+            temporary: temporary::Member::new(false),
+            standing: standing::StandingServices::default(),
+            _t3_state: crate::t3::T3State::install(&dir.path().join("t3")),
+        };
+
+        let server = tokio::spawn(serve(state, link.clone()));
+        let bound_port = link.0.endpoint.bound_sockets()[0].port();
+        let server_addr = iroh::EndpointAddr::from_parts(
+            link.id(),
+            [iroh::TransportAddr::Ip(SocketAddr::from((
+                [127, 0, 0, 1],
+                bound_port,
+            )))],
+        );
+
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(client_key)
+            .bind()
+            .await
+            .unwrap();
+        let connection = client
+            .connect(server_addr.clone(), FLEET_ALPN)
+            .await
+            .unwrap();
+
+        // first stream: /v1/status reports web: null while answering 200 OK
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let raw = recv.read_to_end(64 * 1024).await.unwrap();
+        let answer = String::from_utf8_lossy(&raw);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        let body: Value = serde_json::from_str(answer.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["api_version"], 1);
+        assert!(body["web"].is_null(), "{body}");
+
+        // second stream on the same connection: /v1/tasks with loopback Host header
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(
+            b"GET /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let raw = recv.read_to_end(64 * 1024).await.unwrap();
+        let answer = String::from_utf8_lossy(&raw);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        let body: Value = serde_json::from_str(answer.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(body["tasks"].is_array(), "{body}");
+
+        // stranger endpoint off the allowlist is still refused
+        let stranger = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(stranger_key)
+            .bind()
+            .await
+            .unwrap();
+        if let Ok(conn) = stranger.connect(server_addr, FLEET_ALPN).await
+            && let Ok((mut send, mut recv)) = conn.open_bi().await
+        {
+            let _ = send
+                .write_all(
+                    b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let reply = recv.read_to_end(64 * 1024).await.unwrap_or_default();
+            assert!(
+                reply.is_empty(),
+                "stranger got reply: {:?}",
+                String::from_utf8_lossy(&reply)
+            );
+        }
+
+        client.close().await;
+        stranger.close().await;
+        server.abort();
+        link.close().await;
+        supervisor.stop(None);
+        sup_handle.await.unwrap();
     }
 }

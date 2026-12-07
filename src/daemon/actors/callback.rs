@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
+use tokio::sync::watch;
 use tracing::warn;
 
 use crate::callback::send_check::{SendCheck, SendFailure, SendGate};
@@ -39,6 +40,12 @@ const CLAUDE_REGISTRY_POLL: Duration = Duration::from_secs(2);
 // the registry file can appear before its peer key file or socket; an early
 // send spends the three-attempt budget, so let the new process settle first
 const CLAUDE_REGISTRY_SETTLE: Duration = Duration::from_secs(1);
+
+// matches `THREAD_WAIT_LIMIT`, after which waiting events fail permanently
+const ALERT_TTL: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
+// hard upper bound on tracked alerted threads so dead threads cannot leak RAM
+const ALERTED_THREADS_CAP: usize = 4096;
 
 /// Delivery messages; workers run concurrently across tasks
 pub enum CallbackMsg {
@@ -118,31 +125,166 @@ pub struct CallbackArgs {
     pub waiters: WaiterRegistry,
 }
 
+/// Bounded in-memory wake throttle and alert-deduplication tables
+#[derive(Default)]
+struct WakeMemory {
+    wake_times: HashMap<ThreadId, Instant>,
+    alerted_threads: HashMap<ThreadId, Instant>,
+}
+
+impl WakeMemory {
+    fn prune_at(&mut self, now: Instant) {
+        self.wake_times
+            .retain(|_, last| now.saturating_duration_since(*last) < T3_WAKE_INTERVAL);
+        self.alerted_threads
+            .retain(|_, alerted| now.saturating_duration_since(*alerted) < ALERT_TTL);
+    }
+
+    fn claim_wake_at(&mut self, thread: ThreadId, now: Instant) -> bool {
+        self.prune_at(now);
+        if self.wake_times.contains_key(&thread) {
+            return false;
+        }
+        self.wake_times.insert(thread, now);
+        true
+    }
+
+    fn record_alert_at(&mut self, thread: ThreadId, failure: &WakeFailure, now: Instant) -> bool {
+        self.prune_at(now);
+        let already_alerted = self.alerted_threads.contains_key(&thread);
+        // a final failure always alerts, even after an earlier waiting alert
+        if already_alerted && !matches!(failure, WakeFailure::Undelivered { .. }) {
+            return false;
+        }
+        if !already_alerted
+            && self.alerted_threads.len() >= ALERTED_THREADS_CAP
+            && let Some(oldest) = self
+                .alerted_threads
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| *id)
+        {
+            self.alerted_threads.remove(&oldest);
+        }
+        self.alerted_threads.insert(thread, now);
+        true
+    }
+
+    fn clear_alert(&mut self, thread: &ThreadId) {
+        self.alerted_threads.remove(thread);
+    }
+
+    #[cfg(test)]
+    fn is_alerted_at(&self, thread: &ThreadId, now: Instant) -> bool {
+        self.alerted_threads
+            .get(thread)
+            .is_some_and(|at| now.saturating_duration_since(*at) < ALERT_TTL)
+    }
+}
+
+/// Signal sent to `watch_claude_sessions` when waiting Claude inbox items change
+#[derive(Clone, Default)]
+struct ClaudeWatchSignal {
+    active: bool,
+    generation: u64,
+    baseline: Option<RegistrySnapshot>,
+}
+
+/// Shared gate enabling `watch_claude_sessions` only while Claude inbox items wait
+#[derive(Clone)]
+struct ClaudeWatchControl {
+    sessions: PathBuf,
+    waiting: Arc<Mutex<HashSet<TaskId>>>,
+    signal: watch::Sender<ClaudeWatchSignal>,
+}
+
+impl ClaudeWatchControl {
+    fn new(sessions: PathBuf) -> (Self, watch::Receiver<ClaudeWatchSignal>) {
+        let (signal, rx) = watch::channel(ClaudeWatchSignal::default());
+        (
+            Self {
+                sessions,
+                waiting: Arc::new(Mutex::new(HashSet::new())),
+                signal,
+            },
+            rx,
+        )
+    }
+
+    fn sessions_path(&self) -> &Path {
+        &self.sessions
+    }
+
+    fn mark_waiting(&self, id: TaskId, baseline: Option<RegistrySnapshot>) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.insert(id);
+        self.signal.send_modify(|state| {
+            state.active = true;
+            state.generation = state.generation.wrapping_add(1);
+            state.baseline = baseline;
+        });
+    }
+
+    fn clear(&self, id: TaskId) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !waiting.remove(&id) {
+            return;
+        }
+        let active = !waiting.is_empty();
+        self.signal.send_if_modified(|state| {
+            if state.active == active {
+                return false;
+            }
+            state.active = active;
+            if !active {
+                state.baseline = None;
+            }
+            true
+        });
+    }
+
+    fn retain(&self, pending: &HashSet<TaskId>) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.retain(|id| pending.contains(id));
+        let active = !waiting.is_empty();
+        self.signal.send_if_modified(|state| {
+            if state.active == active {
+                return false;
+            }
+            state.active = active;
+            if !active {
+                state.baseline = None;
+            }
+            true
+        });
+    }
+}
+
 /// Holds store ref, home, and retry state
 pub struct CallbackState {
     store: ActorRef<StoreMsg>,
     home: Home,
     notifier: Option<Arc<Notifier>>,
     machine_name: String,
-    wake_times: HashMap<ThreadId, Instant>,
-    alerted_threads: HashSet<ThreadId>,
+    memory: WakeMemory,
     active_inbox: HashSet<TaskId>,
     waiters: WaiterRegistry,
+    claude_watch: Option<ClaudeWatchControl>,
     registry_watch: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl CallbackState {
     fn claim_wake(&mut self, thread: ThreadId) -> bool {
-        let now = Instant::now();
-        if self
-            .wake_times
-            .get(&thread)
-            .is_some_and(|last| now.duration_since(*last) < T3_WAKE_INTERVAL)
-        {
-            return false;
-        }
-        self.wake_times.insert(thread, now);
-        true
+        self.memory.claim_wake_at(thread, Instant::now())
     }
 
     fn alert_after_failed_wake(
@@ -151,9 +293,10 @@ impl CallbackState {
         event: TaskEvent,
         failure: WakeFailure,
     ) {
-        // a final failure always alerts, even after an earlier waiting alert
-        let first_alert = self.alerted_threads.insert(thread);
-        if !first_alert && !matches!(failure, WakeFailure::Undelivered { .. }) {
+        if !self
+            .memory
+            .record_alert_at(thread, &failure, Instant::now())
+        {
             return;
         }
         let Some(notifier) = self.notifier.clone() else {
@@ -228,18 +371,29 @@ impl Actor for CallbackActor {
     ) -> Result<Self::State, ActorProcessingErr> {
         // the timer task ends on its own once this actor stops
         myself.send_interval(INBOX_RETRY_INTERVAL, || CallbackMsg::RetryInbox);
-        let registry_watch = args
-            .claude_sessions
-            .map(|sessions| tokio::spawn(watch_claude_sessions(sessions, myself.clone())));
+        let (claude_watch, registry_watch) = match args.claude_sessions {
+            Some(sessions) => {
+                let (control, rx) = ClaudeWatchControl::new(sessions.clone());
+                let handle = tokio::spawn(watch_claude_sessions(
+                    sessions,
+                    myself.clone(),
+                    rx,
+                    CLAUDE_REGISTRY_POLL,
+                    CLAUDE_REGISTRY_SETTLE,
+                ));
+                (Some(control), Some(handle))
+            }
+            None => (None, None),
+        };
         Ok(CallbackState {
             store: args.store,
             home: args.home,
             notifier: args.notifier,
             machine_name: args.machine_name,
-            wake_times: HashMap::new(),
-            alerted_threads: HashSet::new(),
+            memory: WakeMemory::default(),
             active_inbox: HashSet::new(),
             waiters: args.waiters,
+            claude_watch,
             registry_watch,
         })
     }
@@ -264,9 +418,14 @@ impl Actor for CallbackActor {
         match message {
             CallbackMsg::DispatchInbox { id } => start_inbox_worker(&myself, state, id).await,
             CallbackMsg::RetryInbox => {
+                state.memory.prune_at(Instant::now());
                 // a store timeout must not stop this actor; the next tick retries
                 match call(&state.store, |reply| StoreMsg::PendingInboxTasks { reply }).await {
                     Ok(ids) => {
+                        if let Some(watch) = &state.claude_watch {
+                            let pending: HashSet<TaskId> = ids.iter().copied().collect();
+                            watch.retain(&pending);
+                        }
                         for id in ids {
                             start_inbox_worker(&myself, state, id).await;
                         }
@@ -289,11 +448,14 @@ impl Actor for CallbackActor {
                 failure,
             } => state.alert_after_failed_wake(thread, event, failure),
             CallbackMsg::Delivered { thread } => {
-                state.alerted_threads.remove(&thread);
+                state.memory.clear_alert(&thread);
             }
             #[cfg(test)]
             CallbackMsg::InspectAlert { thread, reply } => {
-                send_reply(reply, Ok(state.alerted_threads.contains(&thread)));
+                send_reply(
+                    reply,
+                    Ok(state.memory.is_alerted_at(&thread, Instant::now())),
+                );
             }
         }
         Ok(())
@@ -324,31 +486,82 @@ fn registry_snapshot(sessions: &Path) -> RegistrySnapshot {
 
 /// Retry waiting events when a Claude Code session registry entry appears or changes
 ///
-/// The retry only starts workers; each worker still resolves the live entry
-/// for its exact session id and live PID
-async fn watch_claude_sessions(sessions: PathBuf, callback: ActorRef<CallbackMsg>) {
-    let mut last: Option<RegistrySnapshot> = None;
-    let mut interval = tokio::time::interval(CLAUDE_REGISTRY_POLL);
+/// Parks without polling while no unsettled Claude inbox items wait. The retry
+/// only starts workers; each worker still resolves the live entry for its exact
+/// session id and live PID
+async fn watch_claude_sessions(
+    sessions: PathBuf,
+    callback: ActorRef<CallbackMsg>,
+    mut signal: watch::Receiver<ClaudeWatchSignal>,
+    poll_interval: Duration,
+    settle: Duration,
+) {
     loop {
-        interval.tick().await;
-        let dir = sessions.clone();
-        let Ok(snapshot) = tokio::task::spawn_blocking(move || registry_snapshot(&dir)).await
-        else {
-            continue;
+        let initial = match signal.wait_for(|state| state.active).await {
+            Ok(state) => state.clone(),
+            Err(_) => return,
         };
-        let changed = last.as_ref().is_some_and(|last| {
-            snapshot
-                .iter()
-                .any(|(name, modified)| last.get(name) != Some(modified))
-        });
-        last = Some(snapshot);
-        if !changed {
-            continue;
-        }
-
-        tokio::time::sleep(CLAUDE_REGISTRY_SETTLE).await;
-        if callback.cast(CallbackMsg::RetryInbox).is_err() {
-            return;
+        let mut generation = initial.generation;
+        let mut last = match initial.baseline {
+            Some(snapshot) => snapshot,
+            None => {
+                let dir = sessions.clone();
+                match tokio::task::spawn_blocking(move || registry_snapshot(&dir)).await {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => continue,
+                }
+            }
+        };
+        let mut interval = tokio::time::interval(poll_interval);
+        // consume the immediate first tick so we wait one poll interval
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                changed = signal.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let state = signal.borrow_and_update().clone();
+                    if !state.active {
+                        break;
+                    }
+                    if state.generation != generation {
+                        generation = state.generation;
+                        if let Some(baseline) = state.baseline {
+                            last = baseline;
+                        }
+                    }
+                }
+                _ = interval.tick() => {
+                    let dir = sessions.clone();
+                    let Ok(snapshot) =
+                        tokio::task::spawn_blocking(move || registry_snapshot(&dir)).await
+                    else {
+                        continue;
+                    };
+                    let changed = snapshot
+                        .iter()
+                        .any(|(name, modified)| last.get(name) != Some(modified));
+                    last = snapshot;
+                    if !changed {
+                        continue;
+                    }
+                    // let the new session settle unless all Claude items drained meanwhile
+                    let settled = tokio::select! {
+                        res = signal.wait_for(|state| !state.active) => match res {
+                            Ok(_) => false,
+                            Err(_) => return,
+                        },
+                        () = tokio::time::sleep(settle) => true,
+                    };
+                    if !settled || !signal.borrow().active {
+                        break;
+                    }
+                    if callback.cast(CallbackMsg::RetryInbox).is_err() {
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -368,15 +581,26 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
         }
     };
     if !first.is_some_and(|entry| entry.delivery.is_unsettled()) {
+        if let Some(watch) = &state.claude_watch {
+            watch.clear(id);
+        }
         return;
     }
     state.active_inbox.insert(id);
     let store = state.store.clone();
     let home = state.home.clone();
     let waiters = state.waiters.clone();
+    let claude_watch = state.claude_watch.clone();
     let myself = myself.clone();
     tokio::spawn(async move {
-        let completed = match dispatch_inbox(store, home, id, myself.clone(), waiters).await {
+        let dispatched = match claude_watch {
+            Some(watch) => {
+                dispatch_inbox_with_watch(store, home, id, myself.clone(), waiters, Some(watch))
+                    .await
+            }
+            None => dispatch_inbox(store, home, id, myself.clone(), waiters).await,
+        };
+        let completed = match dispatched {
             Ok(completed) => completed,
             Err(error) => {
                 warn!(%id, "origin inbox dispatch: {error}");
@@ -437,8 +661,22 @@ pub(crate) async fn dispatch_inbox(
     callback: ActorRef<CallbackMsg>,
     waiters: WaiterRegistry,
 ) -> Result<bool, AppError> {
+    dispatch_inbox_with_watch(store, home, id, callback, waiters, None).await
+}
+
+async fn dispatch_inbox_with_watch(
+    store: ActorRef<StoreMsg>,
+    home: Home,
+    id: TaskId,
+    callback: ActorRef<CallbackMsg>,
+    waiters: WaiterRegistry,
+    claude_watch: Option<ClaudeWatchControl>,
+) -> Result<bool, AppError> {
     loop {
         let Some(entry) = call(&store, |reply| StoreMsg::EarliestInbox { id, reply }).await? else {
+            if let Some(watch) = &claude_watch {
+                watch.clear(id);
+            }
             return Ok(true);
         };
         let (attempts, last_error) = match &entry.delivery {
@@ -449,7 +687,12 @@ pub(crate) async fn dispatch_inbox(
             DeliveryState::AwaitingThread {
                 attempts, reason, ..
             } => (*attempts, Some(reason.clone())),
-            _ => return Ok(true),
+            _ => {
+                if let Some(watch) = &claude_watch {
+                    watch.clear(id);
+                }
+                return Ok(true);
+            }
         };
         let seq = entry.event.seq;
         let route = call(&store, |reply| StoreMsg::OriginRoute { id, reply })
@@ -475,6 +718,7 @@ pub(crate) async fn dispatch_inbox(
         } else {
             None
         };
+        let mut claude_wait: Option<Option<RegistrySnapshot>> = None;
         let outcome = if attempts >= 3 {
             AttemptOutcome::Settle(DeliveryOutcome::Permanent(last_error.unwrap_or_else(
                 || "queue attempt budget exhausted after daemon restart".into(),
@@ -542,7 +786,12 @@ pub(crate) async fn dispatch_inbox(
                     resumption,
                     active_turn: EventClass::task_active_turn(event.event),
                 };
-                attempt.run(&callback).await?
+                let sessions = claude_watch
+                    .as_ref()
+                    .map(|watch| watch.sessions_path().to_path_buf());
+                let (outcome, wait_baseline) = attempt.run_with_claude(&callback, sessions).await?;
+                claude_wait = wait_baseline;
+                outcome
             }
         };
         let (outcome, failed_wake) =
@@ -592,6 +841,12 @@ pub(crate) async fn dispatch_inbox(
                 }
             }
             DeliveryState::AwaitingThread { .. } => {
+                if let Some(watch) = &claude_watch {
+                    match claude_wait {
+                        Some(baseline) => watch.mark_waiting(id, baseline),
+                        None => watch.clear(id),
+                    }
+                }
                 if let Some(failure @ WakeFailure::Waiting { .. }) = failed_wake {
                     let _ = callback.cast(CallbackMsg::WakeFailed {
                         thread: route.thread,
@@ -845,6 +1100,17 @@ impl OriginAttempt {
     }
 
     async fn run(self, callback: &ActorRef<CallbackMsg>) -> Result<AttemptOutcome, AppError> {
+        let (outcome, _) = self.run_with_claude(callback, None).await?;
+        Ok(outcome)
+    }
+
+    /// Run one delivery attempt, also returning a Claude registry baseline when
+    /// the attempt targeted a Claude session (or hit a blocked pending T3 send)
+    async fn run_with_claude(
+        self,
+        callback: &ActorRef<CallbackMsg>,
+        claude_sessions: Option<PathBuf>,
+    ) -> Result<(AttemptOutcome, Option<Option<RegistrySnapshot>>), AppError> {
         let (attempt, retry) = run_blocking("pending T3 retry", move || {
             let retry = retry_pending_t3(
                 &self.context,
@@ -859,34 +1125,54 @@ impl OriginAttempt {
         .await?;
         let retry = match retry {
             Ok(retry) => retry,
-            Err(error) => return Ok(AttemptOutcome::from_send(Err(error))),
+            Err(error) => return Ok((AttemptOutcome::from_send(Err(error)), None)),
         };
         match retry {
-            Some(PendingRetry::Delivered) => Ok(AttemptOutcome::Settle(DeliveryOutcome::Delivered)),
-            Some(PendingRetry::Uncertain(reason)) => {
-                Ok(AttemptOutcome::Settle(DeliveryOutcome::Retryable(reason)))
+            Some(PendingRetry::Delivered) => {
+                Ok((AttemptOutcome::Settle(DeliveryOutcome::Delivered), None))
             }
-            Some(PendingRetry::Blocked(reason)) => Ok(AttemptOutcome::WakeFailed(reason)),
-            None => attempt.route(callback).await,
+            Some(PendingRetry::Uncertain(reason)) => Ok((
+                AttemptOutcome::Settle(DeliveryOutcome::Retryable(reason)),
+                None,
+            )),
+            Some(PendingRetry::Blocked(reason)) => Ok((
+                AttemptOutcome::WakeFailed(reason),
+                claude_sessions.map(|_| None),
+            )),
+            None => attempt.route(callback, claude_sessions).await,
         }
     }
 
-    async fn route(self, callback: &ActorRef<CallbackMsg>) -> Result<AttemptOutcome, AppError> {
+    async fn route(
+        self,
+        callback: &ActorRef<CallbackMsg>,
+        claude_sessions: Option<PathBuf>,
+    ) -> Result<(AttemptOutcome, Option<Option<RegistrySnapshot>>), AppError> {
         let lookup = self.context.clone();
         let thread = self.thread;
-        let origin = run_blocking("origin callback lookup", move || {
-            find_saved_inbox_origin(&lookup, thread)
+        let (before_lookup, origin) = run_blocking("origin callback lookup", move || {
+            // snapshot before lookup so a Claude session written concurrently
+            // with or right after lookup is still detected on the first poll
+            let before = claude_sessions.as_deref().map(registry_snapshot);
+            let origin = find_saved_inbox_origin(&lookup, thread);
+            (before, origin)
         })
         .await?;
-        match origin {
-            Ok(OriginSession::Reachable(origin)) => self.send(origin).await,
-            Ok(OriginSession::T3Claude(origin)) => self.send_t3_claude(origin).await,
-            Ok(OriginSession::Stopped) => self.wake(callback).await,
-            Ok(OriginSession::T3Antigravity) => self.wake_antigravity().await,
-            Ok(OriginSession::T3Codex) => self.wake_codex().await,
-            Ok(OriginSession::Codex) => self.send_codex(None).await,
-            Err(error) => Ok(AttemptOutcome::Settle(DeliveryOutcome::Retryable(error))),
-        }
+        let claude_wait = matches!(
+            origin,
+            Ok(OriginSession::Reachable(_) | OriginSession::T3Claude(_) | OriginSession::Stopped)
+        )
+        .then_some(before_lookup);
+        let outcome = match origin {
+            Ok(OriginSession::Reachable(origin)) => self.send(origin).await?,
+            Ok(OriginSession::T3Claude(origin)) => self.send_t3_claude(origin).await?,
+            Ok(OriginSession::Stopped) => self.wake(callback).await?,
+            Ok(OriginSession::T3Antigravity) => self.wake_antigravity().await?,
+            Ok(OriginSession::T3Codex) => self.wake_codex().await?,
+            Ok(OriginSession::Codex) => self.send_codex(None).await?,
+            Err(error) => AttemptOutcome::Settle(DeliveryOutcome::Retryable(error)),
+        };
+        Ok((outcome, claude_wait))
     }
 
     async fn send(self, origin: ReachableOrigin) -> Result<AttemptOutcome, AppError> {
@@ -1040,8 +1326,48 @@ async fn run_blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{AttemptOutcome, WakeFailure};
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ractor::{Actor, ActorProcessingErr, ActorRef};
+    use tempfile::tempdir;
+
+    use super::{
+        ALERT_TTL, ALERTED_THREADS_CAP, AttemptOutcome, CallbackMsg, ClaudeWatchControl,
+        T3_WAKE_INTERVAL, WakeFailure, WakeMemory, registry_snapshot, watch_claude_sessions,
+    };
+    use crate::domain::{TaskId, ThreadId};
     use crate::events::DeliveryOutcome;
+
+    struct RetryCounter(Arc<AtomicUsize>);
+
+    impl Actor for RetryCounter {
+        type Msg = CallbackMsg;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            (): (),
+        ) -> Result<(), ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _state: &mut (),
+        ) -> Result<(), ActorProcessingErr> {
+            if matches!(message, CallbackMsg::RetryInbox) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
 
     #[test]
     fn codex_queue_fallback_settles_as_delivered_with_a_wake_failure() {
@@ -1054,5 +1380,132 @@ mod tests {
             result.1,
             Some(WakeFailure::CodexQueued { reason }) if reason == "T3 is unavailable"
         ));
+    }
+
+    #[test]
+    fn wake_memory_prunes_expired_entries_and_caps_alerted_threads() {
+        let mut memory = WakeMemory::default();
+        let t0 = Instant::now();
+        let thread_a = ThreadId(uuid::Uuid::now_v7());
+        let thread_b = ThreadId(uuid::Uuid::now_v7());
+
+        assert!(memory.claim_wake_at(thread_a, t0));
+        assert!(!memory.claim_wake_at(thread_a, t0 + Duration::from_secs(60)));
+        assert_eq!(memory.wake_times.len(), 1);
+
+        // claiming another thread once the interval passed prunes the expired entry
+        let after_wake = t0 + T3_WAKE_INTERVAL;
+        assert!(memory.claim_wake_at(thread_b, after_wake));
+        assert_eq!(memory.wake_times.len(), 1);
+        assert!(!memory.wake_times.contains_key(&thread_a));
+        assert!(memory.claim_wake_at(thread_a, after_wake));
+
+        // alert deduplication holds until TTL expires, while Undelivered always alerts
+        let waiting = WakeFailure::Waiting {
+            reason: "stopped".into(),
+        };
+        let undelivered = WakeFailure::Undelivered {
+            reason: "gave up".into(),
+        };
+        assert!(memory.record_alert_at(thread_a, &waiting, t0));
+        assert!(!memory.record_alert_at(thread_a, &waiting, t0 + Duration::from_secs(60)));
+        assert!(memory.record_alert_at(thread_a, &undelivered, t0 + Duration::from_secs(60)));
+        assert!(memory.is_alerted_at(&thread_a, t0 + Duration::from_secs(60)));
+
+        let expired = t0 + Duration::from_secs(60) + ALERT_TTL;
+        assert!(!memory.is_alerted_at(&thread_a, expired));
+        memory.prune_at(expired);
+        assert!(memory.alerted_threads.is_empty());
+        assert!(memory.record_alert_at(thread_a, &waiting, expired));
+
+        // cap evicts the oldest alerted thread so dead threads cannot grow RAM forever
+        let mut capped = WakeMemory::default();
+        let mut first = None;
+        for index in 0..ALERTED_THREADS_CAP {
+            let thread = ThreadId(uuid::Uuid::now_v7());
+            if first.is_none() {
+                first = Some(thread);
+            }
+            assert!(capped.record_alert_at(
+                thread,
+                &waiting,
+                t0 + Duration::from_millis(u64::try_from(index).unwrap())
+            ));
+        }
+        assert_eq!(capped.alerted_threads.len(), ALERTED_THREADS_CAP);
+        let newest = ThreadId(uuid::Uuid::now_v7());
+        assert!(capped.record_alert_at(
+            newest,
+            &waiting,
+            t0 + Duration::from_millis(u64::try_from(ALERTED_THREADS_CAP).unwrap())
+        ));
+        assert_eq!(capped.alerted_threads.len(), ALERTED_THREADS_CAP);
+        assert!(!capped.alerted_threads.contains_key(&first.unwrap()));
+        assert!(capped.alerted_threads.contains_key(&newest));
+    }
+
+    #[tokio::test]
+    async fn watch_claude_sessions_stays_idle_when_empty_and_wakes_only_while_claude_items_wait() {
+        let dir = tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+
+        let retries = Arc::new(AtomicUsize::new(0));
+        let (actor, actor_handle) = Actor::spawn(None, RetryCounter(Arc::clone(&retries)), ())
+            .await
+            .unwrap();
+        let (control, rx) = ClaudeWatchControl::new(sessions.clone());
+        let watcher = tokio::spawn(watch_claude_sessions(
+            sessions.clone(),
+            actor.clone(),
+            rx,
+            Duration::from_millis(25),
+            Duration::from_millis(10),
+        ));
+
+        // idle: registry changes must not trigger polling or retries
+        fs::write(sessions.join("idle.json"), "{}").unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+
+        // Claude task enters waiting: watcher wakes and detects new session promptly
+        let task_a = TaskId::new();
+        let baseline = registry_snapshot(&sessions);
+        control.mark_waiting(task_a, Some(baseline));
+        fs::write(sessions.join("session-a.json"), "{}").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while retries.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // a session file written between baseline snapshot and mark_waiting is still caught
+        let before = retries.load(Ordering::SeqCst);
+        let task_b = TaskId::new();
+        let race_baseline = registry_snapshot(&sessions);
+        fs::write(sessions.join("session-b.json"), "{}").unwrap();
+        control.mark_waiting(task_b, Some(race_baseline));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while retries.load(Ordering::SeqCst) <= before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // once all Claude tasks drain, the watcher parks again and stops polling
+        control.clear(task_a);
+        control.clear(task_b);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let drained = retries.load(Ordering::SeqCst);
+        fs::write(sessions.join("after-drain.json"), "{}").unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(retries.load(Ordering::SeqCst), drained);
+
+        watcher.abort();
+        actor.stop(None);
+        actor_handle.await.unwrap();
     }
 }

@@ -18,9 +18,10 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::MissedTickBehavior;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use super::actors::store::StoreChanges;
 use super::actors::{StoreMsg, SupervisorMsg, call};
 use super::thread_api::caller_t3_here;
 use super::thread_api::find_on;
@@ -365,32 +366,45 @@ pub(super) async fn end_lost(state: &AppState, record: &ServiceRecord) {
 /// End services whose worker vanished, for as long as the daemon runs
 ///
 /// It also covers a daemon restart: services keep running under their
-/// workers, and only those whose worker is gone are ended
+/// workers, and only those whose worker is gone are ended. Sleeps on store
+/// changes while no live services exist instead of polling every 2 seconds
 pub(super) async fn run(state: AppState) {
-    let mut tick = tokio::time::interval(LIVENESS_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    run_with_observer(state, |_| {}).await;
+}
+
+async fn run_with_observer(state: AppState, mut on_pass: impl FnMut(bool)) {
+    let changes = StoreChanges::subscribe(&state.store).await;
+    let mut next_check: Option<Instant> = None;
     loop {
-        tick.tick().await;
-        let records = match call(&state.store, |reply| StoreMsg::ListServices {
-            owner: None,
-            ended: false,
-            reply,
-        })
-        .await
-        {
-            Ok(records) => records,
+        changes.changed_or(next_check).await;
+        next_check = match liveness_pass(&state).await {
+            Ok(has_live) => {
+                on_pass(has_live);
+                has_live.then(|| Instant::now() + LIVENESS_INTERVAL)
+            }
             Err(error) => {
                 warn!("service liveness check: {error}");
-                continue;
+                Some(Instant::now() + LIVENESS_INTERVAL)
             }
         };
-        // a row without a worker is still being started by its route
-        for record in records.iter().filter(|record| record.worker_pid.is_some()) {
-            if !worker_alive(&state, record.service.id) {
-                end_lost(&state, record).await;
-            }
+    }
+}
+
+/// Check live services' workers once, returning whether any live services existed
+async fn liveness_pass(state: &AppState) -> Result<bool, AppError> {
+    let records = call(&state.store, |reply| StoreMsg::ListServices {
+        owner: None,
+        ended: false,
+        reply,
+    })
+    .await?;
+    // a row without a worker is still being started by its route
+    for record in records.iter().filter(|record| record.worker_pid.is_some()) {
+        if !worker_alive(state, record.service.id) {
+            end_lost(state, record).await;
         }
     }
+    Ok(!records.is_empty())
 }
 
 /// What the owner scan remembers between runs: scans in a row that found a
@@ -480,4 +494,179 @@ pub(crate) async fn scan(state: &AppState, memory: &mut OwnerMemory) {
 
 fn reference(owned: &Owned) -> String {
     owner_reference(owned.owner, owned.owner_t3.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use chrono::Utc;
+    use ractor::Actor;
+    use tempfile::tempdir;
+    use tokio::sync::watch;
+
+    use super::run_with_observer;
+    use crate::config::MemoryConfig;
+    use crate::daemon::actors::memory::MemoryLimits;
+    use crate::daemon::actors::{StoreMsg, SupervisorActor, SupervisorArgs, SupervisorMsg, call};
+    use crate::daemon::{AppState, DaemonLocks, message_receiver, retention, standing, temporary};
+    use crate::domain::{TaskEnv, ThreadId};
+    use crate::files::StreamSlots;
+    use crate::fleet::FleetState;
+    use crate::fleet::directory::LocalMachine;
+    use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
+    use crate::home::Home;
+    use crate::machine::{LocalIdentity, MachineName};
+    use crate::power::Presence;
+    use crate::retention::RetentionConfig;
+    use crate::service::{Owned, Readiness, Service, ServiceEnd, ServiceId, ServiceKind};
+    use crate::submission::{CallbackContext, CallbackExecutable};
+
+    #[tokio::test]
+    async fn liveness_loop_sleeps_when_idle_and_wakes_on_service_start() {
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        let limits = MemoryLimits::new(&MemoryConfig::default());
+        let (supervisor, sup_handle) = Actor::spawn(
+            None,
+            SupervisorActor,
+            SupervisorArgs::new(home.clone(), None).with_memory(limits.clone()),
+        )
+        .await
+        .unwrap();
+        let store = call(&supervisor, |reply| SupervisorMsg::GetStore { reply })
+            .await
+            .unwrap();
+        let waiters = call(&supervisor, |reply| SupervisorMsg::GetWaiters { reply })
+            .await
+            .unwrap();
+        let memory = call(&supervisor, |reply| SupervisorMsg::GetMemory { reply })
+            .await
+            .unwrap();
+        let (_tx, shutdown) = watch::channel(false);
+        let (retention_handle, _rx) = retention::Retention::new(RetentionConfig::default());
+        let state = AppState {
+            home: home.clone(),
+            store: store.clone(),
+            supervisor: supervisor.clone(),
+            web: None,
+            content: None,
+            content_https_port: None,
+            stream_slots: StreamSlots::new(),
+            machine: LocalMachine {
+                identity: LocalIdentity::start(&home).unwrap(),
+                name: MachineName::parse("svc-test").unwrap(),
+                protocol: SUPPORTED_PROTOCOLS,
+            },
+            fleet: FleetState::Disabled,
+            presence: Presence::start(Default::default()),
+            message_receiver: message_receiver::MessageReceiver::default(),
+            locks: DaemonLocks::default(),
+            thread_titles: None,
+            waiters,
+            shutdown,
+            ci: Default::default(),
+            memory,
+            memory_limits: limits,
+            retention: retention_handle,
+            pools: None,
+            fleet_link: None,
+            temporary: temporary::Member::new(false),
+            standing: standing::StandingServices::default(),
+            _t3_state: crate::t3::T3State::install(&dir.path().join("t3")),
+        };
+
+        let passes = Arc::new(AtomicUsize::new(0));
+        let passes_ref = Arc::clone(&passes);
+        let loop_task = tokio::spawn(run_with_observer(state.clone(), move |_| {
+            passes_ref.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // startup runs one pass and then sleeps without ticking every 2 seconds
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while passes.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        assert_eq!(
+            passes.load(Ordering::SeqCst),
+            1,
+            "idle loop ticked on 2s cadence"
+        );
+
+        // inserting a live service wakes the loop immediately via StoreChanges
+        let id = ServiceId::new();
+        let service = Service {
+            id,
+            name: "ephemeral".into(),
+            cwd: dir.path().to_path_buf(),
+            command: vec!["sleep".into(), "60".into()],
+            readiness: Readiness::Spawned,
+            ready_timeout: Duration::from_secs(5),
+            created_at: Utc::now(),
+            kind: ServiceKind::Owned(Owned {
+                owner: ThreadId::DETACHED,
+                owner_t3: None,
+                callback: CallbackContext {
+                    env: TaskEnv {
+                        path: "/bin".into(),
+                        home: dir.path().display().to_string(),
+                    },
+                    cwd: dir.path().to_path_buf(),
+                    codex: CallbackExecutable::Unavailable {
+                        reason: "unused".into(),
+                    },
+                },
+                max: Duration::from_secs(60),
+            }),
+        };
+        call(&store, |reply| StoreMsg::InsertService {
+            service: Box::new(service),
+            reply,
+        })
+        .await
+        .unwrap();
+        call(&store, |reply| StoreMsg::SetServiceWorker {
+            id,
+            pid: 999_999,
+            reply,
+        })
+        .await
+        .unwrap();
+
+        // with no held worker lock, the woken pass ends the service as Lost well under 2s
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let record = call(&store, |reply| StoreMsg::GetService { id, reply })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(record.ending, Some(ending) if ending.end == ServiceEnd::Lost) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // once no live services remain, the loop settles back to idle
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let settled = passes.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        assert_eq!(passes.load(Ordering::SeqCst), settled);
+
+        loop_task.abort();
+        supervisor.stop(None);
+        sup_handle.await.unwrap();
+    }
 }
