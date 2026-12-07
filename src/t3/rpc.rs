@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -30,6 +30,10 @@ use crate::callback::send_check::SendCheck;
 
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+const REQUEST_QUEUED: u8 = 0;
+const REQUEST_WRITING: u8 = 1;
+const REQUEST_CANCELLED: u8 = 2;
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -74,7 +78,6 @@ pub(super) struct WsConnection {
     id: u64,
     cmd_tx: mpsc::UnboundedSender<MuxCommand>,
     alive: Arc<AtomicBool>,
-    in_flight: Arc<AtomicUsize>,
     next_request: Arc<AtomicU64>,
 }
 
@@ -83,7 +86,7 @@ enum MuxCommand {
         id: String,
         frame: String,
         deadline: Instant,
-        before_send: Option<SendCheck>,
+        state: Arc<AtomicU8>,
         reply: oneshot::Sender<Result<Exit, CallError>>,
     },
     Cancel {
@@ -144,20 +147,13 @@ impl WsConnection {
 
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let alive = Arc::new(AtomicBool::new(true));
-        let in_flight = Arc::new(AtomicUsize::new(0));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_mux(
-            socket,
-            cmd_rx,
-            Arc::clone(&alive),
-            Arc::clone(&in_flight),
-        ));
+        tokio::spawn(run_mux(socket, cmd_rx, Arc::clone(&alive)));
 
         Ok(Self {
             id,
             cmd_tx,
             alive,
-            in_flight,
             next_request: Arc::new(AtomicU64::new(1)),
         })
     }
@@ -170,11 +166,6 @@ impl WsConnection {
         self.alive.load(Ordering::Acquire) && !self.cmd_tx.is_closed()
     }
 
-    /// Whether any RPC has been written on this socket and still awaits its `Exit`
-    pub(super) fn has_in_flight(&self) -> bool {
-        self.in_flight.load(Ordering::Acquire) > 0
-    }
-
     /// Stop accepting new requests on this socket immediately
     pub(super) fn mark_draining(&self) {
         self.alive.store(false, Ordering::Release);
@@ -182,10 +173,10 @@ impl WsConnection {
 
     /// Send one Effect-RPC request and await its matching `Exit` before `deadline`
     ///
-    /// When `before_send` is set, the multiplexer runs it on a blocking thread
-    /// immediately before writing request bytes onto the WebSocket, so a
-    /// blocking eligibility check never panics on Tokio and never races behind
-    /// earlier queued writes
+    /// When `before_send` is set, it runs on a blocking thread right before
+    /// queuing the WebSocket frame, so a slow or blocking eligibility check
+    /// neither panics on Tokio nor stalls reads/writes for other concurrent
+    /// RPCs on the shared socket
     pub(super) async fn call_checked(
         &self,
         tag: &str,
@@ -198,6 +189,45 @@ impl WsConnection {
                 failure: ApiFailure::Unavailable("T3 WebSocket is closed".into()),
                 sent: false,
             });
+        }
+        if let Some(check) = before_send {
+            let Some(left) = remaining_call(deadline) else {
+                return Err(CallError {
+                    failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
+                    sent: false,
+                });
+            };
+            // run on a blocking thread because production SendCheck calls Handle::block_on,
+            // and keep it outside run_mux so a slow check never stalls other RPCs
+            match time::timeout(left, tokio::task::spawn_blocking(move || check())).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(send_failure))) => {
+                    return Err(CallError {
+                        failure: ApiFailure::Delivery(send_failure),
+                        sent: false,
+                    });
+                }
+                Ok(Err(join_err)) => {
+                    return Err(CallError {
+                        failure: ApiFailure::Unavailable(format!(
+                            "eligibility check worker failed: {join_err}"
+                        )),
+                        sent: false,
+                    });
+                }
+                Err(_) => {
+                    return Err(CallError {
+                        failure: ApiFailure::Unavailable("T3 eligibility check timed out".into()),
+                        sent: false,
+                    });
+                }
+            }
+            if !self.is_alive() {
+                return Err(CallError {
+                    failure: ApiFailure::Unavailable("T3 WebSocket is closed".into()),
+                    sent: false,
+                });
+            }
         }
         let Some(wait) = remaining_call(deadline) else {
             return Err(CallError {
@@ -217,6 +247,7 @@ impl WsConnection {
             "headers": []
         })
         .to_string();
+        let state = Arc::new(AtomicU8::new(REQUEST_QUEUED));
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .cmd_tx
@@ -224,7 +255,7 @@ impl WsConnection {
                 id: id.clone(),
                 frame,
                 deadline,
-                before_send,
+                state: Arc::clone(&state),
                 reply: reply_tx,
             })
             .is_err()
@@ -235,10 +266,11 @@ impl WsConnection {
             });
         }
 
-        // clean up the pending entry if the caller cancels this future mid-flight
+        // clean up or interrupt the pending entry if the caller cancels this future mid-flight
         let mut cancel_guard = CancelOnDrop {
             cmd_tx: self.cmd_tx.clone(),
             id: Some(id.clone()),
+            state: Arc::clone(&state),
         };
 
         match time::timeout(wait, reply_rx).await {
@@ -248,16 +280,31 @@ impl WsConnection {
             }
             Ok(Err(_)) => {
                 cancel_guard.disarm();
+                let sent = state.load(Ordering::Acquire) == REQUEST_WRITING;
                 Err(CallError {
                     failure: ApiFailure::Unavailable(
                         "T3 closed the WebSocket before the RPC reply".into(),
                     ),
-                    sent: true,
+                    sent,
                 })
             }
             Err(_) => {
                 cancel_guard.disarm();
-                // close an idle wedged/trickling socket so the next call reconnects cleanly
+                if state
+                    .compare_exchange(
+                        REQUEST_QUEUED,
+                        REQUEST_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return Err(CallError {
+                        failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
+                        sent: false,
+                    });
+                }
+                // write already started: send a request-scoped Interrupt and close if idle
                 let _ = self.cmd_tx.send(MuxCommand::Cancel {
                     id,
                     close_if_idle: true,
@@ -300,6 +347,7 @@ impl WsConnection {
 struct CancelOnDrop {
     cmd_tx: mpsc::UnboundedSender<MuxCommand>,
     id: Option<String>,
+    state: Arc<AtomicU8>,
 }
 
 impl CancelOnDrop {
@@ -310,7 +358,17 @@ impl CancelOnDrop {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
+        if let Some(id) = self.id.take()
+            && self
+                .state
+                .compare_exchange(
+                    REQUEST_QUEUED,
+                    REQUEST_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
             let _ = self.cmd_tx.send(MuxCommand::Cancel {
                 id,
                 close_if_idle: false,
@@ -323,7 +381,6 @@ async fn run_mux(
     mut socket: WebSocketStream<TcpStream>,
     mut cmd_rx: mpsc::UnboundedReceiver<MuxCommand>,
     alive: Arc<AtomicBool>,
-    in_flight: Arc<AtomicUsize>,
 ) {
     let mut pending: HashMap<String, oneshot::Sender<Result<Exit, CallError>>> = HashMap::new();
     let mut draining = false;
@@ -340,72 +397,57 @@ async fn run_mux(
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(MuxCommand::Request { id, frame, deadline, before_send, reply }) => {
+                    Some(MuxCommand::Request { id, frame, deadline, state, reply }) => {
                         if reply.is_closed() {
+                            let _ = state.compare_exchange(
+                                REQUEST_QUEUED,
+                                REQUEST_CANCELLED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
                             continue;
                         }
-                        if draining {
+                        if draining || !alive.load(Ordering::Acquire) {
+                            let _ = state.compare_exchange(
+                                REQUEST_QUEUED,
+                                REQUEST_CANCELLED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
                             let _ = reply.send(Err(CallError {
-                                failure: ApiFailure::Unavailable("T3 WebSocket is draining".into()),
+                                failure: ApiFailure::Unavailable("T3 WebSocket is closing".into()),
                                 sent: false,
                             }));
                             continue;
                         }
-                        if let Some(check) = before_send {
-                            let Some(left) = remaining_call(deadline) else {
-                                let _ = reply.send(Err(CallError {
-                                    failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
-                                    sent: false,
-                                }));
-                                continue;
-                            };
-                            // run on a blocking thread because production SendCheck calls Handle::block_on
-                            let check_result = time::timeout(
-                                left,
-                                tokio::task::spawn_blocking(move || check()),
-                            )
-                            .await;
-                            match check_result {
-                                Ok(Ok(Ok(()))) => {}
-                                Ok(Ok(Err(send_failure))) => {
-                                    let _ = reply.send(Err(CallError {
-                                        failure: ApiFailure::Delivery(send_failure),
-                                        sent: false,
-                                    }));
-                                    continue;
-                                }
-                                Ok(Err(join_err)) => {
-                                    let _ = reply.send(Err(CallError {
-                                        failure: ApiFailure::Unavailable(format!(
-                                            "eligibility check worker failed: {join_err}"
-                                        )),
-                                        sent: false,
-                                    }));
-                                    continue;
-                                }
-                                Err(_) => {
-                                    let _ = reply.send(Err(CallError {
-                                        failure: ApiFailure::Unavailable(
-                                            "T3 eligibility check timed out".into(),
-                                        ),
-                                        sent: false,
-                                    }));
-                                    continue;
-                                }
-                            }
-                        }
                         let Some(left) = remaining_call(deadline) else {
+                            let _ = state.compare_exchange(
+                                REQUEST_QUEUED,
+                                REQUEST_CANCELLED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
                             let _ = reply.send(Err(CallError {
                                 failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
                                 sent: false,
                             }));
                             continue;
                         };
+                        if state
+                            .compare_exchange(
+                                REQUEST_QUEUED,
+                                REQUEST_WRITING,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            continue;
+                        }
                         let write_limit = left.min(WS_WRITE_TIMEOUT);
                         match time::timeout(write_limit, socket.send(Message::text(frame))).await {
                             Ok(Ok(())) => {
                                 pending.insert(id, reply);
-                                in_flight.store(pending.len(), Ordering::Release);
                             }
                             Ok(Err(error)) => {
                                 let detail = format!("send RPC: {error}");
@@ -428,8 +470,34 @@ async fn run_mux(
                         }
                     }
                     Some(MuxCommand::Cancel { id, close_if_idle }) => {
-                        pending.remove(&id);
-                        in_flight.store(pending.len(), Ordering::Release);
+                        let was_pending = pending.remove(&id).is_some();
+                        if was_pending {
+                            let interrupt = json!({
+                                "_tag": "Interrupt",
+                                "requestId": id,
+                            })
+                            .to_string();
+                            match time::timeout(
+                                WS_WRITE_TIMEOUT,
+                                socket.send(Message::text(interrupt)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    failure = Some(ApiFailure::Unavailable(format!(
+                                        "send RPC interrupt: {error}"
+                                    )));
+                                    break;
+                                }
+                                Err(_) => {
+                                    failure = Some(ApiFailure::Unavailable(
+                                        "send RPC interrupt timed out".into(),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
                         if close_if_idle && pending.is_empty() {
                             break;
                         }
@@ -477,7 +545,6 @@ async fn run_mux(
                                         if let Some(req_id) = request_id_string(entry.get("requestId"))
                                             && let Some(reply) = pending.remove(&req_id)
                                         {
-                                            in_flight.store(pending.len(), Ordering::Release);
                                             let outcome = decode_exit(entry.get("exit")).map_err(
                                                 |error| CallError {
                                                     failure: error,
@@ -568,12 +635,17 @@ async fn run_mux(
             sent: true,
         }));
     }
-    in_flight.store(0, Ordering::Release);
 
     // queued requests never touched the socket (`sent: false`), so callers can safely reconnect
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
-            MuxCommand::Request { reply, .. } => {
+            MuxCommand::Request { state, reply, .. } => {
+                let _ = state.compare_exchange(
+                    REQUEST_QUEUED,
+                    REQUEST_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 let _ = reply.send(Err(CallError {
                     failure: ApiFailure::Unavailable("T3 WebSocket closed".into()),
                     sent: false,
@@ -733,6 +805,238 @@ mod tests {
         );
         assert!(matches!(first, Ok(Exit::Success(val)) if val == json!({ "n": 1 })));
         assert!(matches!(second, Ok(Exit::Success(val)) if val == json!({ "n": 2 })));
+        conn.close().await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn slow_send_check_does_not_stall_concurrent_rpc_on_shared_socket() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_, mut socket) = ServerBuilder::new().accept(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_close() {
+                    break;
+                }
+                let Some(text) = message.as_text() else {
+                    continue;
+                };
+                let req: Value = serde_json::from_str(text).unwrap();
+                if req.get("_tag").and_then(Value::as_str) != Some("Request") {
+                    continue;
+                }
+                let reply = json!({
+                    "_tag": "Exit",
+                    "requestId": req["id"],
+                    "exit": { "_tag": "Success", "value": req["tag"] }
+                });
+                socket.send(Message::text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let conn =
+            WsConnection::connect(&origin, "ticket", Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+        let check_started = Arc::new(AtomicBool::new(false));
+        let check_started_flag = Arc::clone(&check_started);
+        let slow_check: crate::callback::send_check::SendCheck = Arc::new(move || {
+            check_started_flag.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(450));
+            Ok(())
+        });
+
+        let slow_conn = conn.clone();
+        let slow_task = tokio::spawn(async move {
+            slow_conn
+                .call_checked(
+                    "rpc.slow",
+                    &json!({}),
+                    Instant::now() + Duration::from_secs(2),
+                    Some(slow_check),
+                )
+                .await
+        });
+
+        while !check_started.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // an unrelated RPC completes immediately while the slow send check is running
+        let fast_started = Instant::now();
+        let fast = conn
+            .call_checked(
+                "rpc.fast",
+                &json!({}),
+                Instant::now() + Duration::from_millis(250),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(fast, Ok(Exit::Success(ref val)) if *val == json!("rpc.fast")),
+            "{fast:?}"
+        );
+        assert!(fast_started.elapsed() < Duration::from_millis(250));
+
+        let slow = slow_task.await.unwrap();
+        assert!(
+            matches!(slow, Ok(Exit::Success(ref val)) if *val == json!("rpc.slow")),
+            "{slow:?}"
+        );
+        conn.close().await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn canceling_in_flight_rpc_sends_interrupt_without_breaking_sibling_call() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let interrupts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let interrupts_server = Arc::clone(&interrupts);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_, mut socket) = ServerBuilder::new().accept(stream).await.unwrap();
+            let mut sibling_id: Option<String> = None;
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_close() {
+                    break;
+                }
+                let Some(text) = message.as_text() else {
+                    continue;
+                };
+                let frame: Value = serde_json::from_str(text).unwrap();
+                match frame.get("_tag").and_then(Value::as_str) {
+                    Some("Request") => {
+                        if frame["tag"] == "rpc.sibling" {
+                            sibling_id = Some(frame["id"].as_str().unwrap().to_owned());
+                        }
+                        // hold both until the first request times out and sends Interrupt
+                    }
+                    Some("Interrupt") => {
+                        interrupts_server
+                            .lock()
+                            .unwrap()
+                            .push(frame["requestId"].as_str().unwrap().to_owned());
+                        if let Some(id) = sibling_id.take() {
+                            let reply = json!({
+                                "_tag": "Exit",
+                                "requestId": id,
+                                "exit": { "_tag": "Success", "value": "sibling-ok" }
+                            });
+                            socket.send(Message::text(reply.to_string())).await.unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let conn =
+            WsConnection::connect(&origin, "ticket", Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+        let sibling_conn = conn.clone();
+        let sibling = tokio::spawn(async move {
+            sibling_conn
+                .call_checked(
+                    "rpc.sibling",
+                    &json!({}),
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                )
+                .await
+        });
+
+        let timed_out = conn
+            .call_checked(
+                "rpc.stuck",
+                &json!({}),
+                Instant::now() + Duration::from_millis(120),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(
+                timed_out,
+                Err(super::CallError {
+                    failure: ApiFailure::Unavailable(_),
+                    sent: true,
+                })
+            ),
+            "{timed_out:?}"
+        );
+
+        let sibling_res = sibling.await.unwrap();
+        assert!(
+            matches!(sibling_res, Ok(Exit::Success(ref val)) if *val == json!("sibling-ok")),
+            "{sibling_res:?}"
+        );
+        assert_eq!(interrupts.lock().unwrap().len(), 1);
+        conn.close().await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_send_check_never_writes_request_frame() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_server = Arc::clone(&received);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_, mut socket) = ServerBuilder::new().accept(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_close() {
+                    break;
+                }
+                if message.is_text() {
+                    received_server.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let conn =
+            WsConnection::connect(&origin, "ticket", Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+        let check_started = Arc::new(AtomicBool::new(false));
+        let check_started_flag = Arc::clone(&check_started);
+        let slow_check: crate::callback::send_check::SendCheck = Arc::new(move || {
+            check_started_flag.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(150));
+            Ok(())
+        });
+
+        let c = conn.clone();
+        let handle = tokio::spawn(async move {
+            let _ = c
+                .call_checked(
+                    "rpc.cancelled",
+                    &json!({}),
+                    Instant::now() + Duration::from_secs(2),
+                    Some(slow_check),
+                )
+                .await;
+        });
+
+        while !check_started.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        handle.abort();
+        let _ = handle.await;
+        // wait past the blocking check's completion to verify nothing was written
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(received.load(Ordering::Relaxed), 0);
         conn.close().await;
         let _ = server.await;
     }

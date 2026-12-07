@@ -21,7 +21,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -570,63 +570,100 @@ enum ConnectionState {
     ShutDown,
 }
 
-struct DisplacedSession {
+static NEXT_RETIRED_ID: AtomicU64 = AtomicU64::new(1);
+
+fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> StdMutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Clone)]
+struct RetiredSession {
     cli: T3Cli,
+    caller_env: Option<T3Env>,
     session_id: String,
     ws: Option<WsConnection>,
+    /// Serializes revocation of this session across background retirement and
+    /// shutdown so each session is revoked once even if one task is cancelled
+    revoke_lock: Arc<AsyncMutex<()>>,
 }
 
-impl DisplacedSession {
-    fn from_cached(session: CachedSession) -> Self {
+impl RetiredSession {
+    fn from_cached(session: CachedSession, caller_env: Option<&T3Env>) -> Self {
         Self {
             cli: session.cli,
+            caller_env: caller_env.cloned(),
             session_id: session.session_id,
             ws: session.ws,
+            revoke_lock: Arc::new(AsyncMutex::new(())),
         }
     }
 
-    /// Drain in-flight RPCs on the displaced socket before revoking its session
-    ///
-    /// When the socket is idle, drain and revoke complete immediately before
-    /// returning; when RPCs are still in flight on a healthy socket, draining
-    /// continues in the background so a routine session refresh never aborts
-    /// already-sent commands
-    async fn drain_and_revoke(self, fallback_cli: Option<T3Cli>) {
-        if let Some(ws) = &self.ws
-            && ws.has_in_flight()
-        {
-            ws.mark_draining();
-            tokio::spawn(async move {
-                if let Some(ws) = self.ws {
-                    ws.drain().await;
-                }
-                revoke_displaced(&self.cli, fallback_cli.as_ref(), &self.session_id).await;
-            });
-            return;
+    fn from_issued(issued: IssuedSession, caller_env: Option<&T3Env>) -> Self {
+        Self {
+            cli: issued.cli,
+            caller_env: caller_env.cloned(),
+            session_id: issued.session_id,
+            ws: None,
+            revoke_lock: Arc::new(AsyncMutex::new(())),
         }
-        if let Some(ws) = self.ws {
-            ws.drain().await;
-        }
-        revoke_displaced(&self.cli, fallback_cli.as_ref(), &self.session_id).await;
-    }
-
-    /// Close immediately and revoke (used on explicit shutdown)
-    async fn close_and_revoke(self, fallback_cli: Option<&T3Cli>) {
-        if let Some(ws) = self.ws {
-            ws.close().await;
-        }
-        revoke_displaced(&self.cli, fallback_cli, &self.session_id).await;
     }
 }
 
-async fn revoke_displaced(old_cli: &T3Cli, fallback_cli: Option<&T3Cli>, session_id: &str) {
-    // if T3 upgraded and removed the old version's binary, fall back to the new server's CLI
-    let cli = if old_cli.executable.is_file() {
-        old_cli
+async fn revoke_retired(
+    primary_env: &T3Env,
+    caller_env: Option<&T3Env>,
+    old_cli: &T3Cli,
+    session_id: &str,
+) {
+    // if T3 upgraded and removed the old version's binary, resolve the current CLI
+    if old_cli.executable.is_file() {
+        old_cli.revoke_session(session_id).await;
+        return;
+    }
+    let current_pid = load_runtime(&primary_env.userdata())
+        .map(|runtime| runtime.pid)
+        .unwrap_or(0);
+    if let Ok(fallback) = T3Cli::resolve_with_fallback(primary_env, caller_env, current_pid) {
+        fallback.revoke_session(session_id).await;
     } else {
-        fallback_cli.unwrap_or(old_cli)
+        old_cli.revoke_session(session_id).await;
+    }
+}
+
+fn spawn_retire(
+    env: T3Env,
+    retired: Arc<StdMutex<HashMap<u64, RetiredSession>>>,
+    shutting_down: Arc<AtomicBool>,
+    id: u64,
+) {
+    let Ok(handle) = Handle::try_current() else {
+        return;
     };
-    cli.revoke_session(session_id).await;
+    handle.spawn(async move {
+        let Some(entry) = lock_unpoisoned(&retired).get(&id).cloned() else {
+            return;
+        };
+        if let Some(ws) = entry.ws {
+            ws.drain().await;
+        }
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let _revoke_guard = entry.revoke_lock.lock().await;
+        if shutting_down.load(Ordering::Acquire) || !lock_unpoisoned(&retired).contains_key(&id) {
+            return;
+        }
+        revoke_retired(
+            &env,
+            entry.caller_env.as_ref(),
+            &entry.cli,
+            &entry.session_id,
+        )
+        .await;
+        lock_unpoisoned(&retired).remove(&id);
+    });
 }
 
 /// Caller-scoped view over a [`T3Client`] carrying the caller's saved [`T3Env`]
@@ -700,8 +737,9 @@ pub(crate) struct T3Client {
     session_ttl_arg: &'static str,
     refresh_margin: Duration,
     runtime: Option<Handle>,
-    shutting_down: AtomicBool,
+    shutting_down: Arc<AtomicBool>,
     has_session: AtomicBool,
+    retired: Arc<StdMutex<HashMap<u64, RetiredSession>>>,
     state: AsyncMutex<ConnectionState>,
 }
 
@@ -733,8 +771,9 @@ impl T3Client {
             session_ttl_arg,
             refresh_margin,
             runtime,
-            shutting_down: AtomicBool::new(false),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             has_session: AtomicBool::new(false),
+            retired: Arc::new(StdMutex::new(HashMap::new())),
             state: AsyncMutex::new(ConnectionState::Idle),
         })
     }
@@ -756,8 +795,9 @@ impl T3Client {
             session_ttl_arg: DEFAULT_SESSION_TTL_ARG,
             refresh_margin: DEFAULT_REFRESH_MARGIN,
             runtime: Handle::try_current().ok(),
-            shutting_down: AtomicBool::new(false),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             has_session: AtomicBool::new(true),
+            retired: Arc::new(StdMutex::new(HashMap::new())),
             state: AsyncMutex::new(ConnectionState::Authenticated(CachedSession {
                 target: ServerTarget { pid, origin },
                 descriptor,
@@ -787,20 +827,51 @@ impl T3Client {
         self.mode
     }
 
+    fn has_unrevoked_sessions(&self) -> bool {
+        self.has_session.load(Ordering::Acquire) || !lock_unpoisoned(&self.retired).is_empty()
+    }
+
+    /// Transfer a displaced session to the unified cleanup owner synchronously
+    /// before any `.await`, optionally starting background drain and revocation
+    /// off the request path
+    fn record_retired(&self, entry: RetiredSession, spawn: bool) {
+        if let Some(ws) = &entry.ws {
+            ws.mark_draining();
+        }
+        let id = NEXT_RETIRED_ID.fetch_add(1, Ordering::Relaxed);
+        lock_unpoisoned(&self.retired).insert(id, entry);
+        if spawn && !self.shutting_down.load(Ordering::Acquire) {
+            spawn_retire(
+                self.env.clone(),
+                Arc::clone(&self.retired),
+                Arc::clone(&self.shutting_down),
+                id,
+            );
+        }
+    }
+
+    fn retire_cached(&self, old: CachedSession, caller_env: Option<&T3Env>) {
+        self.record_retired(RetiredSession::from_cached(old, caller_env), true);
+    }
+
+    fn retire_issued(&self, issued: IssuedSession, caller_env: Option<&T3Env>) {
+        self.record_retired(RetiredSession::from_issued(issued, caller_env), false);
+    }
+
     async fn check_server_with_timeout_for_env(
         &self,
         timeout: Duration,
         caller_env: Option<&T3Env>,
     ) -> Result<ServerDescriptor, ApiFailure> {
         let deadline = Instant::now() + timeout;
-        let target = self.load_target()?;
         let mut state = self.lock_until(deadline).await?;
         if self.shutting_down.load(Ordering::Acquire) || matches!(*state, ConnectionState::ShutDown)
         {
             return Err(ApiFailure::Unavailable("T3 client is shutting down".into()));
         }
+        let target = self.load_target()?;
 
-        let displaced = match &*state {
+        match &*state {
             ConnectionState::Authenticated(session) if session.target == target => {
                 return Ok(session.descriptor.clone());
             }
@@ -811,34 +882,26 @@ impl T3Client {
                 return Ok(descriptor.clone());
             }
             ConnectionState::Authenticated(_) => {
-                match std::mem::replace(&mut *state, ConnectionState::Idle) {
-                    ConnectionState::Authenticated(old) => Some(DisplacedSession::from_cached(old)),
-                    _ => None,
+                if let ConnectionState::Authenticated(old) =
+                    std::mem::replace(&mut *state, ConnectionState::Idle)
+                {
+                    self.has_session.store(false, Ordering::Release);
+                    self.retire_cached(old, caller_env);
                 }
             }
             ConnectionState::Verified { .. } => {
                 *state = ConnectionState::Idle;
-                None
             }
-            ConnectionState::Idle | ConnectionState::ShutDown => None,
-        };
-        if displaced.is_some() {
-            self.has_session.store(false, Ordering::Release);
+            ConnectionState::Idle | ConnectionState::ShutDown => {}
         }
 
         let desc_timeout = remaining_deadline(deadline, "T3 environment check")?;
         let result = fetch_descriptor(&target.origin, desc_timeout).await;
-        let fallback_cli = T3Cli::resolve_with_fallback(&self.env, caller_env, target.pid).ok();
         if let Ok(descriptor) = &result {
             *state = ConnectionState::Verified {
                 target,
                 descriptor: descriptor.clone(),
             };
-        }
-        drop(state);
-
-        if let Some(old) = displaced {
-            old.drain_and_revoke(fallback_cli).await;
         }
         result
     }
@@ -859,36 +922,23 @@ impl T3Client {
     /// Sync cached state with the current `server-runtime.json`, revoking any
     /// session whose server PID or origin changed
     pub(crate) async fn invalidate_if_runtime_changed(&self) {
+        let mut state = self.state.lock().await;
         let current = self.load_target().ok();
-        let displaced = {
-            let mut state = self.state.lock().await;
-            let mismatch = match (&*state, &current) {
-                (ConnectionState::Authenticated(session), Some(target)) => {
-                    session.target != *target
-                }
-                (ConnectionState::Authenticated(_), None) => true,
-                (ConnectionState::Verified { target: cached, .. }, Some(target)) => {
-                    cached != target
-                }
-                (ConnectionState::Verified { .. }, None) => true,
-                _ => false,
-            };
-            if !mismatch {
-                return;
-            }
-            match std::mem::replace(&mut *state, ConnectionState::Idle) {
-                ConnectionState::Authenticated(old) => {
-                    self.has_session.store(false, Ordering::Release);
-                    Some(DisplacedSession::from_cached(old))
-                }
-                _ => None,
-            }
+        let mismatch = match (&*state, &current) {
+            (ConnectionState::Authenticated(session), Some(target)) => session.target != *target,
+            (ConnectionState::Authenticated(_), None) => true,
+            (ConnectionState::Verified { target: cached, .. }, Some(target)) => cached != target,
+            (ConnectionState::Verified { .. }, None) => true,
+            _ => false,
         };
-        if let Some(old) = displaced {
-            let fallback_cli = current
-                .as_ref()
-                .and_then(|target| T3Cli::resolve(&self.env, target.pid).ok());
-            old.drain_and_revoke(fallback_cli).await;
+        if !mismatch {
+            return;
+        }
+        if let ConnectionState::Authenticated(old) =
+            std::mem::replace(&mut *state, ConnectionState::Idle)
+        {
+            self.has_session.store(false, Ordering::Release);
+            self.retire_cached(old, None);
         }
     }
 
@@ -938,11 +988,13 @@ impl T3Client {
                         return Err(error);
                     }
                     // idle or draining socket closed before bytes were written; reconnect once
-                    self.invalidate_ws(conn_id).await;
+                    if let Err(lock_err) = self.invalidate_ws(conn_id, deadline).await {
+                        return Err(CallError::from(lock_err));
+                    }
                 }
                 Err(error) => {
                     if !ws.is_alive() {
-                        self.invalidate_ws(conn_id).await;
+                        let _ = self.invalidate_ws(conn_id, deadline).await;
                     }
                     return Err(error);
                 }
@@ -972,7 +1024,8 @@ impl T3Client {
                     .await
                     .map_err(ApiFailure::Unavailable)?;
             if matches!(response.status, 401 | 403) && !fresh && attempt == 0 {
-                self.invalidate_session(&session_id).await;
+                self.invalidate_session(&session_id, deadline, caller_env)
+                    .await?;
                 continue;
             }
             return Ok(response);
@@ -982,22 +1035,45 @@ impl T3Client {
         ))
     }
 
-    /// Close any open WebSocket and revoke the cached bearer session once
+    /// Close any open WebSockets and revoke every active or retired bearer session once
     pub(crate) async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
-        let displaced = {
+        {
             let mut state = self.state.lock().await;
             let previous = std::mem::replace(&mut *state, ConnectionState::ShutDown);
             self.has_session.store(false, Ordering::Release);
-            match previous {
-                ConnectionState::Authenticated(old) => Some(DisplacedSession::from_cached(old)),
-                ConnectionState::Idle
-                | ConnectionState::Verified { .. }
-                | ConnectionState::ShutDown => None,
+            if let ConnectionState::Authenticated(old) = previous {
+                self.record_retired(RetiredSession::from_cached(old, None), false);
             }
-        };
-        if let Some(old) = displaced {
-            old.close_and_revoke(None).await;
+        }
+        loop {
+            let batch: Vec<(u64, RetiredSession)> = {
+                let retired = lock_unpoisoned(&self.retired);
+                retired
+                    .iter()
+                    .map(|(&id, entry)| (id, entry.clone()))
+                    .collect()
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for (id, session) in batch {
+                if let Some(ws) = session.ws {
+                    ws.close().await;
+                }
+                let _revoke_guard = session.revoke_lock.lock().await;
+                if !lock_unpoisoned(&self.retired).contains_key(&id) {
+                    continue;
+                }
+                revoke_retired(
+                    &self.env,
+                    session.caller_env.as_ref(),
+                    &session.cli,
+                    &session.session_id,
+                )
+                .await;
+                lock_unpoisoned(&self.retired).remove(&id);
+            }
         }
     }
 
@@ -1034,14 +1110,13 @@ impl T3Client {
         deadline: Instant,
         caller_env: Option<&T3Env>,
     ) -> Result<(String, String, String, bool), ApiFailure> {
-        let target = self.load_target()?;
         let mut state = self.lock_until(deadline).await?;
         if self.shutting_down.load(Ordering::Acquire) || matches!(*state, ConnectionState::ShutDown)
         {
             return Err(ApiFailure::Unavailable("T3 client is shutting down".into()));
         }
+        let target = self.load_target()?;
 
-        let mut displaced: Option<DisplacedSession> = None;
         let cached_descriptor = match &*state {
             ConnectionState::Authenticated(session)
                 if session.target == target && !session.needs_refresh(self.refresh_margin) =>
@@ -1059,9 +1134,9 @@ impl T3Client {
                 if let ConnectionState::Authenticated(old) =
                     std::mem::replace(&mut *state, ConnectionState::Idle)
                 {
-                    displaced = Some(DisplacedSession::from_cached(old));
+                    self.has_session.store(false, Ordering::Release);
+                    self.retire_cached(old, caller_env);
                 }
-                self.has_session.store(false, Ordering::Release);
                 descriptor
             }
             ConnectionState::Verified {
@@ -1075,45 +1150,29 @@ impl T3Client {
             ConnectionState::Idle | ConnectionState::ShutDown => None,
         };
 
-        let issued_res = self
+        let (descriptor, issued) = self
             .authenticate_target(&target, cached_descriptor, None, deadline, caller_env)
-            .await;
+            .await?;
 
-        let new_cli_for_revoke = issued_res.as_ref().ok().map(|(_, s)| s.cli.clone());
-        let output = match issued_res {
-            Ok((descriptor, issued)) => {
-                if self.shutting_down.load(Ordering::Acquire) {
-                    drop(state);
-                    if let Some(old) = displaced {
-                        old.close_and_revoke(Some(&issued.cli)).await;
-                    }
-                    issued.cli.revoke_session(&issued.session_id).await;
-                    return Err(ApiFailure::Unavailable("T3 client is shutting down".into()));
-                }
-                let origin = target.origin.clone();
-                let session_id = issued.session_id.clone();
-                let token = issued.token.clone();
-                *state = ConnectionState::Authenticated(CachedSession {
-                    target,
-                    descriptor,
-                    cli: issued.cli,
-                    session_id: issued.session_id,
-                    token: issued.token,
-                    expires_at: issued.expires_at,
-                    ws: None,
-                    fresh_for_ws: true,
-                });
-                self.has_session.store(true, Ordering::Release);
-                Ok((origin, session_id, token, true))
-            }
-            Err(error) => Err(error),
-        };
-        drop(state);
-
-        if let Some(old) = displaced {
-            old.drain_and_revoke(new_cli_for_revoke).await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            self.retire_issued(issued, caller_env);
+            return Err(ApiFailure::Unavailable("T3 client is shutting down".into()));
         }
-        output
+        let origin = target.origin.clone();
+        let session_id = issued.session_id.clone();
+        let token = issued.token.clone();
+        *state = ConnectionState::Authenticated(CachedSession {
+            target,
+            descriptor,
+            cli: issued.cli,
+            session_id: issued.session_id,
+            token: issued.token,
+            expires_at: issued.expires_at,
+            ws: None,
+            fresh_for_ws: true,
+        });
+        self.has_session.store(true, Ordering::Release);
+        Ok((origin, session_id, token, true))
     }
 
     async fn authenticate_target(
@@ -1154,12 +1213,12 @@ impl T3Client {
         server_check: Option<ServerCheck>,
         caller_env: Option<&T3Env>,
     ) -> Result<(ServerDescriptor, WsConnection), ApiFailure> {
-        let target = self.load_target()?;
         let mut state = self.lock_until(deadline).await?;
         if self.shutting_down.load(Ordering::Acquire) || matches!(*state, ConnectionState::ShutDown)
         {
             return Err(ApiFailure::Unavailable("T3 client is shutting down".into()));
         }
+        let target = self.load_target()?;
 
         // fast path: same server, non-expiring token, live WebSocket
         if let ConnectionState::Authenticated(session) = &*state
@@ -1173,8 +1232,6 @@ impl T3Client {
             }
             return Ok((session.descriptor.clone(), ws.clone()));
         }
-
-        let mut displaced: Vec<DisplacedSession> = Vec::new();
 
         // ensure we have a valid `Authenticated` session for `target`
         let needs_new_session = match &*state {
@@ -1190,19 +1247,20 @@ impl T3Client {
         if needs_new_session {
             let cached_descriptor = match std::mem::replace(&mut *state, ConnectionState::Idle) {
                 ConnectionState::Authenticated(old) => {
-                    let descriptor = (old.target == target).then(|| old.descriptor.clone());
-                    displaced.push(DisplacedSession::from_cached(old));
+                    let descriptor = (server_check.is_none() && old.target == target)
+                        .then(|| old.descriptor.clone());
                     self.has_session.store(false, Ordering::Release);
+                    self.retire_cached(old, caller_env);
                     descriptor
                 }
                 ConnectionState::Verified {
                     target: cached,
                     descriptor,
-                } if cached == target => Some(descriptor),
+                } if server_check.is_none() && cached == target => Some(descriptor),
                 _ => None,
             };
 
-            match self
+            let (descriptor, issued) = self
                 .authenticate_target(
                     &target,
                     cached_descriptor,
@@ -1210,47 +1268,36 @@ impl T3Client {
                     deadline,
                     caller_env,
                 )
-                .await
-            {
-                Ok((descriptor, issued)) => {
-                    if self.shutting_down.load(Ordering::Acquire) {
-                        drop(state);
-                        for old in displaced {
-                            old.close_and_revoke(Some(&issued.cli)).await;
-                        }
-                        issued.cli.revoke_session(&issued.session_id).await;
-                        return Err(ApiFailure::Unavailable("T3 client is shutting down".into()));
-                    }
-                    *state = ConnectionState::Authenticated(CachedSession {
-                        target: target.clone(),
-                        descriptor,
-                        cli: issued.cli,
-                        session_id: issued.session_id,
-                        token: issued.token,
-                        expires_at: issued.expires_at,
-                        ws: None,
-                        fresh_for_ws: true,
-                    });
-                    self.has_session.store(true, Ordering::Release);
-                }
-                Err(error) => {
-                    drop(state);
-                    let fallback =
-                        T3Cli::resolve_with_fallback(&self.env, caller_env, target.pid).ok();
-                    for old in displaced {
-                        old.drain_and_revoke(fallback.clone()).await;
-                    }
-                    return Err(error);
-                }
+                .await?;
+            if self.shutting_down.load(Ordering::Acquire) {
+                self.retire_issued(issued, caller_env);
+                return Err(ApiFailure::Unavailable("T3 client is shutting down".into()));
             }
-        } else if let Some(check) = server_check
-            && let ConnectionState::Authenticated(session) = &*state
-        {
-            check(&session.descriptor).map_err(ApiFailure::Unavailable)?;
+            *state = ConnectionState::Authenticated(CachedSession {
+                target: target.clone(),
+                descriptor,
+                cli: issued.cli,
+                session_id: issued.session_id,
+                token: issued.token,
+                expires_at: issued.expires_at,
+                ws: None,
+                fresh_for_ws: true,
+            });
+            self.has_session.store(true, Ordering::Release);
+        } else if let Some(check) = server_check {
+            // a verified call opening a replacement socket must re-read the live
+            // descriptor so a same-port server restart cannot reuse a stale version
+            let left =
+                remaining_deadline(deadline, "T3 environment check")?.min(DESCRIPTOR_TIMEOUT);
+            let fresh = fetch_descriptor(&target.origin, left).await?;
+            if let ConnectionState::Authenticated(session) = &mut *state {
+                session.descriptor = fresh.clone();
+            }
+            check(&fresh).map_err(ApiFailure::Unavailable)?;
         }
 
         // open a fresh WebSocket, refreshing once if a cached token is rejected with 401/403
-        let result = loop {
+        loop {
             let (origin, token, descriptor, fresh_session) = match &mut *state {
                 ConnectionState::Authenticated(session) => (
                     session.target.origin.clone(),
@@ -1259,87 +1306,65 @@ impl T3Client {
                     std::mem::take(&mut session.fresh_for_ws),
                 ),
                 _ => {
-                    break Err(ApiFailure::Unavailable(
+                    return Err(ApiFailure::Unavailable(
                         "T3 session unavailable while opening WebSocket".into(),
                     ));
                 }
             };
 
-            let ticket_timeout = match remaining_deadline(deadline, "T3 WebSocket ticket") {
-                Ok(left) => left,
-                Err(error) => break Err(error),
-            };
+            let ticket_timeout = remaining_deadline(deadline, "T3 WebSocket ticket")?;
             let ticket = match issue_ticket(&origin, &token, ticket_timeout, fresh_session).await {
                 Ok(ticket) => ticket,
                 Err(TicketError::AuthRejected(_)) if !fresh_session => {
-                    match self
-                        .rotate_cached_session(
-                            &mut state,
-                            &target,
-                            server_check,
-                            deadline,
-                            caller_env,
-                            &mut displaced,
-                        )
-                        .await
-                    {
-                        Ok(()) => continue,
-                        Err(error) => break Err(error),
-                    }
+                    self.rotate_cached_session(
+                        &mut state,
+                        &target,
+                        server_check,
+                        deadline,
+                        caller_env,
+                    )
+                    .await?;
+                    continue;
                 }
                 Err(TicketError::AuthRejected(status)) => {
-                    break Err(ApiFailure::Changed(format!(
+                    return Err(ApiFailure::Changed(format!(
                         "WebSocket ticket returned HTTP {status} with a fresh session token"
                     )));
                 }
-                Err(TicketError::Failure(error)) => break Err(error),
+                Err(TicketError::Failure(error)) => return Err(error),
             };
 
             match WsConnection::connect(&origin, &ticket, deadline).await {
                 Ok(ws) => {
-                    if let ConnectionState::Authenticated(session) = &mut *state {
-                        let old_ws = session.ws.replace(ws.clone());
-                        if let Some(old_ws) = old_ws {
+                    if let ConnectionState::Authenticated(session) = &mut *state
+                        && let Some(old_ws) = session.ws.replace(ws.clone())
+                    {
+                        old_ws.mark_draining();
+                        tokio::spawn(async move {
                             old_ws.drain().await;
-                        }
+                        });
                     }
-                    break Ok((descriptor, ws));
+                    return Ok((descriptor, ws));
                 }
                 Err(UpgradeError::Http(status))
                     if matches!(status, 401 | 403) && !fresh_session =>
                 {
-                    match self
-                        .rotate_cached_session(
-                            &mut state,
-                            &target,
-                            server_check,
-                            deadline,
-                            caller_env,
-                            &mut displaced,
-                        )
-                        .await
-                    {
-                        Ok(()) => continue,
-                        Err(error) => break Err(error),
-                    }
+                    self.rotate_cached_session(
+                        &mut state,
+                        &target,
+                        server_check,
+                        deadline,
+                        caller_env,
+                    )
+                    .await?;
+                    continue;
                 }
-                Err(UpgradeError::Http(status)) => break Err(upgrade_failure(status)),
+                Err(UpgradeError::Http(status)) => return Err(upgrade_failure(status)),
                 Err(UpgradeError::Unavailable(detail)) => {
-                    break Err(ApiFailure::Unavailable(detail));
+                    return Err(ApiFailure::Unavailable(detail));
                 }
             }
-        };
-
-        let fallback_cli = match &*state {
-            ConnectionState::Authenticated(session) => Some(session.cli.clone()),
-            _ => T3Cli::resolve_with_fallback(&self.env, caller_env, target.pid).ok(),
-        };
-        drop(state);
-
-        for old in displaced {
-            old.drain_and_revoke(fallback_cli.clone()).await;
         }
-        result
     }
 
     async fn rotate_cached_session(
@@ -1349,13 +1374,13 @@ impl T3Client {
         server_check: Option<ServerCheck>,
         deadline: Instant,
         caller_env: Option<&T3Env>,
-        displaced: &mut Vec<DisplacedSession>,
     ) -> Result<(), ApiFailure> {
         let cached_descriptor = match std::mem::replace(state, ConnectionState::Idle) {
             ConnectionState::Authenticated(old) => {
-                let descriptor = (old.target == *target).then(|| old.descriptor.clone());
-                displaced.push(DisplacedSession::from_cached(old));
+                let descriptor = (server_check.is_none() && old.target == *target)
+                    .then(|| old.descriptor.clone());
                 self.has_session.store(false, Ordering::Release);
+                self.retire_cached(old, caller_env);
                 descriptor
             }
             _ => None,
@@ -1370,7 +1395,7 @@ impl T3Client {
             )
             .await?;
         if self.shutting_down.load(Ordering::Acquire) {
-            issued.cli.revoke_session(&issued.session_id).await;
+            self.retire_issued(issued, caller_env);
             return Err(ApiFailure::Unavailable("T3 client is shutting down".into()));
         }
         *state = ConnectionState::Authenticated(CachedSession {
@@ -1387,9 +1412,9 @@ impl T3Client {
         Ok(())
     }
 
-    async fn invalidate_ws(&self, conn_id: u64) {
+    async fn invalidate_ws(&self, conn_id: u64, deadline: Instant) -> Result<(), ApiFailure> {
         let old_ws = {
-            let mut state = self.state.lock().await;
+            let mut state = self.lock_until(deadline).await?;
             match &mut *state {
                 ConnectionState::Authenticated(session)
                     if session.ws.as_ref().is_some_and(|ws| ws.id() == conn_id) =>
@@ -1400,37 +1425,35 @@ impl T3Client {
             }
         };
         if let Some(ws) = old_ws {
-            ws.drain().await;
+            ws.mark_draining();
+            tokio::spawn(async move {
+                ws.drain().await;
+            });
         }
+        Ok(())
     }
 
-    async fn invalidate_session(&self, failed_session_id: &str) {
-        let displaced = {
-            let mut state = self.state.lock().await;
-            match &*state {
-                ConnectionState::Authenticated(session)
-                    if session.session_id == failed_session_id =>
-                {
-                    let descriptor = session.descriptor.clone();
-                    let target = session.target.clone();
-                    let previous = std::mem::replace(
-                        &mut *state,
-                        ConnectionState::Verified { target, descriptor },
-                    );
-                    self.has_session.store(false, Ordering::Release);
-                    match previous {
-                        ConnectionState::Authenticated(old) => {
-                            Some(DisplacedSession::from_cached(old))
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
+    async fn invalidate_session(
+        &self,
+        failed_session_id: &str,
+        deadline: Instant,
+        caller_env: Option<&T3Env>,
+    ) -> Result<(), ApiFailure> {
+        let mut state = self.lock_until(deadline).await?;
+        if let ConnectionState::Authenticated(session) = &*state
+            && session.session_id == failed_session_id
+        {
+            let descriptor = session.descriptor.clone();
+            let target = session.target.clone();
+            if let ConnectionState::Authenticated(old) = std::mem::replace(
+                &mut *state,
+                ConnectionState::Verified { target, descriptor },
+            ) {
+                self.has_session.store(false, Ordering::Release);
+                self.retire_cached(old, caller_env);
             }
-        };
-        if let Some(old) = displaced {
-            old.drain_and_revoke(None).await;
         }
+        Ok(())
     }
 }
 
@@ -1457,8 +1480,8 @@ impl ScopedClientGuard {
     }
 
     pub(super) async fn finish(mut self) {
-        self.shut_down = true;
         self.client.shutdown().await;
+        self.shut_down = true;
     }
 }
 
@@ -1469,7 +1492,7 @@ impl Drop for ScopedClientGuard {
         }
         self.shut_down = true;
         self.client.shutting_down.store(true, Ordering::Release);
-        if !self.client.has_session.load(Ordering::Acquire) {
+        if !self.client.has_unrevoked_sessions() {
             return;
         }
         let client = Arc::clone(&self.client);
@@ -1521,7 +1544,7 @@ impl Drop for DaemonClientGuard {
         self.shut_down = true;
         self.deregister();
         self.client.shutting_down.store(true, Ordering::Release);
-        if !self.client.has_session.load(Ordering::Acquire) {
+        if !self.client.has_unrevoked_sessions() {
             return;
         }
         let client = Arc::clone(&self.client);
@@ -1833,8 +1856,8 @@ mod tests {
     impl super::DaemonClientGuard {
         async fn shutdown(mut self) {
             self.deregister();
-            self.shut_down = true;
             self.client.shutdown().await;
+            self.shut_down = true;
         }
     }
     use tokio::net::{TcpListener, TcpStream};
@@ -1862,6 +1885,10 @@ mod tests {
 
     impl TestFixture {
         fn new(origin: &str, pid: i32) -> Self {
+            Self::with_revoke_delay(origin, pid, None)
+        }
+
+        fn with_revoke_delay(origin: &str, pid: i32, revoke_sleep_secs: Option<&str>) -> Self {
             let dir = TempDir::new().unwrap();
             let userdata = dir.path().join(".t3/userdata");
             fs::create_dir_all(&userdata).unwrap();
@@ -1873,6 +1900,8 @@ mod tests {
             let revoke_log = dir.path().join("revocations.log");
             let counter_file = dir.path().join("counter");
             fs::write(&counter_file, "0").unwrap();
+            let sleep_line =
+                revoke_sleep_secs.map_or_else(String::new, |secs| format!("/bin/sleep {secs}\n"));
 
             // each `auth session issue` returns a distinct sequential sessionId and token;
             // use shell built-ins only since PATH contains only `bin`
@@ -1887,6 +1916,7 @@ mod tests {
                      printf '{{\"sessionId\":\"session-%s\",\"token\":\"token-%s\",\"method\":\"bearer-access-token\",\"scopes\":[]}}\\n' \"$n\" \"$n\"\n\
                      ;;\n\
                    'auth session revoke')\n\
+                     {sleep_line}\
                      printf '%s\\n' \"$4\" >> '{}'\n\
                      ;;\n\
                    *) exit 3 ;;\n\
@@ -1907,6 +1937,14 @@ mod tests {
                 issue_log,
                 revoke_log,
             }
+        }
+
+        async fn wait_for_revocations(&self, expected: &[&str]) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while self.revocations().len() < expected.len() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(self.revocations(), expected);
         }
 
         fn issues(&self) -> Vec<String> {
@@ -1995,6 +2033,7 @@ mod tests {
         reject_token: Arc<Mutex<Option<String>>>,
         drop_after_rpcs: Arc<Mutex<VecDeque<usize>>>,
         reverse_batch: Arc<AtomicUsize>,
+        descriptor_delay: Arc<Mutex<Duration>>,
         ticket_delay: Arc<Mutex<Duration>>,
         hold_first_ws_reply: Arc<Notify>,
         hold_first_ws_enabled: Arc<AtomicUsize>,
@@ -2013,6 +2052,7 @@ mod tests {
             let reject_token = Arc::new(Mutex::new(None));
             let drop_after_rpcs = Arc::new(Mutex::new(VecDeque::new()));
             let reverse_batch = Arc::new(AtomicUsize::new(0));
+            let descriptor_delay = Arc::new(Mutex::new(Duration::ZERO));
             let ticket_delay = Arc::new(Mutex::new(Duration::ZERO));
             let hold_first_ws_reply = Arc::new(Notify::new());
             let hold_first_ws_enabled = Arc::new(AtomicUsize::new(0));
@@ -2026,6 +2066,7 @@ mod tests {
             let reject_bg = Arc::clone(&reject_token);
             let drop_bg = Arc::clone(&drop_after_rpcs);
             let reverse_bg = Arc::clone(&reverse_batch);
+            let descriptor_delay_bg = Arc::clone(&descriptor_delay);
             let ticket_delay_bg = Arc::clone(&ticket_delay);
             let hold_reply_bg = Arc::clone(&hold_first_ws_reply);
             let hold_enabled_bg = Arc::clone(&hold_first_ws_enabled);
@@ -2044,6 +2085,7 @@ mod tests {
                             let reject = Arc::clone(&reject_bg);
                             let drop_after = Arc::clone(&drop_bg);
                             let reverse = Arc::clone(&reverse_bg);
+                            let descriptor_delay = Arc::clone(&descriptor_delay_bg);
                             let ticket_delay = Arc::clone(&ticket_delay_bg);
                             let hold_reply = Arc::clone(&hold_reply_bg);
                             let hold_enabled = Arc::clone(&hold_enabled_bg);
@@ -2060,6 +2102,10 @@ mod tests {
                                         .map(|(_, v)| v.trim().to_owned())
                                 };
                                 if path.starts_with("/.well-known/t3/environment") {
+                                    let delay = *descriptor_delay.lock().unwrap();
+                                    if !delay.is_zero() {
+                                        tokio::time::sleep(delay).await;
+                                    }
                                     let ver = version.lock().unwrap().clone();
                                     write_http(&mut stream, 200, &json!({
                                         "orchestrationProtocolVersion": 2,
@@ -2165,6 +2211,7 @@ mod tests {
                 reject_token,
                 drop_after_rpcs,
                 reverse_batch,
+                descriptor_delay,
                 ticket_delay,
                 hold_first_ws_reply,
                 hold_first_ws_enabled,
@@ -2242,7 +2289,7 @@ mod tests {
             .unwrap();
         assert!(matches!(second, Exit::Success(val) if val == json!({ "step": 2 })));
         assert_eq!(fixture.issues(), ["session-1", "session-2"]);
-        assert_eq!(fixture.revocations(), ["session-1"]);
+        fixture.wait_for_revocations(&["session-1"]).await;
 
         // server now rejects token-2 with 401 on authenticated HTTP POST
         *server.reject_token.lock().unwrap() = Some("token-2".into());
@@ -2258,7 +2305,9 @@ mod tests {
         let body: Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(body["auth"], "Bearer token-3");
         assert_eq!(fixture.issues(), ["session-1", "session-2", "session-3"]);
-        assert_eq!(fixture.revocations(), ["session-1", "session-2"]);
+        fixture
+            .wait_for_revocations(&["session-1", "session-2"])
+            .await;
 
         client.shutdown().await;
         assert_eq!(
@@ -2292,7 +2341,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fixture.issues(), ["session-1", "session-2"]);
-        assert_eq!(fixture.revocations(), ["session-1"]);
+        fixture.wait_for_revocations(&["session-1"]).await;
 
         client.shutdown().await;
         assert_eq!(fixture.revocations(), ["session-1", "session-2"]);
@@ -2378,7 +2427,7 @@ mod tests {
             .unwrap();
         assert_eq!(server_b.sockets.load(Ordering::Relaxed), 1);
         assert_eq!(fixture.issues(), ["session-1", "session-2"]);
-        assert_eq!(fixture.revocations(), ["session-1"]);
+        fixture.wait_for_revocations(&["session-1"]).await;
 
         client.shutdown().await;
         assert_eq!(fixture.revocations(), ["session-1", "session-2"]);
@@ -2728,5 +2777,122 @@ mod tests {
 
         client.shutdown().await;
         assert_eq!(fixture.revocations(), ["session-1"]);
+    }
+
+    #[tokio::test]
+    async fn slow_session_revocation_does_not_exceed_rpc_deadline() {
+        let server_a = MuxTestServer::start().await;
+        let server_b = MuxTestServer::start().await;
+        // revoking an old session sleeps 1s, longer than the rotating RPC's 600ms budget
+        let fixture = TestFixture::with_revoke_delay(&server_a.origin, live_pid(), Some("1"));
+        let client = T3Client::new(fixture.env.clone(), SessionMode::Cached);
+
+        client
+            .call_rpc("test.echo", &json!({ "step": 1 }), Duration::from_secs(2))
+            .await
+            .unwrap();
+        write_runtime(&fixture.userdata, &server_b.origin, live_pid());
+
+        let started = Instant::now();
+        let exit = client
+            .call_rpc(
+                "test.echo",
+                &json!({ "step": 2 }),
+                Duration::from_millis(600),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(exit, Exit::Success(val) if val == json!({ "step": 2 })));
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "elapsed {:?}",
+            started.elapsed()
+        );
+
+        // shutdown waits for both the background-retiring session and the active session
+        client.shutdown().await;
+        let mut revocations = fixture.revocations();
+        revocations.sort();
+        assert_eq!(revocations, ["session-1", "session-2"]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_rotation_mid_auth_still_revokes_retired_session() {
+        let server_a = MuxTestServer::start().await;
+        let server_b = MuxTestServer::start().await;
+        *server_b.descriptor_delay.lock().unwrap() = Duration::from_secs(2);
+        let fixture = TestFixture::new(&server_a.origin, live_pid());
+        let client = T3Client::new(fixture.env.clone(), SessionMode::Cached);
+
+        client
+            .call_rpc("test.echo", &json!({ "step": 1 }), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(fixture.issues(), ["session-1"]);
+
+        // trigger rotation to server_b, then cancel the caller while server_b's descriptor stalls
+        write_runtime(&fixture.userdata, &server_b.origin, live_pid());
+        let c = Arc::clone(&client);
+        let rotation = tokio::spawn(async move {
+            let _ = c
+                .call_rpc("test.echo", &json!({ "step": 2 }), Duration::from_secs(5))
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        rotation.abort();
+        let _ = rotation.await;
+
+        fixture.wait_for_revocations(&["session-1"]).await;
+        client.shutdown().await;
+        assert_eq!(fixture.revocations(), ["session-1"]);
+    }
+
+    #[tokio::test]
+    async fn same_port_restart_downgrade_is_rejected_by_verified_call() {
+        let server = MuxTestServer::start().await;
+        // drop the socket after RPC #1 so RPC #2 must open a replacement socket
+        server.drop_after_rpcs.lock().unwrap().push_back(1);
+        let fixture = TestFixture::new(&server.origin, live_pid());
+        let client = T3Client::new(fixture.env.clone(), SessionMode::Cached);
+        let require_0_1_12 = |desc: &super::ServerDescriptor| {
+            if desc.server_version.as_deref() == Some("0.1.14") {
+                Ok(())
+            } else {
+                Err("server too old".into())
+            }
+        };
+
+        client
+            .call_rpc_verified(
+                "test.delete",
+                &json!({ "n": 1 }),
+                Duration::from_secs(2),
+                require_0_1_12,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(server.sockets.load(Ordering::Relaxed), 1);
+
+        // give the mux a moment to observe socket close, then downgrade the same origin/PID to 0.1.11
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        *server.server_version.lock().unwrap() = "0.1.11".into();
+
+        let err = client
+            .call_rpc_verified(
+                "test.delete",
+                &json!({ "n": 2 }),
+                Duration::from_secs(2),
+                require_0_1_12,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err.failure, ApiFailure::Unavailable(ref msg) if msg == "server too old"));
+        assert!(!err.sent);
+        // zero replacement sockets opened against the downgraded same-port server
+        assert_eq!(server.sockets.load(Ordering::Relaxed), 1);
+
+        client.shutdown().await;
     }
 }

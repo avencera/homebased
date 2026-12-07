@@ -294,12 +294,13 @@ async fn serve_websocket(
             continue;
         };
         let parsed = serde_json::from_str::<Value>(text).ok();
-        if parsed
-            .as_ref()
-            .and_then(|v| v.get("_tag"))
-            .and_then(Value::as_str)
-            == Some("Pong")
-        {
+        if matches!(
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("_tag"))
+                .and_then(Value::as_str),
+            Some("Pong" | "Interrupt")
+        ) {
             continue;
         }
         recorded.lock().unwrap().push(RecordedRequest {
