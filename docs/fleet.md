@@ -71,9 +71,9 @@ A daemon serves an endpoint id only what it granted that id. A Fleet peer gets
 the whole Fleet API, the same as over HTTP; a pool machine gets only its member
 routes. A pools coordinator also lets an unknown id call the pool join route,
 and nothing else. Any other daemon closes connections from ids it has not
-granted. Fleet calls over the link are plain HTTP/1, pooled over keep-alive QUIC
-streams (pool enrollment closes its stream once accepted), handed to the daemon's
-own listener, so the Fleet API is the same over both.
+granted. Fleet calls over the link are plain HTTP/1 over QUIC streams, served
+directly by the daemon's API router without needing a TCP listener, so the Fleet
+API is the same over both.
 
 ### Private relay
 
@@ -243,8 +243,18 @@ it is not saved.
 
 ### HTTP off
 
-Once every peer reaches a machine over the link, bind its HTTP listener to
-loopback, so nothing unauthenticated is reachable from the network:
+Once every peer reaches a machine over the link, you can turn off the HTTP
+listener completely or bind it to loopback so nothing unauthenticated is
+reachable from the network:
+
+```sh
+HOMEBASED_WEB_LISTEN=off homebased daemon install
+homebased daemon restart
+```
+
+Or bind to loopback if you want to keep the local dashboard reachable on the
+machine itself or through `tailscale serve` (see
+[install](install.md#dashboard-over-https-tailscale)):
 
 ```sh
 HOMEBASED_WEB_LISTEN=127.0.0.1:7677 homebased daemon install
@@ -254,12 +264,12 @@ homebased daemon restart
 A systemd drop-in that sets `HOMEBASED_WEB_LISTEN` overrides the unit, so
 change it there too.
 
-Keep the listener on loopback rather than `off`: link streams from peers are
-handed to it. The CLI uses the daemon's Unix socket and does not need it. The
-dashboard stays reachable on the machine itself, and through `tailscale serve`
-if you set that up (see [install](install.md#dashboard-over-https-tailscale)).
-A loopback listener is not announced over mDNS, so peers find it only over the
-link.
+Link streams from Fleet peers are served directly in-process and do not require
+`HOMEBASED_WEB_LISTEN` to be on (temporary pool machines are the exception and
+still bind loopback `127.0.0.1:7677`, configured automatically by their boot
+data). The CLI uses the daemon's Unix socket and does not need it either. A
+loopback or disabled listener is not announced over mDNS, so peers reach the
+machine only over the link.
 
 Cloud machines join the Fleet for a while as
 [temporary machines](temporary-machines.md): they reach only their pool's

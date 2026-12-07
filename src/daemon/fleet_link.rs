@@ -36,7 +36,7 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -60,6 +60,13 @@ const PRIVATE_RELAY_GRACE_ENV: &str = "HOMEBASED_TEST_PRIVATE_RELAY_GRACE_SECS";
 
 /// How long a daemon waits for an ungranted id's enrollment stream
 const ENROLL_WINDOW: Duration = Duration::from_secs(30);
+
+/// Cap on concurrent unauthenticated connections awaiting enrollment
+const MAX_ENROLLMENT_CONNS: usize = 64;
+
+/// Pause after a loopback forwarder accept error (such as EMFILE) so the loop
+/// does not spin CPU while descriptors recover
+const FORWARD_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// How long [`FleetLink::addr`] waits to reach a relay before it answers
 /// anyway; with n0's relays the id alone still finds the endpoint
@@ -362,12 +369,23 @@ struct Shared {
     allowed: watch::Sender<HashMap<EndpointId, Allowed>>,
     /// Active HTTP exchanges currently running on inbound QUIC streams
     in_flight: watch::Sender<usize>,
+    /// Bounded permits for concurrent ungranted connections awaiting enrollment
+    enrollment_slots: Arc<Semaphore>,
 }
 
 impl FleetLink {
     /// Bind this daemon's endpoint with its kept key; `enroll` lets ids with
     /// no grant reach the pool join route
     pub async fn start(home: &Home, config: &IrohConfig, enroll: bool) -> Result<Self, AppError> {
+        Self::start_with_enrollment_cap(home, config, enroll, MAX_ENROLLMENT_CONNS).await
+    }
+
+    async fn start_with_enrollment_cap(
+        home: &Home,
+        config: &IrohConfig,
+        enroll: bool,
+        max_enrollment_conns: usize,
+    ) -> Result<Self, AppError> {
         let key = load_key(home)?;
         let relays = config
             .relays
@@ -398,6 +416,7 @@ impl FleetLink {
             enroll,
             allowed: watch::Sender::new(HashMap::new()),
             in_flight: watch::Sender::new(0),
+            enrollment_slots: Arc::new(Semaphore::new(max_enrollment_conns)),
         }));
         if link.0.relays.private().is_some() {
             let grace = std::env::var(PRIVATE_RELAY_GRACE_ENV)
@@ -748,6 +767,12 @@ impl FleetLink {
         let _ = tokio::time::timeout(close_wait, self.0.endpoint.close()).await;
     }
 
+    fn try_acquire_enrollment_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.0.enrollment_slots)
+            .try_acquire_owned()
+            .ok()
+    }
+
     fn grant_of(&self, endpoint: EndpointId) -> Option<Grant> {
         self.0
             .allowed
@@ -1030,14 +1055,29 @@ async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connec
             break;
         }
         let grant = link.grant_of(endpoint);
-        if grant.is_some() {
+        let _enroll_permit = if grant.is_some() {
             if !link.attach(&connection) {
                 break;
             }
+            None
         } else if !link.0.enroll {
             connection.close(REFUSED.into(), b"not allowed");
             break;
-        }
+        } else {
+            // bound concurrent unauthenticated connections so an enrollment
+            // flood cannot hold unbounded ENROLL_WINDOW tasks open
+            match link.try_acquire_enrollment_slot() {
+                Some(permit) => Some(permit),
+                None => {
+                    debug!(
+                        endpoint = %endpoint.fmt_short(),
+                        "fleet link enrollment concurrency cap reached"
+                    );
+                    connection.close(REFUSED.into(), b"enrollment busy");
+                    break;
+                }
+            }
+        };
 
         // stop admitting new streams as soon as daemon shutdown begins
         let next = tokio::select! {
@@ -1175,6 +1215,7 @@ where
             Ok((tcp, _)) => tcp,
             Err(error) => {
                 warn!("fleet link forwarder: {error}");
+                tokio::time::sleep(FORWARD_ACCEPT_BACKOFF).await;
                 continue;
             }
         };
@@ -1558,5 +1599,172 @@ mod tests {
             .unwrap();
         client.close().await;
         let _ = accept.await;
+    }
+
+    #[tokio::test]
+    async fn enrollment_concurrency_cap_refuses_excess_ungranted_connections() {
+        use std::collections::BTreeSet;
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        use ractor::Actor;
+        use tempfile::tempdir;
+        use tokio::sync::watch;
+
+        use super::{FleetLink, Grant, serve};
+        use crate::config::{IrohConfig, MemoryConfig};
+        use crate::daemon::actors::memory::MemoryLimits;
+        use crate::daemon::actors::{SupervisorActor, SupervisorArgs, SupervisorMsg, call};
+        use crate::daemon::{
+            AppState, DaemonLocks, message_receiver, retention, standing, temporary,
+        };
+        use crate::files::StreamSlots;
+        use crate::fleet::FleetState;
+        use crate::fleet::directory::LocalMachine;
+        use crate::fleet::iroh::{FLEET_ALPN, LinkRelays};
+        use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
+        use crate::home::Home;
+        use crate::machine::{LocalIdentity, MachineName};
+        use crate::power::Presence;
+        use crate::retention::RetentionConfig;
+
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        let limits = MemoryLimits::new(&MemoryConfig::default());
+        let (supervisor, sup_handle) = Actor::spawn(
+            None,
+            SupervisorActor,
+            SupervisorArgs::new(home.clone(), None).with_memory(limits.clone()),
+        )
+        .await
+        .unwrap();
+        let store = call(&supervisor, |reply| SupervisorMsg::GetStore { reply })
+            .await
+            .unwrap();
+        let waiters = call(&supervisor, |reply| SupervisorMsg::GetWaiters { reply })
+            .await
+            .unwrap();
+        let memory = call(&supervisor, |reply| SupervisorMsg::GetMemory { reply })
+            .await
+            .unwrap();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (retention_handle, _rx) = retention::Retention::new(RetentionConfig::default());
+
+        let config = IrohConfig {
+            port: 0,
+            relays: LinkRelays::Disabled,
+            peers: BTreeSet::new(),
+        };
+        let link = FleetLink::start_with_enrollment_cap(&home, &config, true, 2)
+            .await
+            .unwrap();
+        let peer_key = iroh::SecretKey::generate();
+        link.grant(peer_key.public(), Grant::Peer);
+
+        let state = AppState {
+            home: home.clone(),
+            store,
+            supervisor: supervisor.clone(),
+            web: None,
+            content: None,
+            content_https_port: None,
+            stream_slots: StreamSlots::new(),
+            machine: LocalMachine {
+                identity: LocalIdentity::start(&home).unwrap(),
+                name: MachineName::parse("enroll-cap").unwrap(),
+                protocol: SUPPORTED_PROTOCOLS,
+            },
+            fleet: FleetState::Disabled,
+            presence: Presence::start(Default::default()),
+            message_receiver: message_receiver::MessageReceiver::default(),
+            locks: DaemonLocks::default(),
+            thread_titles: None,
+            waiters,
+            shutdown,
+            ci: Default::default(),
+            memory,
+            memory_limits: limits,
+            retention: retention_handle,
+            pools: None,
+            fleet_link: Some(link.clone()),
+            temporary: temporary::Member::new(false),
+            standing: standing::StandingServices::default(),
+            _t3_state: crate::t3::T3State::install(&dir.path().join("t3")),
+        };
+
+        let server = tokio::spawn(serve(state, link.clone()));
+        let bound_port = link.0.endpoint.bound_sockets()[0].port();
+        let server_addr = iroh::EndpointAddr::from_parts(
+            link.id(),
+            [iroh::TransportAddr::Ip(SocketAddr::from((
+                [127, 0, 0, 1],
+                bound_port,
+            )))],
+        );
+
+        let new_client = |key: iroh::SecretKey| async move {
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .secret_key(key)
+                .bind()
+                .await
+                .unwrap()
+        };
+
+        // two ungranted connections occupy both enrollment permits
+        let c1 = new_client(iroh::SecretKey::generate()).await;
+        let conn1 = c1.connect(server_addr.clone(), FLEET_ALPN).await.unwrap();
+        let c2 = new_client(iroh::SecretKey::generate()).await;
+        let conn2 = c2.connect(server_addr.clone(), FLEET_ALPN).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while link.0.enrollment_slots.available_permits() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("two ungranted connections should consume both enrollment slots");
+
+        // third ungranted connection is immediately closed by the server
+        let c3 = new_client(iroh::SecretKey::generate()).await;
+        let conn3 = c3.connect(server_addr.clone(), FLEET_ALPN).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), conn3.closed())
+            .await
+            .expect("excess ungranted connection must be closed promptly");
+
+        // granted peers are never blocked by the enrollment cap
+        let peer = new_client(peer_key).await;
+        let peer_conn = peer.connect(server_addr.clone(), FLEET_ALPN).await.unwrap();
+        let (mut send, mut recv) = peer_conn.open_bi().await.unwrap();
+        send.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let raw = recv.read_to_end(64 * 1024).await.unwrap();
+        let answer = String::from_utf8_lossy(&raw);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+
+        // closing one ungranted connection releases its slot
+        conn1.close(0u32.into(), b"done");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while link.0.enrollment_slots.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("closing an ungranted connection should free its enrollment slot");
+
+        let _ = shutdown_tx.send(true);
+        conn2.close(0u32.into(), b"done");
+        peer.close().await;
+        c1.close().await;
+        c2.close().await;
+        c3.close().await;
+        server.abort();
+        link.close().await;
+        supervisor.stop(None);
+        sup_handle.await.unwrap();
     }
 }

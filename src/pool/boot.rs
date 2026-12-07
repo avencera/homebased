@@ -33,6 +33,20 @@ const UNIT_FILE: &str = "/etc/systemd/system/homebased.service";
 pub const DEFAULT_LINK_LISTEN: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7678));
 
+/// Systemd `[Service]` worker-lifetime and restart settings shared by host and
+/// temporary-machine units
+///
+/// `KillMode=process` keeps task and CI workers alive across daemon restarts;
+/// `OOMPolicy=continue` prevents a kernel OOM kill of one worker in the cgroup
+/// from taking down the daemon
+pub(crate) const SYSTEMD_SERVICE_LIFETIME: &str = "\
+KillMode=process
+OOMPolicy=continue
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+";
+
 /// Loopback address a temporary machine's daemon serves its own API on; the
 /// coordinator reaches it over the link
 const MACHINE_WEB_LISTEN: &str = "127.0.0.1:7677";
@@ -182,7 +196,7 @@ impl BootPlan<'_> {
                     BootFile {
                         path: UNIT_FILE.into(),
                         mode: "0644".into(),
-                        content: UNIT.replace("@LISTEN@", MACHINE_WEB_LISTEN),
+                        content: render_unit(),
                     },
                     BootFile {
                         path: SCRIPT_FILE.into(),
@@ -259,22 +273,28 @@ min_free_disk_gib = {min_free_disk_gib}
     }
 }
 
-const UNIT: &str = "[Unit]
-Description=Homebased on a temporary machine
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Environment=HOME=/root
-Environment=HOMEBASED_CONFIG=/etc/homebased/config.toml
-Environment=HOMEBASED_WEB_LISTEN=@LISTEN@
-ExecStart=/usr/local/bin/homebased daemon serve
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-";
+fn render_unit() -> String {
+    // temporary machines have a bounded cloudlease lifetime; disable systemd's
+    // start-rate cap so transient startup failures never leave a leased machine
+    // stuck down while RestartSec throttles retries
+    format!(
+        "[Unit]\n\
+         Description=Homebased on a temporary machine\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         StartLimitIntervalSec=0\n\
+         \n\
+         [Service]\n\
+         Environment=HOME=/root\n\
+         Environment=HOMEBASED_CONFIG=/etc/homebased/config.toml\n\
+         Environment=HOMEBASED_WEB_LISTEN={MACHINE_WEB_LISTEN}\n\
+         ExecStart=/usr/local/bin/homebased daemon serve\n\
+         {SYSTEMD_SERVICE_LIFETIME}\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
 
 // the checksum comes from the same release as the archive, so it catches a
 // corrupt download, not a compromised release
@@ -364,6 +384,20 @@ mod tests {
                 .content
                 .contains("HOMEBASED_WEB_LISTEN=127.0.0.1:7677")
         );
+        for setting in [
+            "KillMode=process",
+            "OOMPolicy=continue",
+            "Restart=on-failure",
+            "RestartSec=2",
+            "TimeoutStopSec=15",
+            "StartLimitIntervalSec=0",
+        ] {
+            assert!(
+                payload.files[1].content.contains(setting),
+                "pool boot unit missing {setting}:\n{}",
+                payload.files[1].content
+            );
+        }
 
         let config = crate::config::Config::parse(&payload.files[0].content).unwrap();
         let temporary = config.temporary.clone().unwrap();

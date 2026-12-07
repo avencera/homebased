@@ -1119,6 +1119,207 @@ pub(crate) enum StoreMsg {
     },
 }
 
+impl StoreMsg {
+    /// Whether this message may be skipped when its caller already dropped the
+    /// reply port (for example after `CALL_TIMEOUT`)
+    ///
+    /// Covers all read-only queries plus `ReserveInboxAttempt`, where a timed-out
+    /// caller will never run a delivery attempt and committing the reservation
+    /// would burn the 3-attempt delivery budget for nothing. All other mutating
+    /// and side-effectful messages always return `false` so timed-out writes
+    /// still commit cleanly
+    pub(crate) fn is_dropped_read(&self) -> bool {
+        match self {
+            Self::ReserveInboxAttempt { reply, .. } => reply.is_closed(),
+            Self::QueueEvents { reply, .. } => reply.is_closed(),
+            Self::GpuIdleTargets { reply, .. } => reply.is_closed(),
+            Self::LeaseGuardTargets { reply, .. } => reply.is_closed(),
+            Self::JobRoute { reply, .. } => reply.is_closed(),
+            Self::JobFinalEvent { reply, .. } => reply.is_closed(),
+            Self::HeldJobRoutes { reply } => reply.is_closed(),
+            Self::PendingJobOutbox { reply } => reply.is_closed(),
+            Self::PendingJobInbox { reply } => reply.is_closed(),
+            Self::JobNoticeOvertaken { reply, .. } => reply.is_closed(),
+            Self::SettledJobEvents { reply, .. } => reply.is_closed(),
+            Self::SleepHold { reply, .. } => reply.is_closed(),
+            Self::ThreadSleeps { reply, .. } => reply.is_closed(),
+            Self::SleepingThreads { reply } => reply.is_closed(),
+            Self::Subscribe { reply } => reply.is_closed(),
+            #[cfg(test)]
+            Self::WorkerThreadName { reply } => reply.is_closed(),
+            Self::NextScheduledMessageDue { reply } => reply.is_closed(),
+            Self::NextCiKill { reply, .. } => reply.is_closed(),
+            Self::QueueSnapshot { reply, .. } => reply.is_closed(),
+            Self::MemoryClaims { reply, .. } => reply.is_closed(),
+            Self::QueueResources { reply, .. } => reply.is_closed(),
+            Self::QueueJob { reply, .. } => reply.is_closed(),
+            Self::QueueJobEnv { reply, .. } => reply.is_closed(),
+            Self::QueueCheckpoint { reply, .. } => reply.is_closed(),
+            Self::CiPools { reply, .. } => reply.is_closed(),
+            Self::CiSlotList { reply, .. } => reply.is_closed(),
+            Self::QueueProtected { reply } => reply.is_closed(),
+            Self::QueueTaskJob { reply, .. } => reply.is_closed(),
+            Self::GetCancellationRequest { reply, .. } => reply.is_closed(),
+            Self::PendingCancellationRequests { reply } => reply.is_closed(),
+            Self::PendingExecutorCancellations { reply } => reply.is_closed(),
+            Self::ScheduledMessages { reply, .. } => reply.is_closed(),
+            Self::MessageDelivery { reply, .. } => reply.is_closed(),
+            Self::PendingOutboundTasks { reply } => reply.is_closed(),
+            Self::FirstPendingOutbound { reply, .. } => reply.is_closed(),
+            Self::OutboundEventAtOrAfter { reply, .. } => reply.is_closed(),
+            Self::OutboundRouteStatus { reply, .. } => reply.is_closed(),
+            Self::PendingInboxTasks { reply } => reply.is_closed(),
+            Self::EarliestInbox { reply, .. } => reply.is_closed(),
+            Self::FailedInboxEvents { reply, .. } => reply.is_closed(),
+            Self::WaitingInboxEvents { reply, .. } => reply.is_closed(),
+            Self::OriginRoute { reply, .. } => reply.is_closed(),
+            Self::OriginRouteByRequest { reply, .. } => reply.is_closed(),
+            Self::UnknownOriginRoutes { reply } => reply.is_closed(),
+            Self::RouteTerms { reply, .. } => reply.is_closed(),
+            Self::CoalescedWaitingRoutes { reply, .. } => reply.is_closed(),
+            Self::RouteReleaseTerms { reply, .. } => reply.is_closed(),
+            Self::InboundEvents { reply, .. } => reply.is_closed(),
+            Self::GetWatch { reply, .. } => reply.is_closed(),
+            Self::ListWatches { reply, .. } => reply.is_closed(),
+            Self::PendingWatchEvents { reply } => reply.is_closed(),
+            Self::SettledWatchEvents { reply, .. } => reply.is_closed(),
+            Self::Pool { reply, .. } => reply.is_closed(),
+            Self::Pools { reply } => reply.is_closed(),
+            Self::PoolMachines { reply, .. } => reply.is_closed(),
+            Self::PoolMachine { reply, .. } => reply.is_closed(),
+            Self::PendingBoot { reply, .. } => reply.is_closed(),
+            Self::TemporaryActivity { reply } => reply.is_closed(),
+            Self::JobsOfReleasedMachine { reply, .. } => reply.is_closed(),
+            Self::GetService { reply, .. } => reply.is_closed(),
+            Self::ListServices { reply, .. } => reply.is_closed(),
+            Self::StandingRuns { reply, .. } => reply.is_closed(),
+            Self::PendingServiceEvents { reply } => reply.is_closed(),
+            Self::WorkerThreads { reply } => reply.is_closed(),
+            Self::WaitingThreads { reply } => reply.is_closed(),
+            Self::OwedTargets { reply } => reply.is_closed(),
+            Self::HoldTargets { reply } => reply.is_closed(),
+            Self::LineageOfChild { reply, .. } => reply.is_closed(),
+            Self::ThreadLinks { reply } => reply.is_closed(),
+            Self::LatestReport { reply, .. } => reply.is_closed(),
+            Self::OpenReports { reply } => reply.is_closed(),
+            Self::HeldRoutes { reply } => reply.is_closed(),
+            Self::UnstartedDependentTasks { reply } => reply.is_closed(),
+            Self::UnlaunchedTasks { reply } => reply.is_closed(),
+            Self::UnlaunchedTask { reply, .. } => reply.is_closed(),
+            Self::DependencyStates { reply, .. } => reply.is_closed(),
+            Self::ExecutorIdentity { reply, .. } => reply.is_closed(),
+            Self::IsEventTask { reply, .. } => reply.is_closed(),
+            Self::GetTask { reply, .. } => reply.is_closed(),
+            Self::ListTasks { reply, .. } => reply.is_closed(),
+            Self::TaskPresentations { reply, .. } => reply.is_closed(),
+            Self::NonTerminal { reply } => reply.is_closed(),
+            Self::InFlightCount { reply } => reply.is_closed(),
+            Self::TaskUsage { reply, .. } => reply.is_closed(),
+            Self::OutputPrunedAt { reply, .. } => reply.is_closed(),
+            Self::UsageSince { reply, .. } => reply.is_closed(),
+            Self::TaskContainer { reply, .. } => reply.is_closed(),
+            Self::Reports { reply, .. } => reply.is_closed(),
+            Self::Parking { reply, .. } => reply.is_closed(),
+            Self::ChainCurrentRun { reply, .. } => reply.is_closed(),
+
+            Self::QueueInterface { .. }
+            | Self::LeaseGuardTrip { .. }
+            | Self::LeaseGuardEscalate { .. }
+            | Self::GpuIdleCommit { .. }
+            | Self::InsertJobRoute { .. }
+            | Self::ResolveJobRoute { .. }
+            | Self::ReleaseHeldJob { .. }
+            | Self::PlaceHeldJob { .. }
+            | Self::EndPoolJob { .. }
+            | Self::UnplaceCiJob { .. }
+            | Self::MoveHeldCiJob { .. }
+            | Self::RefuseJob { .. }
+            | Self::RequestJobCancel { .. }
+            | Self::EndHeldJob { .. }
+            | Self::AckJobEvent { .. }
+            | Self::AcceptJobEvent { .. }
+            | Self::SuppressJobNotice { .. }
+            | Self::SettleJobEvent { .. }
+            | Self::HoldJobEvent { .. }
+            | Self::HoldTask { .. }
+            | Self::HoldJob { .. }
+            | Self::WatchQueue { .. }
+            | Self::CheckCommits
+            | Self::Optimize { .. }
+            | Self::QueueLaunchFailed { .. }
+            | Self::QueueDetect { .. }
+            | Self::QueueReserve { .. }
+            | Self::CiExpire { .. }
+            | Self::QueueStop { .. }
+            | Self::QueueBeginCleanup { .. }
+            | Self::QueueCleanupResult { .. }
+            | Self::QueueAbandon { .. }
+            | Self::QueueRecordHead { .. }
+            | Self::QueueBlocked { .. }
+            | Self::QueueCheckDue { .. }
+            | Self::InsertCancellationRequest { .. }
+            | Self::AcknowledgeCancellation { .. }
+            | Self::ReceiveCancellation { .. }
+            | Self::FinishExecutorCancellation { .. }
+            | Self::BeginOutboundMessage { .. }
+            | Self::BindOutboundMessage { .. }
+            | Self::ScheduleMessage { .. }
+            | Self::CancelScheduledMessage { .. }
+            | Self::ClaimDueScheduledMessages { .. }
+            | Self::SettleScheduledMessage { .. }
+            | Self::RequeueInterruptedScheduledMessages { .. }
+            | Self::BindMessageAttempt { .. }
+            | Self::CommitMessageReceipt { .. }
+            | Self::CompactOldEventPayloads { .. }
+            | Self::AcknowledgeOutbound { .. }
+            | Self::OrphanOutboundRoute { .. }
+            | Self::SettleInboxAttempt { .. }
+            | Self::HoldInboxEvent { .. }
+            | Self::InsertOriginRoute { .. }
+            | Self::UpsertWatch { .. }
+            | Self::UpdateWatch { .. }
+            | Self::SettleWatchEvent { .. }
+            | Self::InsertPool { .. }
+            | Self::UpdatePool { .. }
+            | Self::InsertPoolMachine { .. }
+            | Self::ReleasePool { .. }
+            | Self::UpdatePoolMachine { .. }
+            | Self::EndJobOfReleasedMachine { .. }
+            | Self::InsertService { .. }
+            | Self::SetServiceWorker { .. }
+            | Self::RequestServiceStop { .. }
+            | Self::EndService { .. }
+            | Self::SettleServiceEvent { .. }
+            | Self::InsertLineage { .. }
+            | Self::CloseLink { .. }
+            | Self::DetachLink { .. }
+            | Self::BeginReport { .. }
+            | Self::AdvanceReport { .. }
+            | Self::SetHeldPriority { .. }
+            | Self::LowerPeak { .. }
+            | Self::CancelHeldRoute { .. }
+            | Self::BeginHeldLaunch { .. }
+            | Self::RefuseHeldLaunch { .. }
+            | Self::ResolveOriginRoute { .. }
+            | Self::AcceptInboundEvent { .. }
+            | Self::RejectExecution { .. }
+            | Self::AbandonExecution { .. }
+            | Self::InsertLocalTask { .. }
+            | Self::InsertRemoteTask { .. }
+            | Self::CasStatus { .. }
+            | Self::CasExit { .. }
+            | Self::RecordUsage { .. }
+            | Self::Vacuum { .. }
+            | Self::SetPid { .. }
+            | Self::ClaimContainerAdoption { .. }
+            | Self::QueueSignalStop { .. }
+            | Self::RequestCancel { .. }
+            | Self::ProduceAttentionEvent { .. }
+            | Self::ProduceMemoryReview { .. } => false,
+        }
+    }
+}
+
 /// Owns `rusqlite::Connection` via `Store`
 pub(crate) struct StoreActor;
 
@@ -1392,6 +1593,9 @@ impl Actor for StoreActor {
     ) -> Result<(), ActorProcessingErr> {
         match state {
             StoreState::DedicatedThread { tx, .. } => {
+                if message.is_dropped_read() {
+                    return Ok(());
+                }
                 let Some(tx) = tx else {
                     return Err(AppError::Internal {
                         message: "store worker channel is closed".into(),
@@ -1436,6 +1640,14 @@ impl Actor for StoreActor {
 
 impl StoreWorker {
     fn handle(&mut self, message: StoreMsg, look: Look) {
+        if message.is_dropped_read() {
+            // still honor a periodic foreign-commit tick attached to this dequeued item
+            if matches!(look, Look::Version) {
+                let changes_before = self.total_changes();
+                self.publish(changes_before, look);
+            }
+            return;
+        }
         let state = self;
         let changes_before = state.total_changes();
         match message {

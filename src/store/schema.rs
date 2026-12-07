@@ -1787,7 +1787,7 @@ CREATE TABLE resource_job_delivery (
             .unwrap();
         }
 
-        let store = crate::store::Store::open(&path).unwrap();
+        let store = crate::store::Store::open_migrating(&path).unwrap();
         let records = store.service_records(None, false).unwrap();
         assert_eq!(records.len(), 1);
         let owned = records[0].service.owned().unwrap();

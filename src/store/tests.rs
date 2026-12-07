@@ -1523,3 +1523,103 @@ fn auto_vacuum_incremental_upgrades_legacy_db_on_vacuum_and_reclaims_freed_pages
     assert!(bytes_after_inc < bytes_full);
     assert!(free_after < free_before);
 }
+
+#[test]
+fn non_migrating_open_refuses_older_schema_while_open_migrating_upgrades_it() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("older.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        super::schema::migrate(&conn).unwrap();
+        conn.pragma_update(None, "user_version", super::schema::SCHEMA_VERSION - 1)
+            .unwrap();
+    }
+
+    let err = Store::open(&path)
+        .err()
+        .expect("Store::open must refuse older schema");
+    assert!(
+        err.to_string().contains("older than this build requires"),
+        "{err}"
+    );
+    let err_timeout = Store::open_with_busy_timeout(&path, Duration::from_secs(1))
+        .err()
+        .expect("Store::open_with_busy_timeout must refuse older schema");
+    assert!(
+        err_timeout
+            .to_string()
+            .contains("older than this build requires"),
+        "{err_timeout}"
+    );
+
+    // database remains untouched at the older version
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, super::schema::SCHEMA_VERSION - 1);
+    }
+
+    // explicit migrating open upgrades to SCHEMA_VERSION
+    drop(Store::open_migrating(&path).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, super::schema::SCHEMA_VERSION);
+    }
+
+    // non-migrating open succeeds once the daemon upgraded the schema
+    drop(Store::open(&path).unwrap());
+}
+
+#[test]
+fn non_migrating_open_refuses_populated_unversioned_database() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("foreign.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE foreign_table (id INTEGER PRIMARY KEY);")
+            .unwrap();
+    }
+
+    assert!(Store::open(&path).is_err());
+}
+
+#[test]
+fn exit_json_ignores_unknown_fields_for_forward_compatibility() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("exit.json");
+    let mut raw = serde_json::to_value(super::ExitJson {
+        reason: ExitReason::Exit { code: 0 },
+        process_group_exit_evidence: ProcessGroupExitEvidence::ConfirmedExited,
+        container_exit_evidence: ContainerExitEvidence::Unconfirmed,
+    })
+    .unwrap();
+    raw["future_worker_field"] = json!({ "nested": 42 });
+    std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+    let parsed = read_exit_json(&path).unwrap().unwrap();
+    assert_eq!(parsed.reason, ExitReason::Exit { code: 0 });
+    assert_eq!(
+        parsed.process_group_exit_evidence,
+        ProcessGroupExitEvidence::ConfirmedExited
+    );
+    assert_eq!(
+        parsed.container_exit_evidence,
+        ContainerExitEvidence::Unconfirmed
+    );
+
+    // write_exit_json replaces atomically without leaving a temp file behind
+    write_exit_json(
+        &path,
+        &ExitReason::Exit { code: 7 },
+        ProcessGroupExitEvidence::ConfirmedExited,
+    )
+    .unwrap();
+    assert!(!path.with_extension("json.tmp").exists());
+    let reread = read_exit_json(&path).unwrap().unwrap();
+    assert_eq!(reread.reason, ExitReason::Exit { code: 7 });
+}
