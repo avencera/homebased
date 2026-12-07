@@ -1,10 +1,11 @@
 //! Root supervisor: store, callback, and per-task actors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort, SupervisionEvent};
+use tokio::sync::watch;
 
 use crate::clock::Clock;
 use crate::daemon::actors::callback::{CallbackActor, CallbackArgs, CallbackMsg};
@@ -50,6 +51,11 @@ pub(crate) enum SupervisorMsg {
     /// Observe a recovered queue worker without ever spawning queued work
     ObserveQueueRun {
         task: TaskId,
+        reply: RpcReplyPort<Result<(), AppError>>,
+    },
+    /// Observe a batch of recovered queue workers without ever spawning queued work
+    ObserveQueueRuns {
+        tasks: Vec<TaskId>,
         reply: RpcReplyPort<Result<(), AppError>>,
     },
     /// Store ref for `AppState` reads
@@ -126,6 +132,7 @@ pub(crate) struct SupervisorState {
     waiters: WaiterRegistry,
     memory: ActorRef<MemoryMsg>,
     tasks: HashMap<TaskId, ActorRef<TaskMsg>>,
+    watched: watch::Sender<Arc<HashSet<TaskId>>>,
     queue: Option<ActorRef<QueueMsg>>,
 }
 
@@ -267,6 +274,7 @@ impl Actor for SupervisorActor {
             waiters,
             memory,
             tasks: HashMap::new(),
+            watched: watch::Sender::new(Arc::new(HashSet::new())),
             queue: None,
         };
         let detected = tokio::task::spawn_blocking(crate::queue::gpu::detect).await?;
@@ -287,6 +295,7 @@ impl Actor for SupervisorActor {
                 processes: Arc::new(Supervised {
                     home: state.home.clone(),
                     supervisor: myself.clone(),
+                    watched: state.watched.subscribe(),
                 }),
                 thresholds,
                 ci,
@@ -330,12 +339,10 @@ impl Actor for SupervisorActor {
                 send_reply(reply, result);
             }
             SupervisorMsg::ObserveQueueRun { task, reply } => {
-                let result = match task_status(state, task).await {
-                    Ok(ProcessStatus::Running) => spawn_task_actor(&myself, state, task).await,
-                    Ok(_) => Ok(()),
-                    Err(error) => Err(error),
-                };
-                send_reply(reply, result);
+                send_reply(reply, observe_queue_runs(&myself, state, &[task]).await);
+            }
+            SupervisorMsg::ObserveQueueRuns { tasks, reply } => {
+                send_reply(reply, observe_queue_runs(&myself, state, &tasks).await);
             }
             SupervisorMsg::GetCallback { reply } => send_reply(reply, Ok(state.callback.clone())),
             SupervisorMsg::GetStore { reply } => send_reply(reply, Ok(state.store.clone())),
@@ -391,12 +398,14 @@ impl Actor for SupervisorActor {
                 tracing::error!(actor = ?name, "actor failed: {err}");
                 if let Some(id) = task_id_from_name(name) {
                     state.tasks.remove(&id);
+                    publish_watched(state);
                     spawn_task_actor(&myself, state, id).await?;
                 }
             }
             SupervisionEvent::ActorTerminated(who, _, _) => {
                 if let Some(id) = task_id_from_name(who.get_name()) {
                     state.tasks.remove(&id);
+                    publish_watched(state);
                 }
             }
             _ => {}
@@ -744,6 +753,28 @@ async fn fail_queued_task(
     Ok(failed.is_some())
 }
 
+async fn observe_queue_runs(
+    supervisor: &ActorRef<SupervisorMsg>,
+    state: &mut SupervisorState,
+    tasks: &[TaskId],
+) -> Result<(), AppError> {
+    for &task in tasks {
+        // check the live actor map first so already-watched runs skip store lookups
+        if state.tasks.contains_key(&task) {
+            continue;
+        }
+        if task_status(state, task).await? == ProcessStatus::Running {
+            spawn_task_actor(supervisor, state, task).await?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_watched(state: &SupervisorState) {
+    let snapshot = Arc::new(state.tasks.keys().copied().collect());
+    state.watched.send_replace(snapshot);
+}
+
 async fn spawn_task_actor(
     supervisor: &ActorRef<SupervisorMsg>,
     state: &mut SupervisorState,
@@ -763,6 +794,7 @@ async fn spawn_task_actor(
                 message: format!("spawn task actor: {err}"),
             })?;
     state.tasks.insert(id, task_ref);
+    publish_watched(state);
     Ok(())
 }
 

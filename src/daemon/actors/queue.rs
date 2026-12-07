@@ -258,8 +258,12 @@ async fn reconcile<P: RunProcesses>(
     })
     .await?;
     let mut pace = Pace::Until(None);
+    let mut to_observe = Vec::new();
     for run in resources.into_iter().filter_map(|resource| resource.run) {
-        pace = pace.min(reconcile_run(myself, state, run).await?);
+        pace = pace.min(reconcile_run(myself, state, run, &mut to_observe).await?);
+    }
+    if !to_observe.is_empty() {
+        state.args.processes.observe_many(&to_observe).await?;
     }
 
     let args = &state.args;
@@ -471,6 +475,7 @@ async fn reconcile_run<P: RunProcesses>(
     myself: &ActorRef<QueueMsg>,
     state: &mut QueueState<P>,
     run: ActiveRun,
+    to_observe: &mut Vec<TaskId>,
 ) -> Result<Pace, AppError> {
     let args = &state.args;
     match run.phase {
@@ -482,7 +487,7 @@ async fn reconcile_run<P: RunProcesses>(
             .await?
             .ok_or(AppError::TaskNotFound { id: run.task })?;
             if row.status() == ProcessStatus::Running {
-                observe_run(args, run.task).await?;
+                to_observe.push(run.task);
                 return Ok(Pace::Until(None));
             }
             let bound = chrono::Duration::from_std(LAUNCH_CONFIRMATION_BOUND)
@@ -497,10 +502,10 @@ async fn reconcile_run<P: RunProcesses>(
             })
             .await?;
         }
-        RunPhase::Executing { .. } => observe_run(args, run.task).await?,
+        RunPhase::Executing { .. } => to_observe.push(run.task),
         RunPhase::Stopping { cause, .. } => {
             enact_stop(args, run.task, cause).await?;
-            observe_run(args, run.task).await?;
+            to_observe.push(run.task);
         }
         RunPhase::Cleaning { .. } if !state.cleanups.contains_key(&run.task) => {
             start_cleanup(myself, state, run).await?;
@@ -508,10 +513,6 @@ async fn reconcile_run<P: RunProcesses>(
         RunPhase::Cleaning { .. } | RunPhase::Attention { .. } => {}
     }
     Ok(Pace::Until(None))
-}
-
-async fn observe_run<P: RunProcesses>(args: &QueueArgs<P>, task: TaskId) -> Result<(), AppError> {
-    args.processes.observe(task).await
 }
 
 async fn enact_stop<P: RunProcesses>(

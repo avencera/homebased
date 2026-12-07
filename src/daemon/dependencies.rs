@@ -101,6 +101,8 @@ pub(super) async fn submit(
         .as_ref()
         .and_then(|wait| wait.coalesce.clone());
     let submitted = admit_or_hold(state, body).await?;
+    // run supersession only after acceptance succeeds so a replacement rejected
+    // by a reachable executor never cancels valid waiting work
     if let Some(key) = coalesce {
         supersede(state, &key, submitted.0).await;
     }
@@ -151,11 +153,11 @@ async fn admit_or_hold(
     if let Some(after) = &body.after
         && let Admission::Pending = admit(state, after).await?
     {
-        return hold(state, body).await;
+        return hold(state, body, true).await;
     }
     // the release loop admits it in submit order, behind the work ahead of it
     if body.mem_peak.is_some() {
-        return hold(state, body).await;
+        return hold(state, body, true).await;
     }
     if body.machine_wait.is_none() {
         return launch(state, body).await;
@@ -172,7 +174,7 @@ async fn hold_and_send(
     state: &AppState,
     body: SubmitBody,
 ) -> Result<(TaskId, TaskStatus), AppError> {
-    let (task, _) = hold(state, body).await?;
+    let (task, _) = hold(state, body, false).await?;
     let route = call(&state.store, |reply| StoreMsg::OriginRoute {
         id: task,
         reply,
@@ -195,21 +197,32 @@ async fn hold_and_send(
 
 /// Cancel the older waiting tasks that an accepted coalesced submit replaces
 ///
-/// The submit already succeeded, so a failure here is logged and the older
-/// task keeps waiting: running it too repeats work that replaced it anyway
+/// Even if a failure or crash interrupts this step, [`Store::begin_held_launch`]
+/// re-checks supersession atomically before launching any coalesced route
 async fn supersede(state: &AppState, key: &CoalesceKey, by: TaskId) {
     if let Err(error) = try_supersede(state, key, by).await {
         warn!(%by, coalesce = %key, "cancel superseded tasks: {error}");
     }
 }
 
-async fn try_supersede(state: &AppState, key: &CoalesceKey, by: TaskId) -> Result<(), AppError> {
+async fn try_supersede(state: &AppState, key: &CoalesceKey, by: TaskId) -> Result<bool, AppError> {
     let route = call(&state.store, |reply| StoreMsg::OriginRoute {
         id: by,
         reply,
     })
     .await?
     .ok_or(AppError::RouteNotFound { task: by })?;
+    // do not cancel older waiting work while the replacement's executor reply
+    // is still in flight or after the executor rejected it
+    if matches!(
+        route.submission,
+        SubmissionState::Rejected { .. }
+            | SubmissionState::Held {
+                phase: HeldPhase::Launching
+            }
+    ) {
+        return Ok(false);
+    }
     let key = key.clone();
     let older = call(&state.store, |reply| StoreMsg::CoalescedWaitingRoutes {
         key,
@@ -218,12 +231,14 @@ async fn try_supersede(state: &AppState, key: &CoalesceKey, by: TaskId) -> Resul
         reply,
     })
     .await?;
+    let mut cancelled = false;
     for older in older {
         let _request_guard = state.locks.origin_submissions.lock(older.request).await;
         // a route whose launch began meanwhile may already run, so it is left alone
-        cancel_held(state, older.task, HeldCancellation::Superseded { by }).await?;
+        let result = cancel_held(state, older.task, HeldCancellation::Superseded { by }).await?;
+        cancelled |= matches!(result, HeldCancel::Cancelled(_));
     }
-    Ok(())
+    Ok(cancelled)
 }
 
 /// Whether a job with `after` must wait, after refusing unknown, failed,
@@ -285,6 +300,19 @@ pub(super) async fn cancel(
 /// at the earliest backoff's end, and every [`POLL_INTERVAL`] while a route
 /// waits on something outside the store
 pub(super) async fn run(state: AppState) {
+    match call(&state.store, |reply| {
+        StoreMsg::ReconcileCoalescedWaitingRoutes { reply }
+    })
+    .await
+    {
+        Ok(cancelled) if !cancelled.is_empty() => {
+            for id in cancelled {
+                let _ = state.supervisor.cast(SupervisorMsg::DispatchInbox { id });
+            }
+        }
+        Ok(_) => {}
+        Err(error) => warn!("reconcile coalesced waiting routes: {error}"),
+    }
     let changes = StoreChanges::subscribe(&state.store).await;
     let mut retries: Backoffs<TaskId> = Backoffs::default();
     let mut job_retries: Backoffs<JobId> = Backoffs::default();
@@ -565,7 +593,11 @@ async fn launch(state: &AppState, body: SubmitBody) -> Result<(TaskId, TaskStatu
 ///
 /// The execution machine may be offline while the task waits, so a remote
 /// spec is checked by its executor only at launch
-async fn hold(state: &AppState, body: SubmitBody) -> Result<(TaskId, TaskStatus), AppError> {
+async fn hold(
+    state: &AppState,
+    body: SubmitBody,
+    admitted: bool,
+) -> Result<(TaskId, TaskStatus), AppError> {
     let terms = body.terms();
     let SubmitBody {
         spec,
@@ -596,7 +628,11 @@ async fn hold(state: &AppState, body: SubmitBody) -> Result<(TaskId, TaskStatus)
         callback,
         spec,
     });
-    let saved = origin_submit::insert_route(state, route, terms, priority).await?;
+    let saved = if admitted {
+        origin_submit::insert_admitted_held_route(state, route, terms, priority).await?
+    } else {
+        origin_submit::insert_route(state, route, terms, priority).await?
+    };
     let SubmissionState::Held { phase } = &saved.submission else {
         // an identical concurrent request saved a route that already launched
         return Err(origin_submit::conflict(
@@ -681,7 +717,10 @@ async fn settle(state: &AppState, retries: &mut Backoffs<TaskId>) -> Result<Pace
                     memory.push((route, peak, priority));
                 }
                 HeldDecision::Release => {
-                    retry_release(state, retries, &mut unreachable, route, waits_for_machine).await;
+                    let outcome =
+                        retry_release(state, retries, &mut unreachable, route, waits_for_machine)
+                            .await;
+                    cancelled |= outcome == Release::Cancelled;
                 }
                 HeldDecision::Cancel(failure) => {
                     let _request_guard = state.locks.origin_submissions.lock(route.request).await;
@@ -774,6 +813,8 @@ enum Release {
     Settled,
     /// The launch timed out and may still run
     Pending,
+    /// Cancelled atomically at release time because a newer coalesced route exists
+    Cancelled,
 }
 
 /// Launch one ready route unless its last attempt failed too recently
@@ -800,11 +841,32 @@ async fn retry_release(
     if matches!(released, Err(AppError::MachineUnavailable { .. })) {
         unreachable.insert(machine);
     }
-    let outcome = if matches!(released, Err(AppError::DaemonBusy)) {
+    let mut outcome = if matches!(released, Err(AppError::DaemonBusy)) {
         Release::Pending
     } else {
         Release::Settled
     };
+    if released.is_ok()
+        && waits_for_machine
+        && let Ok(Some(current)) = call(&state.store, |reply| StoreMsg::OriginRoute {
+            id: task,
+            reply,
+        })
+        .await
+        && matches!(
+            current.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Cancelled { .. }
+            }
+        )
+    {
+        // `begin_held_launch` cancelled a superseded route atomically without
+        // sending it; dispatch its unlaunched terminal event promptly
+        let _ = state
+            .supervisor
+            .cast(SupervisorMsg::DispatchInbox { id: task });
+        outcome = Release::Cancelled;
+    }
     retries.record(task, released, "held task launch deferred");
     outcome
 }

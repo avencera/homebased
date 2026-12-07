@@ -469,3 +469,214 @@ async fn a_resent_release_leaves_the_running_task_and_its_files_alone() {
     drop(runner_lock);
     stop_supervisor(supervisor, handle).await;
 }
+
+#[tokio::test]
+async fn observe_queue_runs_skips_store_lookups_for_already_watched_tasks() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ractor::ActorProcessingErr;
+    use tokio::sync::watch;
+
+    use super::{SupervisorState, observe_queue_runs};
+    use crate::config::MemoryConfig;
+    use crate::daemon::actors::callback::{CallbackActor, CallbackArgs};
+    use crate::daemon::actors::memory::{MemoryActor, MemoryArgs, MemoryLimits};
+    use crate::daemon::actors::queue::{RunProcesses, Supervised};
+    use crate::daemon::actors::{StoreActor, WaiterRegistry, send_reply};
+
+    struct CountingStore {
+        inner: ActorRef<StoreMsg>,
+        get_task_calls: Arc<AtomicUsize>,
+    }
+
+    impl Actor for CountingStore {
+        type Msg = StoreMsg;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _args: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let StoreMsg::GetTask { id, reply } = message {
+                self.get_task_calls.fetch_add(1, Ordering::SeqCst);
+                let result = call(&self.inner, |r| StoreMsg::GetTask { id, reply: r }).await;
+                send_reply(reply, result);
+            } else {
+                let _ = self.inner.cast(message);
+            }
+            Ok(())
+        }
+    }
+
+    struct DummySupervisor;
+
+    impl Actor for DummySupervisor {
+        type Msg = SupervisorMsg;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _args: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let SupervisorMsg::ObserveQueueRuns { reply, .. }
+            | SupervisorMsg::ObserveQueueRun { reply, .. } = message
+            {
+                send_reply(
+                    reply,
+                    Err(AppError::Internal {
+                        message: "watched task should not reach supervisor RPC".into(),
+                    }),
+                );
+            }
+            Ok(())
+        }
+    }
+
+    let _guard = SUPERVISOR_TEST_LOCK.lock().await;
+    let directory = tempdir().unwrap();
+    let home = Home::resolve(Some(directory.path().to_path_buf())).unwrap();
+    home.ensure().unwrap();
+    let machine = load_or_create_machine_id(&home).unwrap();
+
+    // seed one running task whose runner lock is held so its TaskActor stays alive
+    let spec = echo_command();
+    let id = TaskId::new();
+    let row = command_task_row(id, &spec, "/bin".into(), "/bin/echo");
+    let paths = home.prepare_task(id).unwrap();
+    let _runner_lock = flock_exclusive(&paths.runner_lock, LockMode::NonBlocking).unwrap();
+    let direct_store = Store::open(&home.db_path()).unwrap();
+    direct_store.insert_task(&row).unwrap();
+    assert!(
+        direct_store
+            .cas_status(id, ProcessStatus::Queued, ProcessStatus::Running)
+            .unwrap()
+            .is_some()
+    );
+    drop(direct_store);
+
+    let (real_store, real_store_handle) = Actor::spawn(None, StoreActor, home.db_path().into())
+        .await
+        .unwrap();
+    let get_task_calls = Arc::new(AtomicUsize::new(0));
+    let (counting_store, counting_store_handle) = Actor::spawn(
+        None,
+        CountingStore {
+            inner: real_store.clone(),
+            get_task_calls: Arc::clone(&get_task_calls),
+        },
+        (),
+    )
+    .await
+    .unwrap();
+    let waiters = WaiterRegistry::spawn(None).await.unwrap();
+    let (memory, memory_handle) = Actor::spawn(
+        None,
+        MemoryActor,
+        MemoryArgs {
+            limits: MemoryLimits::new(&MemoryConfig::default()),
+            store: real_store.clone(),
+            machine,
+        },
+    )
+    .await
+    .unwrap();
+    let (callback, callback_handle) = Actor::spawn(
+        None,
+        CallbackActor,
+        CallbackArgs {
+            store: real_store.clone(),
+            home: home.clone(),
+            notifier: None,
+            machine_name: "test".into(),
+            claude_sessions: None,
+            waiters: waiters.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (dummy_sup, dummy_sup_handle) = Actor::spawn(None, DummySupervisor, ()).await.unwrap();
+
+    let mut state = SupervisorState {
+        home: home.clone(),
+        callback_codex_pin: None,
+        machine,
+        store: counting_store.clone(),
+        callback: callback.clone(),
+        waiters,
+        memory: memory.clone(),
+        tasks: HashMap::new(),
+        watched: watch::Sender::new(Arc::new(HashSet::new())),
+        queue: None,
+    };
+
+    // first observation queries the store and spawns a live TaskActor
+    observe_queue_runs(&dummy_sup, &mut state, &[id])
+        .await
+        .unwrap();
+    assert!(get_task_calls.load(Ordering::SeqCst) >= 1);
+    assert!(state.tasks.contains_key(&id));
+    assert!(state.watched.borrow().contains(&id));
+
+    // let the newly spawned TaskActor complete its startup read, then verify
+    // repeated observations add zero StoreMsg::GetTask lookups
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let baseline = get_task_calls.load(Ordering::SeqCst);
+
+    // subsequent supervisor observations skip StoreMsg::GetTask completely
+    for _ in 0..3 {
+        observe_queue_runs(&dummy_sup, &mut state, &[id])
+            .await
+            .unwrap();
+    }
+    assert_eq!(get_task_calls.load(Ordering::SeqCst), baseline);
+
+    // Supervised::observe_many skips even the SupervisorMsg RPC for watched tasks
+    let supervised = Supervised {
+        home: home.clone(),
+        supervisor: dummy_sup.clone(),
+        watched: state.watched.subscribe(),
+    };
+    for _ in 0..3 {
+        supervised.observe_many(&[id]).await.unwrap();
+        supervised.observe(id).await.unwrap();
+    }
+    assert_eq!(get_task_calls.load(Ordering::SeqCst), baseline);
+
+    for (_, task_ref) in state.tasks.drain() {
+        task_ref.stop(None);
+    }
+    dummy_sup.stop(None);
+    let _ = dummy_sup_handle.await;
+    callback.stop(None);
+    let _ = callback_handle.await;
+    memory.stop(None);
+    let _ = memory_handle.await;
+    counting_store.stop(None);
+    let _ = counting_store_handle.await;
+    real_store.stop(None);
+    let _ = real_store_handle.await;
+}

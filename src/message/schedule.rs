@@ -34,6 +34,18 @@ const FIRST_RETRY: Duration = Duration::from_secs(30);
 /// Longest wait between two retries
 const MAX_RETRY: Duration = Duration::from_secs(15 * 60);
 
+/// How long an in-flight claim stays owned before it becomes recoverable
+///
+/// Comfortably longer than a single send attempt's timeout so live sends settle
+/// before expiry, while claims stranded by a timed-out store call or failed
+/// settlement recover without a daemon restart
+pub const CLAIM_LEASE: Duration = Duration::from_secs(5 * 60);
+
+const CLAIM_LEASE_DELTA: TimeDelta = TimeDelta::seconds(5 * 60);
+
+/// Maximum scheduled messages claimed and sent concurrently
+pub const MAX_IN_FLIGHT: usize = 8;
+
 /// Body of `POST /v1/messages/schedule`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,6 +185,28 @@ impl ScheduledState {
             _ => None,
         }
     }
+
+    /// When an in-flight claim expires and may be reclaimed
+    #[must_use]
+    pub fn claim_expires_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Sending { started_at, .. } => Some(claim_expiry(*started_at)),
+            _ => None,
+        }
+    }
+
+    /// When the fire loop next needs to act on this message: its next attempt
+    /// while waiting, or its claim expiry while an attempt is in flight
+    #[must_use]
+    pub fn next_due_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Waiting {
+                next_attempt_at, ..
+            } => Some(*next_attempt_at),
+            Self::Sending { started_at, .. } => Some(claim_expiry(*started_at)),
+            Self::Delivered { .. } | Self::Failed { .. } | Self::Cancelled { .. } => None,
+        }
+    }
 }
 
 /// Error code and text from one failed attempt
@@ -247,7 +281,7 @@ impl ScheduledMessage {
             } if next_attempt_at <= now => {
                 self.state = ScheduledState::Sending {
                     attempt: failed_attempts + 1,
-                    started_at: now,
+                    started_at: stored(now),
                 };
                 Ok(())
             }
@@ -328,6 +362,47 @@ impl ScheduledMessage {
         true
     }
 
+    /// Reclaim an in-flight claim whose lease expired without settling
+    ///
+    /// Inside [`RETRY_WINDOW`] the message returns to waiting at `now` so the
+    /// next claim retries it; past the window it fails so a message whose
+    /// settlement keeps failing cannot loop indefinitely. Returns whether the
+    /// message changed
+    pub fn reclaim_expired(&mut self, now: DateTime<Utc>) -> bool {
+        let ScheduledState::Sending {
+            attempt,
+            started_at,
+        } = self.state
+        else {
+            return false;
+        };
+        if claim_expiry(started_at) > now {
+            return false;
+        }
+        let error = AttemptError {
+            code: "claim_expired".into(),
+            message: "previous send attempt did not settle before its claim expired".into(),
+        };
+        let now_stored = stored(now);
+        let within_window = TimeDelta::from_std(RETRY_WINDOW)
+            .ok()
+            .is_some_and(|window| now_stored <= self.deliver_at + window);
+        self.state = if within_window {
+            ScheduledState::Waiting {
+                failed_attempts: attempt,
+                next_attempt_at: now_stored,
+                last_error: Some(error),
+            }
+        } else {
+            ScheduledState::Failed {
+                attempts: attempt,
+                failed_at: now,
+                error,
+            }
+        };
+        true
+    }
+
     /// Cancel a message that was not sent yet
     ///
     /// Cancelling a cancelled message changes nothing
@@ -358,6 +433,10 @@ impl ScheduledMessage {
 /// the decoded time, so the two must agree on every due time
 fn stored(at: DateTime<Utc>) -> DateTime<Utc> {
     at.trunc_subsecs(3)
+}
+
+fn claim_expiry(started_at: DateTime<Utc>) -> DateTime<Utc> {
+    stored(started_at + CLAIM_LEASE_DELTA)
 }
 
 /// When the retry after failed attempt number `attempt` starts, or `None`
@@ -746,5 +825,42 @@ mod tests {
             waiting.state,
             ScheduledState::Cancelled { cancelled_at: due }
         );
+    }
+
+    #[test]
+    fn expired_sending_claim_requeues_within_window_and_fails_past_window() {
+        let due = utc("2026-12-04T22:30:00Z");
+        let lease = chrono::TimeDelta::from_std(super::CLAIM_LEASE).expect("lease");
+        let mut message = scheduled(due);
+        message.claim(due).expect("claim");
+        assert_eq!(message.state.due_at(), None);
+        assert_eq!(message.state.claim_expires_at(), Some(due + lease));
+        assert_eq!(message.state.next_due_at(), Some(due + lease));
+
+        assert!(!message.reclaim_expired(due + lease - chrono::TimeDelta::seconds(1)));
+        assert!(message.reclaim_expired(due + lease));
+        assert!(matches!(
+            message.state,
+            ScheduledState::Waiting {
+                failed_attempts: 1,
+                next_attempt_at,
+                last_error: Some(ref error),
+            } if next_attempt_at == due + lease && error.code == "claim_expired"
+        ));
+
+        let late = due + chrono::TimeDelta::from_std(RETRY_WINDOW).expect("window");
+        message.state = ScheduledState::Sending {
+            attempt: 3,
+            started_at: late,
+        };
+        assert!(message.reclaim_expired(late + lease));
+        assert!(matches!(
+            message.state,
+            ScheduledState::Failed {
+                attempts: 3,
+                ref error,
+                ..
+            } if error.code == "claim_expired"
+        ));
     }
 }

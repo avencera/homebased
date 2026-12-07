@@ -9,7 +9,7 @@
 //! directory's modification time moved, and a context while the file keeps
 //! its inode, size, and modification time
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::Hash;
 use std::io;
@@ -112,7 +112,11 @@ struct Listing {
     racy: bool,
     directories: Vec<PathBuf>,
     rollouts: Vec<(ThreadId, PathBuf)>,
+    /// `rollout-*.jsonl` files whose filenames carry no thread UUID
+    unindexed_rollouts: Vec<PathBuf>,
 }
+
+static CODEX_TREES: OnceLock<Mutex<HashMap<PathBuf, Tree>>> = OnceLock::new();
 
 /// Every rollout under the Codex `sessions` directory, by thread id
 ///
@@ -120,11 +124,36 @@ struct Listing {
 /// listed keeps that listing, so a walk of an unchanged tree costs one stat
 /// per directory
 pub(crate) fn codex_rollouts(sessions: &Path) -> Arc<HashMap<ThreadId, PathBuf>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Tree>>> = OnceLock::new();
-    let mut trees = lock(&CACHE);
+    let mut trees = lock(&CODEX_TREES);
     let tree = trees.entry(sessions.to_path_buf()).or_default();
     tree.refresh(sessions);
     Arc::clone(&tree.rollouts)
+}
+
+/// Candidate rollout files under the Codex `sessions` directory for `thread`
+///
+/// Returns every rollout whose filename names `thread`, plus any unindexed
+/// `rollout-*.jsonl` files without a thread UUID in their filename, so callers
+/// avoid opening unrelated rollouts while keeping newest-match semantics when
+/// one thread spans multiple files
+///
+/// # Errors
+///
+/// Returns the first non-`NotFound` directory metadata or read error seen
+/// during the refresh so callers treat transient filesystem failures as
+/// retryable instead of reporting the thread missing
+pub(crate) fn codex_thread_rollouts(
+    sessions: &Path,
+    thread: ThreadId,
+) -> Result<Vec<PathBuf>, io::Error> {
+    let mut trees = lock(&CODEX_TREES);
+    let tree = trees.entry(sessions.to_path_buf()).or_default();
+    if let Some(error) = tree.refresh_checked(sessions) {
+        return Err(error);
+    }
+    let mut candidates = tree.by_thread.get(&thread).cloned().unwrap_or_default();
+    candidates.extend(tree.unindexed.iter().cloned());
+    Ok(candidates)
 }
 
 /// The listings of one sessions tree and the index they make
@@ -132,16 +161,31 @@ pub(crate) fn codex_rollouts(sessions: &Path) -> Arc<HashMap<ThreadId, PathBuf>>
 struct Tree {
     listings: HashMap<PathBuf, Listing>,
     rollouts: Arc<HashMap<ThreadId, PathBuf>>,
+    by_thread: HashMap<ThreadId, Vec<PathBuf>>,
+    unindexed: Vec<PathBuf>,
 }
 
 impl Tree {
     fn refresh(&mut self, sessions: &Path) {
+        let _ = self.refresh_checked(sessions);
+    }
+
+    fn refresh_checked(&mut self, sessions: &Path) -> Option<io::Error> {
         let mut listings = HashMap::with_capacity(self.listings.len());
+        let mut visited: HashSet<(u64, u64)> = HashSet::new();
         let mut changed = false;
+        let mut first_error: Option<io::Error> = None;
         let mut pending = vec![sessions.to_path_buf()];
         while let Some(directory) = pending.pop() {
-            let Some(listing) = self.listing(&directory, &mut changed) else {
-                continue;
+            let listing = match self.listing(&directory, &mut visited, &mut changed) {
+                Ok(Some(listing)) => listing,
+                Ok(None) => continue,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
             };
             pending.extend(listing.directories.iter().cloned());
             listings.insert(directory, listing);
@@ -150,41 +194,72 @@ impl Tree {
         changed |= listings.len() != self.listings.len();
         self.listings = listings;
         if changed {
-            self.rollouts = Arc::new(
-                self.listings
-                    .values()
-                    .flat_map(|listing| listing.rollouts.iter().cloned())
-                    .collect(),
-            );
+            let mut by_thread: HashMap<ThreadId, Vec<PathBuf>> = HashMap::new();
+            let mut unindexed = Vec::new();
+            for listing in self.listings.values() {
+                for (id, path) in &listing.rollouts {
+                    by_thread.entry(*id).or_default().push(path.clone());
+                }
+                unindexed.extend(listing.unindexed_rollouts.iter().cloned());
+            }
+            let mut rollouts = HashMap::with_capacity(by_thread.len());
+            for (&id, paths) in &mut by_thread {
+                paths.sort();
+                if let Some(latest) = paths.last() {
+                    rollouts.insert(id, latest.clone());
+                }
+            }
+            self.by_thread = by_thread;
+            self.unindexed = unindexed;
+            self.rollouts = Arc::new(rollouts);
         }
+        first_error
     }
 
     /// `directory` as it is now, from the last listing when its modification
     /// time has not moved
-    fn listing(&self, directory: &Path, changed: &mut bool) -> Option<Listing> {
-        let modified = match fs::metadata(directory).and_then(|metadata| metadata.modified()) {
+    fn listing(
+        &self,
+        directory: &Path,
+        visited: &mut HashSet<(u64, u64)>,
+        changed: &mut bool,
+    ) -> Result<Option<Listing>, io::Error> {
+        let metadata = match fs::metadata(directory) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                *changed |= self.listings.contains_key(directory);
+                // a missing Codex home has no rollouts, which is not worth a line
+                if error.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                tracing::debug!("stat {}: {error}", directory.display());
+                return Err(error);
+            }
+        };
+        // deduplicate by (device, inode) so cyclic directory symlinks never loop
+        if !visited.insert((metadata.dev(), metadata.ino())) {
+            return Ok(None);
+        }
+        let modified = match metadata.modified() {
             Ok(modified) => modified,
             Err(error) => {
-                // a missing Codex home has no rollouts, which is not worth a line
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::debug!("stat {}: {error}", directory.display());
-                }
                 *changed |= self.listings.contains_key(directory);
-                return None;
+                tracing::debug!("mtime {}: {error}", directory.display());
+                return Err(error);
             }
         };
         if let Some(listing) = self.listings.get(directory)
             && listing.modified == modified
             && !listing.racy
         {
-            return Some(listing.clone());
+            return Ok(Some(listing.clone()));
         }
         *changed = true;
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::debug!("read {}: {error}", directory.display());
-                return None;
+                return Err(error);
             }
         };
         let racy = SystemTime::now()
@@ -196,18 +271,64 @@ impl Tree {
             racy,
             directories: Vec::new(),
             rollouts: Vec::new(),
+            unindexed_rollouts: Vec::new(),
         };
-        for entry in entries.filter_map(Result::ok) {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::debug!("read entry in {}: {error}", directory.display());
+                    return Err(error);
+                }
+            };
             let path = entry.path();
-            // a symlinked day directory is followed
-            if path.is_dir() {
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::debug!("file_type {}: {error}", path.display());
+                    return Err(error);
+                }
+            };
+            if file_type.is_dir() {
                 listing.directories.push(path);
-            } else if let Some(id) = rollout_id(&path) {
-                listing.rollouts.push((ThreadId(id), path));
+            } else if file_type.is_symlink() {
+                // follow symlinked day directories and rollout files while
+                // skipping broken/cyclic links and propagating access errors
+                match fs::metadata(&path) {
+                    Ok(target) if target.is_dir() => listing.directories.push(path),
+                    Ok(target) if target.is_file() && has_rollout_name(&path) => {
+                        if let Some(id) = rollout_id(&path) {
+                            listing.rollouts.push((ThreadId(id), path));
+                        } else {
+                            listing.unindexed_rollouts.push(path);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            || error.raw_os_error() == Some(nix::libc::ELOOP) => {}
+                    Err(error) => {
+                        tracing::debug!("stat symlink {}: {error}", path.display());
+                        return Err(error);
+                    }
+                }
+            } else if file_type.is_file() && has_rollout_name(&path) {
+                if let Some(id) = rollout_id(&path) {
+                    listing.rollouts.push((ThreadId(id), path));
+                } else {
+                    listing.unindexed_rollouts.push(path);
+                }
             }
         }
-        Some(listing)
+        Ok(Some(listing))
     }
+}
+
+fn has_rollout_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
 }
 
 /// Thread id in a `rollout-<timestamp>-<thread id>.jsonl` file name
@@ -301,7 +422,9 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Missing, Reading, claude_transcript, codex_rollouts, read_cached};
+    use super::{
+        Missing, Reading, claude_transcript, codex_rollouts, codex_thread_rollouts, read_cached,
+    };
     use crate::domain::ThreadId;
 
     const SESSION: &str = "0199aaaa-1111-7000-8000-000000000001";
@@ -419,5 +542,81 @@ mod tests {
         assert_eq!(read_cached(&path, "partial", read), Some(2));
         assert_eq!(read_cached(&path, "partial", read), Some(2));
         assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn codex_thread_rollouts_returns_all_matches_for_one_thread_and_skips_others() {
+        let home = TempDir::new().unwrap();
+        let sessions = home.path().join("sessions");
+        let day1 = sessions.join("2026/10/02");
+        let day2 = sessions.join("2026/10/03");
+        fs::create_dir_all(&day1).unwrap();
+        fs::create_dir_all(&day2).unwrap();
+
+        let match1 = day1.join(format!("rollout-2026-10-02T10-00-00-{SESSION}.jsonl"));
+        let match2 = day2.join(format!("rollout-2026-10-03T11-00-00-{SESSION}.jsonl"));
+        let other = day2.join(format!("rollout-2026-10-03T12-00-00-{ROLLOUT}.jsonl"));
+        let unindexed = day2.join("rollout-custom.jsonl");
+        for path in [&match1, &match2, &other, &unindexed] {
+            fs::write(path, "").unwrap();
+        }
+
+        let thread: ThreadId = SESSION.parse().unwrap();
+        let found = codex_thread_rollouts(&sessions, thread).unwrap();
+        assert!(found.contains(&match1));
+        assert!(found.contains(&match2));
+        assert!(found.contains(&unindexed));
+        assert!(!found.contains(&other));
+    }
+
+    #[test]
+    fn codex_rollout_index_handles_symlinked_files_directory_cycles_and_target_access_errors() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let home = TempDir::new().unwrap();
+        let sessions = home.path().join("sessions");
+        let day = sessions.join("2026/10/04");
+        fs::create_dir_all(&day).unwrap();
+
+        // symlinked rollout file is still indexed
+        let external = home.path().join("external-rollout.jsonl");
+        fs::write(&external, "").unwrap();
+        let linked_rollout = day.join(format!("rollout-2026-10-04T10-00-00-{SESSION}.jsonl"));
+        symlink(&external, &linked_rollout).unwrap();
+
+        // two symlinks to `.` create a directory cycle that must terminate immediately
+        symlink(".", sessions.join("loop-a")).unwrap();
+        symlink(".", sessions.join("loop-b")).unwrap();
+
+        let thread: ThreadId = SESSION.parse().unwrap();
+        let found = codex_thread_rollouts(&sessions, thread).unwrap();
+        assert_eq!(found, vec![linked_rollout.clone()]);
+        assert_eq!(
+            codex_rollouts(&sessions).get(&thread),
+            Some(&linked_rollout)
+        );
+
+        // permission error on a symlinked day directory's parent propagates and is not cached
+        if !nix::unistd::geteuid().is_root() {
+            let locked_parent = home.path().join("locked");
+            let linked_day_target = locked_parent.join("day");
+            fs::create_dir_all(&linked_day_target).unwrap();
+            let hidden_rollout =
+                linked_day_target.join(format!("rollout-2026-10-04T11-00-00-{ROLLOUT}.jsonl"));
+            fs::write(&hidden_rollout, "").unwrap();
+            let linked_day = sessions.join("linked-day");
+            symlink(&linked_day_target, &linked_day).unwrap();
+
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).unwrap();
+            let other: ThreadId = ROLLOUT.parse().unwrap();
+            assert!(codex_thread_rollouts(&sessions, other).is_err());
+
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700)).unwrap();
+            let recovered = codex_thread_rollouts(&sessions, other).unwrap();
+            assert_eq!(
+                recovered,
+                vec![linked_day.join(format!("rollout-2026-10-04T11-00-00-{ROLLOUT}.jsonl"))]
+            );
+        }
     }
 }

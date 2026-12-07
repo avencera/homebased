@@ -11,6 +11,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::callback::claude_inbox::ClaudeInbox;
+use crate::callback::session_files::codex_thread_rollouts;
 use crate::callback::{PendingT3Send, send_saved_queue_attempt};
 use crate::daemon::AppState;
 use crate::daemon::actors::{StoreMsg, call};
@@ -270,11 +271,7 @@ fn resolve_thread_in(
         Err(error) => Some(error),
     };
     let sessions_dir = codex_sessions_dir()?;
-    match local_sessions_in(&sessions_dir)?
-        .into_iter()
-        .filter(|session| session.thread == thread)
-        .max_by_key(|session| session.modified)
-    {
+    match codex_session_for_thread(&sessions_dir, thread)? {
         Some(session) => Ok((session.thread, session.cwd)),
         None => Err(t3_error.unwrap_or_else(|| AppError::AgentThreadNotFound {
             selector: thread.to_string(),
@@ -361,6 +358,33 @@ struct SessionMetaPayload {
 fn local_sessions() -> Result<Vec<LocalSession>, AppError> {
     let root = session_directory()?;
     local_sessions_in(&root)
+}
+
+/// Resolve an explicit Codex thread id via the cached rollout index, reading
+/// only matching candidate files and choosing the newest by modification time
+fn codex_session_for_thread(
+    root: &Path,
+    thread: ThreadId,
+) -> Result<Option<LocalSession>, AppError> {
+    match fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(session_unavailable(
+                "Codex sessions path is not a directory",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(session_unavailable(error)),
+    }
+    let sessions: Vec<LocalSession> = codex_thread_rollouts(root, thread)
+        .map_err(session_unavailable)?
+        .into_iter()
+        .filter_map(read_session_meta)
+        .collect::<Result<_, _>>()?;
+    Ok(sessions
+        .into_iter()
+        .filter(|session| session.thread == thread)
+        .max_by_key(|session| session.modified))
 }
 
 fn local_sessions_in(root: &Path) -> Result<Vec<LocalSession>, AppError> {
@@ -613,5 +637,128 @@ mod tests {
             super::resolve_thread_in(home, broken_codex_home, antigravity_thread).unwrap();
         assert_eq!(resolved, antigravity_thread);
         assert_eq!(cwd, PathBuf::from("/work/ag"));
+    }
+
+    #[test]
+    fn explicit_codex_thread_uses_rollout_index_and_picks_newest_match() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let sessions_root = home.join(".codex/sessions");
+        let day1 = sessions_root.join("2026/11/27");
+        let day2 = sessions_root.join("2026/11/28");
+        std::fs::create_dir_all(&day1).unwrap();
+        std::fs::create_dir_all(&day2).unwrap();
+
+        let target = ThreadId(Uuid::now_v7());
+        let unrelated = ThreadId(Uuid::now_v7());
+
+        let old_path = day1.join(format!("rollout-2026-11-27T10-00-00-{target}.jsonl"));
+        let new_path = day2.join(format!("rollout-2026-11-28T10-00-00-{target}.jsonl"));
+        let unrelated_path = day2.join(format!("rollout-2026-11-28T11-00-00-{unrelated}.jsonl"));
+
+        let write_meta = |path: &std::path::Path, thread: ThreadId, cwd: &str| {
+            let meta = json!({
+                "type": "session_meta",
+                "payload": { "id": thread.to_string(), "cwd": cwd }
+            });
+            std::fs::write(path, format!("{meta}\n")).unwrap();
+        };
+        write_meta(&old_path, target, "/work/old");
+        write_meta(&new_path, target, "/work/new");
+        write_meta(&unrelated_path, unrelated, "/work/other");
+
+        let now = SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&old_path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(120))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&new_path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(10))
+            .unwrap();
+
+        // make the unrelated rollout unreadable so a full-tree open would fail
+        std::fs::set_permissions(&unrelated_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let (resolved, cwd) =
+            super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap();
+        assert_eq!(resolved, target);
+        assert_eq!(cwd, PathBuf::from("/work/new"));
+
+        // bumping the first file's modification time makes it the newest match
+        std::fs::File::options()
+            .write(true)
+            .open(&old_path)
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+        let (resolved, cwd) =
+            super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap();
+        assert_eq!(resolved, target);
+        assert_eq!(cwd, PathBuf::from("/work/old"));
+
+        // restore permissions so tempdir cleanup succeeds cleanly
+        let _ = std::fs::set_permissions(&unrelated_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    #[test]
+    fn unreadable_codex_day_directory_returns_retryable_unavailable_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let sessions_root = home.join(".codex/sessions");
+        let day = sessions_root.join("2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+
+        let target = ThreadId(Uuid::now_v7());
+        let path = day.join(format!("rollout-2026-11-29T10-00-00-{target}.jsonl"));
+        let meta = json!({
+            "type": "session_meta",
+            "payload": { "id": target.to_string(), "cwd": "/work/retryable" }
+        });
+        std::fs::write(&path, format!("{meta}\n")).unwrap();
+
+        // skip permission check only if running as root where chmod 000 stays readable
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        std::fs::set_permissions(&day, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap_err();
+        assert!(
+            matches!(err, crate::error::AppError::MessageUnavailable { .. }),
+            "expected retryable MessageUnavailable, got {err:?}"
+        );
+        assert!(err.retryable());
+
+        // mode 0400 (readable, non-searchable): read_dir lists entries, stat returns EACCES
+        std::fs::set_permissions(&day, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let err = super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap_err();
+        assert!(
+            matches!(err, crate::error::AppError::MessageUnavailable { .. }),
+            "expected retryable MessageUnavailable for mode 0400, got {err:?}"
+        );
+        assert!(err.retryable());
+
+        // restoring directory permissions allows the next lookup to succeed
+        std::fs::set_permissions(&day, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (resolved, cwd) =
+            super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap();
+        assert_eq!(resolved, target);
+        assert_eq!(cwd, PathBuf::from("/work/retryable"));
+
+        // an unrelated self-referencing symlink beside a valid rollout does not block lookup
+        std::os::unix::fs::symlink(day.join("loop"), day.join("loop")).unwrap();
+        let (resolved, cwd) =
+            super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap();
+        assert_eq!(resolved, target);
+        assert_eq!(cwd, PathBuf::from("/work/retryable"));
     }
 }
