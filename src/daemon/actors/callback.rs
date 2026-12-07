@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
@@ -182,16 +182,12 @@ impl WakeMemory {
     }
 }
 
-/// Signal sent to `watch_claude_sessions` when waiting Claude inbox items change
-#[derive(Clone, Copy, Default)]
-struct ClaudeWatchSignal {
-    active: bool,
-    generation: u64,
-}
-
+/// Shared state of the Claude session registry watcher
 #[derive(Default)]
-struct ClaudeWatchInner {
+struct ClaudeWatchState {
     waiting: HashSet<TaskId>,
+    /// Incremented whenever a waiting task publishes a pre-lookup baseline
+    generation: u64,
     /// Intersected pre-lookup baselines not yet consumed by `watch_claude_sessions`
     pending_baseline: Option<RegistrySnapshot>,
 }
@@ -200,21 +196,14 @@ struct ClaudeWatchInner {
 #[derive(Clone)]
 struct ClaudeWatchControl {
     sessions: PathBuf,
-    inner: Arc<Mutex<ClaudeWatchInner>>,
-    signal: watch::Sender<ClaudeWatchSignal>,
+    // a watch rather than a lock, matching the rest of the daemon
+    state: watch::Sender<ClaudeWatchState>,
 }
 
 impl ClaudeWatchControl {
-    fn new(sessions: PathBuf) -> (Self, watch::Receiver<ClaudeWatchSignal>) {
-        let (signal, rx) = watch::channel(ClaudeWatchSignal::default());
-        (
-            Self {
-                sessions,
-                inner: Arc::new(Mutex::new(ClaudeWatchInner::default())),
-                signal,
-            },
-            rx,
-        )
+    fn new(sessions: PathBuf) -> (Self, watch::Receiver<ClaudeWatchState>) {
+        let (state, rx) = watch::channel(ClaudeWatchState::default());
+        (Self { sessions, state }, rx)
     }
 
     fn sessions_path(&self) -> &Path {
@@ -222,71 +211,53 @@ impl ClaudeWatchControl {
     }
 
     fn mark_waiting(&self, id: TaskId, baseline: Option<RegistrySnapshot>) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.waiting.insert(id);
-        // intersect concurrent baselines published before the watcher wakes so
-        // a later worker's newer snapshot cannot hide an earlier worker's restart
-        match (&mut inner.pending_baseline, baseline) {
-            (Some(existing), Some(next)) => {
-                existing.retain(|name, modified| next.get(name) == Some(modified));
-            }
-            (slot, Some(next)) => *slot = Some(next),
-            (_, None) => {}
-        }
-        self.signal.send_modify(|state| {
-            state.active = true;
+        self.state.send_modify(|state| {
+            state.waiting.insert(id);
             state.generation = state.generation.wrapping_add(1);
+            // intersect concurrent baselines published before the watcher wakes so
+            // a later worker's newer snapshot cannot hide an earlier worker's restart
+            match (&mut state.pending_baseline, baseline) {
+                (Some(existing), Some(next)) => {
+                    existing.retain(|name, modified| next.get(name) == Some(modified));
+                }
+                (slot, Some(next)) => *slot = Some(next),
+                (_, None) => {}
+            }
         });
     }
 
     fn take_baseline(&self) -> Option<RegistrySnapshot> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending_baseline
-            .take()
+        let mut taken = None;
+        self.state.send_if_modified(|state| {
+            taken = state.pending_baseline.take();
+            // consuming the baseline does not need to notify subscribers again
+            false
+        });
+        taken
     }
 
     fn clear(&self, id: TaskId) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inner.waiting.remove(&id) {
-            return;
-        }
-        let active = !inner.waiting.is_empty();
-        if !active {
-            inner.pending_baseline = None;
-        }
-        self.signal.send_if_modified(|state| {
-            if state.active == active {
+        self.state.send_if_modified(|state| {
+            if !state.waiting.remove(&id) {
                 return false;
             }
-            state.active = active;
-            true
+            if state.waiting.is_empty() {
+                state.pending_baseline = None;
+                return true;
+            }
+            false
         });
     }
 
     fn retain(&self, pending: &HashSet<TaskId>) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.waiting.retain(|id| pending.contains(id));
-        let active = !inner.waiting.is_empty();
-        if !active {
-            inner.pending_baseline = None;
-        }
-        self.signal.send_if_modified(|state| {
-            if state.active == active {
-                return false;
+        self.state.send_if_modified(|state| {
+            let was_active = !state.waiting.is_empty();
+            state.waiting.retain(|id| pending.contains(id));
+            let active = !state.waiting.is_empty();
+            if !active {
+                state.pending_baseline = None;
             }
-            state.active = active;
-            true
+            was_active != active
         });
     }
 }
@@ -516,16 +487,15 @@ async fn watch_claude_sessions(
     sessions: PathBuf,
     callback: ActorRef<CallbackMsg>,
     control: ClaudeWatchControl,
-    mut signal: watch::Receiver<ClaudeWatchSignal>,
+    mut signal: watch::Receiver<ClaudeWatchState>,
     poll_interval: Duration,
     settle: Duration,
 ) {
     loop {
-        let initial = match signal.wait_for(|state| state.active).await {
-            Ok(state) => *state,
+        let mut generation = match signal.wait_for(|state| !state.waiting.is_empty()).await {
+            Ok(state) => state.generation,
             Err(_) => return,
         };
-        let mut generation = initial.generation;
         let mut last = match control.take_baseline() {
             Some(snapshot) => snapshot,
             None => {
@@ -545,12 +515,15 @@ async fn watch_claude_sessions(
                     if changed.is_err() {
                         return;
                     }
-                    let state = *signal.borrow_and_update();
-                    if !state.active {
+                    let (active, next_generation) = {
+                        let state = signal.borrow_and_update();
+                        (!state.waiting.is_empty(), state.generation)
+                    };
+                    if !active {
                         break;
                     }
-                    if state.generation != generation {
-                        generation = state.generation;
+                    if next_generation != generation {
+                        generation = next_generation;
                         if let Some(baseline) = control.take_baseline() {
                             // keep only entries identical in both views so neither an earlier
                             // waiting task's new session nor the new task's concurrent session
@@ -575,13 +548,13 @@ async fn watch_claude_sessions(
                     }
                     // let the new session settle unless all Claude items drained meanwhile
                     let settled = tokio::select! {
-                        res = signal.wait_for(|state| !state.active) => match res {
+                        res = signal.wait_for(|state| state.waiting.is_empty()) => match res {
                             Ok(_) => false,
                             Err(_) => return,
                         },
                         () = tokio::time::sleep(settle) => true,
                     };
-                    if !settled || !signal.borrow().active {
+                    if !settled || signal.borrow().waiting.is_empty() {
                         break;
                     }
                     if callback.cast(CallbackMsg::RetryInbox).is_err() {
