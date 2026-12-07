@@ -23,20 +23,24 @@
 //!   `orchestrationProtocolVersion`; T3 `0.0.42` and earlier omit it, which T3
 //!   defines as protocol 1, like the value `1` itself
 //! - The `t3` CLI is the running server's executable
-//!   (`~/.t3/runtime/versions/<version>/t3`), found through `/proc/<pid>/exe`
-//!   or `ps`, else the desktop app's launcher `~/.t3/bin/t3`, else `t3` on
+//!   (`~/.t3/runtime/versions/<version>/t3`), found through native OS
+//!   executable-path lookup (`/proc/<pid>/exe` on Linux, `proc_pidpath` on
+//!   macOS), else the desktop app's launcher `~/.t3/bin/t3`, else `t3` on
 //!   PATH. The desktop app puts neither on PATH
-//! - `t3 auth session issue --json --ttl 5m --label homebased` returns
-//!   `sessionId` and `token` for a bearer session. Revoke it with
-//!   `t3 auth session revoke <sessionId>` after every use; `t3 --version`
+//! - `t3 auth session issue --json --ttl 15m --label homebased` returns
+//!   `sessionId` and `token` for a bearer session. The daemon caches one
+//!   session and persistent multiplexed WebSocket per running server PID/origin
+//!   and revokes it on rotation or shutdown; short-lived CLI commands revoke
+//!   with `t3 auth session revoke <sessionId>` on exit; `t3 --version`
 //!   supplies the optional probe version
 //!
 //! Launching a new thread adds the contracts listed in [`launch`]
 //!
-//! Calls use the blocking system `curl` helper, a blocking WebSocket, and `t3`
-//! commands with a deadline. The callback dispatcher must call this module from
-//! `spawn_blocking`
+//! Calls run through the unified async [`T3Client`] backed by [`crate::http`]
+//! (`reqwest`), `tokio-websockets`, and [`crate::cleanup::subprocess`]. Sync
+//! entry points bridge onto the daemon's runtime or a dedicated bridge runtime
 
+mod client;
 mod git;
 mod hold;
 mod launch;
@@ -45,10 +49,16 @@ mod snapshot;
 mod state;
 mod v2;
 
+pub(crate) use client::{
+    ServerDescriptor, SessionMode, T3Client, install_daemon_client, open_scoped_client,
+    run_on_client_runtime, with_client_blocking,
+};
+pub(crate) use rpc::Exit;
 pub(crate) use snapshot::T3Snapshot;
 pub(crate) use state::{Freshness, T3State};
 
 pub use git::{CLONE_TIMEOUT, FETCH_TIMEOUT, RepoKey, names_repository};
+pub(crate) use launch::providers_async;
 pub use launch::{
     AddedProject, CloneSpec, IconChange, IconColor, InteractionMode, LaunchError, LaunchSpec,
     LaunchedThread, MESSAGE_MAX_BYTES as LAUNCH_MESSAGE_MAX_BYTES, ModelChoice, ModelOption,
@@ -58,36 +68,27 @@ pub use launch::{
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read};
-use std::os::unix::process::CommandExt;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, mpsc};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use nix::errno::Errno;
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::{Builder, Uuid};
 
+use self::client::{
+    ClientHandle, DESCRIPTOR_TIMEOUT, IssueError, T3Cli, fetch_descriptor, load_runtime,
+};
 use crate::callback::send_check::{SendCheck, SendFailure};
 use crate::domain::ThreadId;
-use crate::http::{HttpMethod, HttpRequest};
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 /// Orchestration protocol this client speaks
 const ORCHESTRATION_PROTOCOL: u32 = 2;
-// the descriptor read gates live Claude deliveries, so a stalled T3 must not hold them long
-const DESCRIPTOR_TIMEOUT: Duration = Duration::from_secs(2);
-const CLI_TIMEOUT: Duration = Duration::from_secs(10);
-const CLI_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-const CLI_OUTPUT_LIMIT: u64 = 64 * 1024;
 
 /// Where to find T3 Code for one user
 #[derive(Debug, Clone)]
@@ -314,7 +315,12 @@ pub fn owner(env: &T3Env, provider_thread: ProviderThread) -> Result<bool, Strin
     if find_thread(&userdata, provider_thread)?.is_none() {
         return Ok(false);
     }
-    connect(&userdata).map_err(|failure| failure.detail())?;
+    with_client_blocking(env, |client| async move {
+        client
+            .check_server()
+            .await
+            .map_err(|failure| failure.detail())
+    })??;
     Ok(true)
 }
 
@@ -341,16 +347,21 @@ pub(crate) fn wake_thread_checked(
     before_send: Option<&SendCheck>,
     start: TurnStart,
 ) -> Result<WakeOutcome, SendFailure> {
-    with_owner(env, provider_thread, |owner| {
-        v2::start_turn(
-            owner.origin,
-            owner.state,
-            owner.thread,
-            text,
-            owner.token,
-            before_send,
-            start,
-        )
+    let text = text.to_owned();
+    let before_send = before_send.cloned();
+    with_owner(env, provider_thread, move |client, state, thread| {
+        let archived = v2::is_archived(&state, &thread);
+        async move {
+            v2::start_turn(
+                &client,
+                archived,
+                &thread,
+                &text,
+                before_send.as_ref(),
+                start,
+            )
+            .await
+        }
     })
 }
 
@@ -633,14 +644,9 @@ pub(crate) fn has_recorded_session(env: &T3Env, thread: ProviderThread) -> Resul
 /// triggers: a compaction pays off only before the idle period's prompt cache
 /// lapses. T3 compacts a Codex thread through Codex's own `thread/compact/start`
 pub(crate) fn compact_thread(env: &T3Env, thread: ProviderThread, key: &str) -> WakeOutcome {
-    with_owner(env, thread, |owner| {
-        v2::compact(
-            owner.origin,
-            owner.thread,
-            key,
-            owner.token,
-            TurnStart::Auto,
-        )
+    let key = key.to_owned();
+    with_owner(env, thread, move |client, _, t3_thread| async move {
+        v2::compact(&client, &t3_thread, &key, TurnStart::Auto).await
     })
     .unwrap_or_else(|failure| WakeOutcome::Unavailable(failure.to_string()))
 }
@@ -670,22 +676,31 @@ pub(crate) fn request_compaction(
     thread: ProviderThread,
     idle_key: &str,
 ) -> CompactRequest {
-    let mut behind_run = None;
-    let outcome = with_owner(env, thread, |owner| {
-        behind_run = v2::active_run(owner.state, owner.thread).unwrap_or_else(|detail| {
-            tracing::debug!(%detail, "active T3 run cannot be read");
-            None
-        });
-        let key = behind_run
-            .as_ref()
-            .map_or_else(|| idle_key.to_string(), |run| format!("after run {run}"));
-        v2::compact(
-            owner.origin,
-            owner.thread,
-            &key,
-            owner.token,
-            TurnStart::AfterActive,
-        )
+    let t3_thread = match find_thread(&env.userdata(), thread) {
+        Ok(Some(t3_thread)) => t3_thread,
+        Ok(None) => {
+            return CompactRequest {
+                outcome: WakeOutcome::NotT3Thread,
+                behind_run: None,
+            };
+        }
+        Err(detail) => {
+            return CompactRequest {
+                outcome: WakeOutcome::Unavailable(detail),
+                behind_run: None,
+            };
+        }
+    };
+    let state = state_path(&env.userdata());
+    let mut behind_run = v2::active_run(&state, &t3_thread).unwrap_or_else(|detail| {
+        tracing::debug!(%detail, "active T3 run cannot be read");
+        None
+    });
+    let key = behind_run
+        .as_ref()
+        .map_or_else(|| idle_key.to_string(), |run| format!("after run {run}"));
+    let outcome = with_t3_thread(env, t3_thread, move |client, _, t3_thread| async move {
+        v2::compact(&client, &t3_thread, &key, TurnStart::AfterActive).await
     })
     .unwrap_or_else(|failure| WakeOutcome::Unavailable(failure.to_string()));
 
@@ -712,24 +727,26 @@ pub(crate) fn end_leftover_holds(env: &T3Env) -> Result<usize, String> {
         return Ok(0);
     }
 
-    let server = connect(&userdata).map_err(|failure| failure.detail())?;
-    let token = T3Cli::resolve(env, server.pid)?
-        .issue_token()
-        .map_err(|(IssueError::Unavailable(detail) | IssueError::Changed(detail))| detail)?;
-    let mut failures = Vec::new();
-    for leftover in &holds {
-        if let Err(failure) = hold::end(&server.origin, &token.value, leftover) {
-            failures.push(failure.detail());
+    with_client_blocking(env, move |client| async move {
+        client
+            .check_server()
+            .await
+            .map_err(|failure| failure.detail())?;
+        let mut failures = Vec::new();
+        for leftover in &holds {
+            if let Err(failure) = hold::end(&client, leftover).await {
+                failures.push(failure.detail());
+            }
         }
-    }
-    if let Some(first) = failures.first() {
-        return Err(format!(
-            "{} of {} placeholders did not end: {first}",
-            failures.len(),
-            holds.len()
-        ));
-    }
-    Ok(holds.len())
+        if let Some(first) = failures.first() {
+            return Err(format!(
+                "{} of {} placeholders did not end: {first}",
+                failures.len(),
+                holds.len()
+            ));
+        }
+        Ok(holds.len())
+    })?
 }
 
 /// Open T3 thread that owns a Claude session or Codex thread
@@ -945,9 +962,12 @@ pub(crate) fn settle_state(
 /// Settle the T3 thread `t3_thread` once `run` has ended, which T3 refuses
 /// when a later run started
 pub(crate) fn settle_thread(env: &T3Env, t3_thread: &str, run: &str) -> WakeOutcome {
-    with_t3_thread(env, t3_thread.to_string(), |owner| {
-        v2::settle(owner.origin, owner.thread, run, owner.token)
-    })
+    let run = run.to_owned();
+    with_t3_thread(
+        env,
+        t3_thread.to_string(),
+        move |client, _, thread| async move { v2::settle(&client, &thread, &run).await },
+    )
     .unwrap_or_else(|failure| WakeOutcome::Unavailable(failure.to_string()))
 }
 
@@ -1096,18 +1116,28 @@ pub(crate) fn interrupt_thread(
         return Err("this machine has no T3 state".into());
     }
     let run = v2::active_run(&state, t3_thread)?;
+    let reason = reason.to_owned();
     let outcome = match (&run, stop) {
         (None, false) => return Ok(InterruptOutcome::Idle),
-        (Some(run), false) => with_t3_thread(env, t3_thread.to_owned(), |owner| {
-            v2::interrupt(owner.origin, owner.thread, run, reason, owner.token)
-        }),
+        (Some(run), false) => {
+            let run = run.clone();
+            with_t3_thread(
+                env,
+                t3_thread.to_owned(),
+                move |client, _, thread| async move {
+                    v2::interrupt(&client, &thread, &run, &reason).await
+                },
+            )
+        }
         (run, true) => {
             // stopping again is harmless, so an idle thread gets a new command
             // each time rather than one id that T3 would take only once
             let key = run.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
-            with_t3_thread(env, t3_thread.to_owned(), |owner| {
-                v2::stop(owner.origin, owner.thread, &key, reason, owner.token)
-            })
+            with_t3_thread(
+                env,
+                t3_thread.to_owned(),
+                move |client, _, thread| async move { v2::stop(&client, &thread, &key, &reason).await },
+            )
         }
     };
     match outcome.map_err(|failure| failure.to_string())? {
@@ -1144,10 +1174,17 @@ pub(crate) fn answer_request(
     request: &str,
     answers: &Value,
 ) -> Result<(), AnswerFailure> {
-    let outcome = with_t3_thread(env, t3_thread.to_owned(), |owner| {
-        v2::respond(owner.origin, owner.thread, request, answers, owner.token)
-    })
-    .map_err(|failure| AnswerFailure::Unavailable(failure.to_string()))?;
+    let request = request.to_owned();
+    let answers = answers.clone();
+    let outcome =
+        with_t3_thread(
+            env,
+            t3_thread.to_owned(),
+            move |client, _, thread| async move {
+                v2::respond(&client, &thread, &request, &answers).await
+            },
+        )
+        .map_err(|failure| AnswerFailure::Unavailable(failure.to_string()))?;
     match outcome {
         WakeOutcome::Woken { .. } => Ok(()),
         WakeOutcome::Refused(detail) => Err(AnswerFailure::Refused(format!(
@@ -1226,22 +1263,19 @@ fn shared_lookup<T>(
     )
 }
 
-/// Running T3 server, thread, and bearer token for one provider session
-struct Owner<'a> {
-    origin: &'a str,
-    state: &'a Path,
-    thread: &'a str,
-    token: &'a str,
-}
-
 /// Run `action` against the T3 thread that owns `provider_thread`
 ///
-/// The bearer token is revoked after `action` returns
-fn with_owner(
+/// Uses the daemon-installed [`T3Client`] when present, or a one-shot client
+/// whose bearer session is revoked before returning
+fn with_owner<F, Fut>(
     env: &T3Env,
     provider_thread: ProviderThread,
-    action: impl FnOnce(Owner<'_>) -> Result<(), ApiFailure>,
-) -> Result<WakeOutcome, SendFailure> {
+    action: F,
+) -> Result<WakeOutcome, SendFailure>
+where
+    F: FnOnce(ClientHandle, PathBuf, String) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), ApiFailure>> + Send + 'static,
+{
     match find_thread(&env.userdata(), provider_thread) {
         Ok(Some(t3_thread)) => with_t3_thread(env, t3_thread, action),
         Ok(None) => Ok(WakeOutcome::NotT3Thread),
@@ -1250,34 +1284,27 @@ fn with_owner(
 }
 
 /// Run `action` against the T3 thread `t3_thread`, as [`with_owner`] does
-fn with_t3_thread(
+fn with_t3_thread<F, Fut>(
     env: &T3Env,
     t3_thread: String,
-    action: impl FnOnce(Owner<'_>) -> Result<(), ApiFailure>,
-) -> Result<WakeOutcome, SendFailure> {
-    let userdata = env.userdata();
-    let server = match connect(&userdata) {
-        Ok(server) => server,
-        Err(failure) => return Ok(failure.into_wake_outcome()),
-    };
-    let cli = match T3Cli::resolve(env, server.pid) {
-        Ok(cli) => cli,
+    action: F,
+) -> Result<WakeOutcome, SendFailure>
+where
+    F: FnOnce(ClientHandle, PathBuf, String) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), ApiFailure>> + Send + 'static,
+{
+    let state = state_path(&env.userdata());
+    let thread_for_outcome = t3_thread.clone();
+    let done = match with_client_blocking(env, move |client| async move {
+        action(client, state, t3_thread).await
+    }) {
+        Ok(done) => done,
         Err(detail) => return Ok(WakeOutcome::Unavailable(detail)),
     };
-    let token = match cli.issue_token() {
-        Ok(token) => token,
-        Err(IssueError::Unavailable(detail)) => return Ok(WakeOutcome::Unavailable(detail)),
-        Err(IssueError::Changed(detail)) => return Ok(WakeOutcome::ApiChanged(detail)),
-    };
-
-    let done = action(Owner {
-        origin: &server.origin,
-        state: &state_path(&userdata),
-        thread: &t3_thread,
-        token: &token.value,
-    });
     match done {
-        Ok(()) => Ok(WakeOutcome::Woken { t3_thread }),
+        Ok(()) => Ok(WakeOutcome::Woken {
+            t3_thread: thread_for_outcome,
+        }),
         Err(ApiFailure::Delivery(failure)) => Err(failure),
         Err(failure) => Ok(failure.into_wake_outcome()),
     }
@@ -1286,6 +1313,22 @@ fn with_t3_thread(
 /// Check the T3 local API without starting a turn in an existing thread
 #[must_use]
 pub fn probe(env: &T3Env) -> ProbeReport {
+    let env = env.clone();
+    with_client_blocking(
+        &env.clone(),
+        move |_| async move { probe_async(&env).await },
+    )
+    .unwrap_or_else(|detail| ProbeReport {
+        status: ProbeStatus::Unavailable,
+        t3_version: None,
+        orchestration_protocol: None,
+        checks: vec![failed("probe", detail)],
+    })
+}
+
+/// Async version of [`probe`] for daemon callers
+#[must_use]
+pub(crate) async fn probe_async(env: &T3Env) -> ProbeReport {
     let userdata = env.userdata();
     let mut report = ProbeReport {
         status: ProbeStatus::Compatible,
@@ -1316,19 +1359,28 @@ pub fn probe(env: &T3Env) -> ProbeReport {
     ));
 
     let cli = T3Cli::resolve(env, runtime.pid);
-    report.t3_version = cli.as_ref().ok().and_then(T3Cli::version);
-
-    if let Err(failure) = require_protocol(&runtime.origin) {
-        report.checks.push(failed("protocol", failure.detail()));
-        return report.finish(failure.probe_status());
+    if let Ok(cli) = &cli {
+        report.t3_version = cli.version().await;
     }
-    report.orchestration_protocol = Some(ORCHESTRATION_PROTOCOL);
+
+    let descriptor = match fetch_descriptor(&runtime.origin, DESCRIPTOR_TIMEOUT).await {
+        Ok(descriptor) => descriptor,
+        Err(failure) => {
+            report.checks.push(failed("protocol", failure.detail()));
+            return report.finish(failure.probe_status());
+        }
+    };
+    report.orchestration_protocol = Some(descriptor.protocol);
     report.checks.push(passed(
         "protocol",
         &format!("server speaks orchestration protocol {ORCHESTRATION_PROTOCOL}"),
     ));
 
-    if !v2::schema_matches(&state_path(&userdata)) {
+    let state = state_path(&userdata);
+    let schema_ok = tokio::task::spawn_blocking(move || v2::schema_matches(&state))
+        .await
+        .unwrap_or(false);
+    if !schema_ok {
         report.checks.push(failed(
             "state_schema",
             "statev2.sqlite does not have the required thread columns",
@@ -1347,8 +1399,8 @@ pub fn probe(env: &T3Env) -> ProbeReport {
             return report.finish(ProbeStatus::Unavailable);
         }
     };
-    let token = match cli.issue_token() {
-        Ok(token) => token,
+    let issued = match cli.issue_session("5m", Duration::from_secs(5 * 60)).await {
+        Ok(issued) => issued,
         Err(IssueError::Unavailable(detail)) => {
             report.checks.push(failed("token_issue", detail));
             return report.finish(ProbeStatus::Unavailable);
@@ -1362,7 +1414,10 @@ pub fn probe(env: &T3Env) -> ProbeReport {
         .checks
         .push(passed("token_issue", "short-lived session token issued"));
 
-    let status = v2::probe_api(&runtime.origin, &token.value, &mut report.checks);
+    let probe_guard =
+        T3Client::from_issued_session(env.clone(), runtime.pid, runtime.origin, descriptor, issued);
+    let status = v2::probe_api(&probe_guard.handle(env), &mut report.checks).await;
+    probe_guard.finish().await;
     report.finish(status)
 }
 
@@ -1390,106 +1445,6 @@ fn find_thread(userdata: &Path, provider_thread: ProviderThread) -> Result<Optio
     v2::find_thread(&state, provider_thread)
 }
 
-/// Running T3 server whose protocol this client supports
-#[derive(Debug, Clone)]
-struct Server {
-    pid: i32,
-    origin: String,
-}
-
-fn connect(userdata: &Path) -> Result<Server, ApiFailure> {
-    let runtime = load_runtime(userdata).map_err(ApiFailure::Unavailable)?;
-    require_protocol(&runtime.origin)?;
-    Ok(Server {
-        pid: runtime.pid,
-        origin: runtime.origin,
-    })
-}
-
-/// Fail unless the server at `origin` speaks [`ORCHESTRATION_PROTOCOL`]
-fn require_protocol(origin: &str) -> Result<(), ApiFailure> {
-    let response = crate::http::send_direct(&HttpRequest {
-        method: HttpMethod::Get,
-        url: &format!("{origin}/.well-known/t3/environment"),
-        bearer: None,
-        json_body: None,
-        timeout: DESCRIPTOR_TIMEOUT,
-    })
-    .map_err(ApiFailure::Unavailable)?;
-    if response.status >= 500 {
-        return Err(ApiFailure::Unavailable(format!(
-            "environment descriptor returned HTTP {}",
-            response.status
-        )));
-    }
-    if response.status != 200 {
-        return Err(ApiFailure::Changed(format!(
-            "environment descriptor returned HTTP {}",
-            response.status
-        )));
-    }
-
-    let value: Value = serde_json::from_str(&response.body)
-        .map_err(|_| ApiFailure::Changed("environment descriptor is not valid JSON".into()))?;
-    let version = match value.get("orchestrationProtocolVersion") {
-        None | Some(Value::Null) => None,
-        Some(version) => Some(version.as_u64().ok_or_else(|| {
-            ApiFailure::Changed("orchestrationProtocolVersion is not an integer".into())
-        })?),
-    };
-    match version {
-        // T3 `0.0.42` and earlier omit the field, which T3 defines as protocol 1
-        None | Some(1) => Err(ApiFailure::Changed(
-            "T3 Code older than 0.1.0 is not supported; update T3 Code".into(),
-        )),
-        Some(version) if version == u64::from(ORCHESTRATION_PROTOCOL) => Ok(()),
-        Some(version) => Err(ApiFailure::Changed(format!(
-            "server speaks unsupported orchestration protocol {version}"
-        ))),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct RuntimeFile {
-    version: u32,
-    pid: i32,
-    origin: String,
-}
-
-fn load_runtime(userdata: &Path) -> Result<RuntimeFile, String> {
-    let path = userdata.join("server-runtime.json");
-    let bytes = fs::read(path).map_err(|_| "T3 server runtime file is missing".to_string())?;
-    let runtime: RuntimeFile = serde_json::from_slice(&bytes)
-        .map_err(|_| "T3 server runtime file is invalid".to_string())?;
-    // a service-managed server omits `host`, so read only the fields the client uses
-    if runtime.version != 1 || runtime.pid <= 0 || !valid_origin(&runtime.origin) {
-        return Err("T3 server runtime file is invalid".into());
-    }
-    if !process_is_alive(runtime.pid) {
-        return Err("T3 server process is not running".into());
-    }
-    Ok(runtime)
-}
-
-fn valid_origin(origin: &str) -> bool {
-    let Some(authority) = origin.strip_prefix("http://") else {
-        return false;
-    };
-    !authority.is_empty()
-        && !authority.contains('/')
-        && !authority.contains('?')
-        && !authority.contains('#')
-        && !authority.contains('@')
-        && !authority.chars().any(char::is_whitespace)
-}
-
-fn process_is_alive(pid: i32) -> bool {
-    match kill(Pid::from_raw(pid), None) {
-        Ok(()) | Err(Errno::EPERM) => true,
-        Err(_) => false,
-    }
-}
-
 fn state_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection::open_with_flags(path, flags)?;
@@ -1497,260 +1452,8 @@ fn state_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
     Ok(connection)
 }
 
-/// The `t3` executable, run with the PATH and HOME that located it
-#[derive(Debug, Clone)]
-struct T3Cli {
-    executable: PathBuf,
-    env: T3Env,
-    timeout: Duration,
-}
-
-/// Exit result and bounded stdout from one `t3` command
-struct CliOutput {
-    success: bool,
-    stdout: Vec<u8>,
-}
-
-/// Executable of the running T3 server, when it is the `t3` binary
-///
-/// The server binary is also the CLI and always matches the server version.
-/// The background service starts it from `~/.t3/runtime/versions/<version>/t3`
-/// without putting `t3` on PATH. The desktop app instead runs its bundled
-/// server under Electron, so its server process is not a `t3` binary; see
-/// [`DESKTOP_CLI_SHIM`]
-fn server_executable(pid: i32) -> Option<PathBuf> {
-    let executable = fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()
-        .or_else(|| process_path_from_ps(pid))?;
-    let is_t3 = executable.file_name().is_some_and(|name| name == "t3");
-    (is_t3 && executable.is_file()).then_some(executable)
-}
-
-/// Launcher for the desktop app's bundled CLI, relative to the user's home
-///
-/// T3 Code `0.1.0` and later desktop apps write it and keep it off PATH so it
-/// never shadows another `t3`; `apps/desktop/src/app/DesktopCliShim.ts`
-const DESKTOP_CLI_SHIM: &str = ".t3/bin/t3";
-
-/// The desktop app's CLI launcher, when one is installed
-fn desktop_cli_shim(env: &T3Env) -> Option<PathBuf> {
-    let shim = env.home.join(DESKTOP_CLI_SHIM);
-    shim.is_file().then_some(shim)
-}
-
-/// macOS has no `/proc`; `ps -o comm=` prints the full executable path there
-fn process_path_from_ps(pid: i32) -> Option<PathBuf> {
-    let output = Command::new("ps")
-        .args(["-o", "comm=", "-p", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let path = String::from_utf8(output.stdout).ok()?;
-    let path = path.trim();
-    (output.status.success() && path.starts_with('/')).then(|| PathBuf::from(path))
-}
-
-impl T3Cli {
-    fn resolve(env: &T3Env, server_pid: i32) -> Result<Self, String> {
-        let executable = match server_executable(server_pid).or_else(|| desktop_cli_shim(env)) {
-            Some(executable) => executable,
-            None => {
-                let cwd = std::env::current_dir()
-                    .map_err(|_| "could not read current directory".to_string())?;
-                which::which_in("t3", Some(&env.path), &cwd)
-                    .map_err(|_| "t3 is not installed or is not on PATH".to_string())?
-            }
-        };
-        Ok(Self {
-            executable,
-            env: env.clone(),
-            timeout: CLI_TIMEOUT,
-        })
-    }
-
-    /// Run one command and kill its process group at the deadline
-    ///
-    /// A hung `t3` would otherwise hold a callback worker and a blocking
-    /// thread forever
-    fn run(&self, label: &str, args: &[&str]) -> Result<CliOutput, String> {
-        // `t3` prefers an inherited `T3CODE_HOME` over `HOME`, so pin it to the
-        // user data this client reads; a shell inside T3 Code sets it
-        let mut child = Command::new(&self.executable)
-            .args(args)
-            .env("PATH", &self.env.path)
-            .env("HOME", &self.env.home)
-            .env("T3CODE_HOME", self.env.home.join(".t3"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|_| format!("could not start {label}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("could not read {label} output"))?;
-        let (sender, receiver) = mpsc::channel::<Vec<u8>>();
-        thread::spawn(move || {
-            let mut stdout = stdout.take(CLI_OUTPUT_LIMIT);
-            let mut chunk = [0_u8; 8192];
-            // send each read as it arrives, so output written before exit
-            // survives a pipe that never reaches EOF
-            loop {
-                match stdout.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        if sender.send(chunk[..read].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|_| format!("could not wait for {label}"))?
-            {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                if let Ok(pid) = i32::try_from(child.id()) {
-                    let _ = kill(Pid::from_raw(-pid), Signal::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{label} timed out after {}s",
-                    self.timeout.as_secs_f32()
-                ));
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        // a descendant, or any process that inherited the write end while the
-        // daemon spawned it, can keep the pipe open after the direct child
-        // exits; keep what arrived instead of discarding it
-        let drain_deadline = Instant::now() + CLI_DRAIN_TIMEOUT;
-        let mut stdout = Vec::new();
-        while let Some(left) = drain_deadline.checked_duration_since(Instant::now()) {
-            match receiver.recv_timeout(left) {
-                Ok(chunk) => stdout.extend_from_slice(&chunk),
-                Err(_) => break,
-            }
-        }
-
-        Ok(CliOutput {
-            success: status.success(),
-            stdout,
-        })
-    }
-
-    fn issue_token(&self) -> Result<IssuedToken, IssueError> {
-        let output = self
-            .run(
-                "t3 auth session issue",
-                &[
-                    "auth",
-                    "session",
-                    "issue",
-                    "--json",
-                    "--ttl",
-                    "5m",
-                    "--label",
-                    "homebased",
-                ],
-            )
-            .map_err(IssueError::Unavailable)?;
-        let parsed = serde_json::from_slice::<Value>(&output.stdout);
-        // dropping the revoker on any early return revokes a session that was
-        // issued, even when the command reports failure
-        let revoker = parsed
-            .as_ref()
-            .ok()
-            .and_then(|value| non_empty_string(value.get("sessionId")))
-            .map(|session_id| TokenRevoker {
-                cli: self.clone(),
-                session_id,
-            });
-        if !output.success {
-            return Err(IssueError::Unavailable(
-                "t3 auth session issue failed".into(),
-            ));
-        }
-
-        if output.stdout.iter().all(u8::is_ascii_whitespace) {
-            return Err(IssueError::Changed("t3 token output is empty".into()));
-        }
-
-        let value =
-            parsed.map_err(|_| IssueError::Changed("t3 token output is not valid JSON".into()))?;
-        let Some(revoker) = revoker else {
-            return Err(IssueError::Changed(
-                "t3 token output has no sessionId".into(),
-            ));
-        };
-        if value.get("method").and_then(Value::as_str) != Some("bearer-access-token") {
-            return Err(IssueError::Changed(
-                "t3 token output has an unexpected method".into(),
-            ));
-        }
-        if value.get("scopes").and_then(Value::as_array).is_none() {
-            return Err(IssueError::Changed(
-                "t3 token output has no scopes array".into(),
-            ));
-        }
-        let Some(token) = non_empty_string(value.get("token")) else {
-            return Err(IssueError::Changed("t3 token output has no token".into()));
-        };
-
-        Ok(IssuedToken {
-            value: token,
-            _revoker: revoker,
-        })
-    }
-
-    fn version(&self) -> Option<String> {
-        let output = self.run("t3 --version", &["--version"]).ok()?;
-        if !output.success {
-            return None;
-        }
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        (!version.is_empty()).then_some(version)
-    }
-}
-
-enum IssueError {
-    Unavailable(String),
-    Changed(String),
-}
-
-struct IssuedToken {
-    value: String,
-    _revoker: TokenRevoker,
-}
-
-/// Revokes one issued T3 session when dropped
-struct TokenRevoker {
-    cli: T3Cli,
-    session_id: String,
-}
-
-impl Drop for TokenRevoker {
-    fn drop(&mut self) {
-        let _ = self.cli.run(
-            "t3 auth session revoke",
-            &["auth", "session", "revoke", &self.session_id],
-        );
-    }
-}
-
 #[derive(Debug)]
-enum ApiFailure {
+pub(crate) enum ApiFailure {
     Delivery(SendFailure),
     Unavailable(String),
     Refused(String),
@@ -1760,7 +1463,7 @@ enum ApiFailure {
 }
 
 impl ApiFailure {
-    fn detail(&self) -> String {
+    pub(crate) fn detail(&self) -> String {
         match self {
             Self::Delivery(failure) => failure.to_string(),
             Self::Unavailable(detail)
@@ -2410,7 +2113,10 @@ mod tests {
         };
 
         let started = Instant::now();
-        let error = cli.run("t3 auth session issue", &[]).err().unwrap();
+        let error = cli
+            .run_blocking("t3 auth session issue", &[])
+            .err()
+            .unwrap();
 
         assert!(error.contains("timed out"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -2432,7 +2138,7 @@ mod tests {
             timeout: Duration::from_secs(5),
         };
 
-        let output = cli.run("t3 auth session issue", &[]).unwrap();
+        let output = cli.run_blocking("t3 auth session issue", &[]).unwrap();
 
         assert!(output.success);
         assert_eq!(output.stdout, b"{\"ok\":true}\n");
