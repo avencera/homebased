@@ -633,12 +633,7 @@ impl Store {
 
     /// Pending authority events, with one earliest event per job
     pub fn pending_job_outbox(&self) -> Result<Vec<RoutedJobEvent>, AppError> {
-        let mut statement = self.conn.prepare(
-            "SELECT e.event_json,j.origin_machine,j.machine,j.spec_digest FROM resource_jobs j
-             JOIN resource_job_events e ON e.job_id=j.id
-             LEFT JOIN resource_job_delivery d ON d.job_id=j.id
-             WHERE e.seq=COALESCE(d.acknowledged_seq,0)+1 ORDER BY e.created_at",
-        )?;
+        let mut statement = self.conn.prepare(&pending_job_outbox_sql())?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
@@ -668,7 +663,7 @@ impl Store {
             let previous: i64 = self
                 .conn
                 .query_row(
-                    "SELECT acknowledged_seq FROM resource_job_delivery WHERE job_id=?1",
+                    "SELECT acknowledged_seq FROM resource_jobs WHERE id=?1",
                     [job.to_string()],
                     |row| row.get(0),
                 )
@@ -690,8 +685,7 @@ impl Store {
                 .into());
             }
             self.conn.execute(
-                "INSERT INTO resource_job_delivery(job_id,acknowledged_seq) VALUES (?1,?2)
-                ON CONFLICT(job_id) DO UPDATE SET acknowledged_seq=excluded.acknowledged_seq",
+                "UPDATE resource_jobs SET acknowledged_seq=?2 WHERE id=?1",
                 params![job.to_string(), seq],
             )?;
             Ok(())
@@ -980,6 +974,19 @@ fn read_seq(seq: i64) -> Result<u64, AppError> {
 
 #[cfg(test)]
 mod tests;
+
+/// The first unacknowledged event of each authority job, oldest first
+///
+/// The partial index on [`crate::store::schema::UNACKNOWLEDGED_JOB`] keeps
+/// this to jobs with such an event, not every job ever queued
+pub(in crate::store) fn pending_job_outbox_sql() -> String {
+    format!(
+        "SELECT e.event_json,j.origin_machine,j.machine,j.spec_digest FROM resource_jobs j
+         JOIN resource_job_events e ON e.job_id=j.id AND e.seq=j.acknowledged_seq+1
+         WHERE {} ORDER BY e.created_at",
+        crate::store::schema::UNACKNOWLEDGED_JOB
+    )
+}
 
 /// Job routes the origin still owes sending, oldest first
 pub(in crate::store) fn held_job_routes_sql() -> String {

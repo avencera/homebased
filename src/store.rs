@@ -15,6 +15,7 @@ use crate::error::AppError;
 mod admission;
 mod cancellation;
 mod chain;
+mod changes;
 mod container;
 mod dependency;
 mod events;
@@ -38,6 +39,7 @@ mod thread_watch;
 mod usage;
 
 pub use admission::LocalAdmission;
+pub(crate) use changes::DataVersion;
 pub use container::TaskContainerRecord;
 pub use dependency::{HeldCancel, PriorityChange, UnlaunchedTask};
 pub(crate) use events::EventRetentionBatch;

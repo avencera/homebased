@@ -15,12 +15,12 @@ use tokio::time::Instant;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
 use tracing::warn;
 
-use super::Retry;
+use super::{Retry, earliest};
 use crate::daemon::AppState;
 use crate::daemon::actors::callback::{deliver_service_event, resumption};
+use crate::daemon::actors::store::StoreChanges;
 use crate::daemon::actors::{StoreMsg, SupervisorMsg, call};
 use crate::error::AppError;
 use crate::events::{DeliveryOutcome, THREAD_WAIT_LIMIT};
@@ -59,63 +59,79 @@ pub(crate) async fn run(state: AppState) {
     let mut active: HashSet<ServiceId> = HashSet::new();
     let mut pending: HashMap<ServiceId, Pending> = HashMap::new();
     let mut workers: JoinSet<(ServiceId, Result<(), Unsettled>)> = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let changes = StoreChanges::subscribe(&state.store).await;
+    let mut next_retry = None;
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                if let Err(error) = schedule(&state, &mut active, &pending, &mut workers).await {
-                    warn!("service event scan: {error}");
+            () = changes.changed_or(next_retry) => {}
+            result = workers.join_next(), if !workers.is_empty() => {
+                if let Some(Ok((id, result))) = result {
+                    active.remove(&id);
+                    record_attempt(&mut pending, id, result);
                 }
             }
-            result = workers.join_next(), if !workers.is_empty() => {
-                let Some(Ok((id, result))) = result else {
-                    continue;
-                };
-                active.remove(&id);
-                let Err(unsettled) = result else {
-                    pending.remove(&id);
-                    continue;
-                };
-                let entry = pending.entry(id).or_default();
-                let error = match unsettled {
-                    Unsettled::Retryable(error) => {
-                        entry.attempts += 1;
-                        error
-                    }
-                    Unsettled::Later(error) => {
-                        entry.deferred_since.get_or_insert_with(Utc::now);
-                        error
-                    }
-                };
-                warn!(service = %id, "service event delivery deferred: {error}");
-                entry.retry = Some(Retry::after_failure(entry.retry, Instant::now()));
-            }
         }
+        next_retry = match schedule(&state, &mut active, &pending, &mut workers).await {
+            Ok(next) => next,
+            Err(error) => {
+                warn!("service event scan: {error}");
+                Some(Instant::now() + Duration::from_secs(1))
+            }
+        };
     }
 }
 
+/// Forget a settled event, or count its failure and back it off
+fn record_attempt(
+    pending: &mut HashMap<ServiceId, Pending>,
+    id: ServiceId,
+    result: Result<(), Unsettled>,
+) {
+    let Err(unsettled) = result else {
+        pending.remove(&id);
+        return;
+    };
+    let entry = pending.entry(id).or_default();
+    let error = match unsettled {
+        Unsettled::Retryable(error) => {
+            entry.attempts += 1;
+            error
+        }
+        Unsettled::Later(error) => {
+            entry.deferred_since.get_or_insert_with(Utc::now);
+            error
+        }
+    };
+    warn!(service = %id, "service event delivery deferred: {error}");
+    entry.retry = Some(Retry::after_failure(entry.retry, Instant::now()));
+}
+
+/// Start a sender for each due event, and return the earliest time a
+/// backing-off one may be tried again
 async fn schedule(
     state: &AppState,
     active: &mut HashSet<ServiceId>,
     pending: &HashMap<ServiceId, Pending>,
     workers: &mut JoinSet<(ServiceId, Result<(), Unsettled>)>,
-) -> Result<(), AppError> {
+) -> Result<Option<Instant>, AppError> {
     let due = call(&state.store, |reply| StoreMsg::PendingServiceEvents {
         reply,
     })
     .await?;
+    let mut next_retry = None;
     for record in due {
         if active.len() >= MAX_SENDERS {
             break;
         }
         let id = record.service.id;
         let memory = pending.get(&id);
-        if active.contains(&id)
-            || memory
-                .and_then(|memory| memory.retry)
-                .is_some_and(|retry| !retry.ready(Instant::now()))
+        if active.contains(&id) {
+            continue;
+        }
+        if let Some(retry) = memory.and_then(|memory| memory.retry)
+            && !retry.ready(Instant::now())
         {
+            next_retry = earliest(next_retry, Some(retry.next()));
             continue;
         }
         active.insert(id);
@@ -136,7 +152,7 @@ async fn schedule(
             (id, result)
         });
     }
-    Ok(())
+    Ok(next_retry)
 }
 
 /// Try the event once; with `last`, a retryable failure settles it as

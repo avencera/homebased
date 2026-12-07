@@ -16,9 +16,9 @@ use futures_util::FutureExt;
 use ractor::ActorRef;
 use serde::Deserialize;
 use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
+use crate::daemon::actors::store::StoreChanges;
 use crate::daemon::actors::{StoreMsg, SupervisorMsg, call};
 use crate::daemon::cluster::{EventBody, ReceiveEvent};
 use crate::domain::{API_VERSION, TaskId};
@@ -64,6 +64,19 @@ impl Retry {
     pub(super) fn ready(self, now: Instant) -> bool {
         self.next <= now
     }
+
+    /// When this key may be tried again
+    pub(super) fn next(self) -> Instant {
+        self.next
+    }
+}
+
+/// The earlier of two optional wake times
+pub(super) fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 #[derive(Debug)]
@@ -84,7 +97,8 @@ struct ErrorDetail {
     input: serde_json::Value,
 }
 
-/// Resume pending events at startup and scan for later committed events
+/// Resume pending events at startup, and scan again after each store change,
+/// each finished delivery, and each retry time
 pub(crate) async fn run(
     store: ActorRef<StoreMsg>,
     supervisor: ActorRef<SupervisorMsg>,
@@ -97,25 +111,24 @@ pub(crate) async fn run(
         local,
         fleet,
     };
+    let changes = StoreChanges::subscribe(&sender.store).await;
     let mut active = HashSet::new();
     let mut retries: HashMap<TaskId, Retry> = HashMap::new();
     let mut jobs = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut next_retry = None;
     let mut cleanup_failures = 0;
     let mut cleanup_at = Instant::now();
     schedule_event_cleanup(&sender.store, &mut cleanup_at, &mut cleanup_failures).await;
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                schedule(&sender, &mut active, &mut retries, &mut jobs).await;
-            }
+            () = changes.changed_or(next_retry) => {}
             _ = tokio::time::sleep(cleanup_at.saturating_duration_since(Instant::now())) => {
                 schedule_event_cleanup(
                     &sender.store,
                     &mut cleanup_at,
                     &mut cleanup_failures,
                 ).await;
+                continue;
             }
             result = jobs.join_next(), if !jobs.is_empty() => {
                 if let Some(Ok((task, outcome))) = result {
@@ -132,8 +145,10 @@ pub(crate) async fn run(
                         }
                     }
                 }
+                // a commit the delivery made was read while it was still active
             }
         }
+        next_retry = schedule(&sender, &mut active, &mut retries, &mut jobs).await;
     }
 }
 
@@ -177,12 +192,14 @@ fn backoff(failures: u32) -> Duration {
     Duration::from_secs(1_u64 << shift).min(MAX_BACKOFF)
 }
 
+/// Start a sender for each pending task that has none and is not backing
+/// off, and return the earliest time a backing-off task may be tried again
 async fn schedule(
     sender: &Sender,
     active: &mut HashSet<TaskId>,
     retries: &mut HashMap<TaskId, Retry>,
     jobs: &mut JoinSet<(TaskId, DeliveryResult)>,
-) {
+) -> Option<Instant> {
     let tasks = match call(&sender.store, |reply| StoreMsg::PendingOutboundTasks {
         reply,
     })
@@ -191,20 +208,23 @@ async fn schedule(
         Ok(tasks) => tasks,
         Err(err) => {
             warn!("read pending outbound tasks: {err}");
-            return;
+            return Some(Instant::now() + backoff(1));
         }
     };
     let pending: HashSet<TaskId> = tasks.iter().copied().collect();
     retries.retain(|task, _| pending.contains(task));
+    let mut next_retry = None;
     for task in tasks {
         if active.len() >= MAX_TASKS {
             break;
         }
-        if active.contains(&task)
-            || retries
-                .get(&task)
-                .is_some_and(|retry| !retry.ready(Instant::now()))
+        if active.contains(&task) {
+            continue;
+        }
+        if let Some(retry) = retries.get(&task)
+            && !retry.ready(Instant::now())
         {
+            next_retry = earliest(next_retry, Some(retry.next()));
             continue;
         }
         active.insert(task);
@@ -214,6 +234,7 @@ async fn schedule(
             async move { sender.deliver(task).await },
         ));
     }
+    next_retry
 }
 
 async fn delivery_worker(

@@ -10,16 +10,16 @@ use futures_util::FutureExt;
 use ractor::ActorRef;
 use serde_json::Value;
 use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
 use tracing::warn;
 
-use super::Retry;
+use super::{Retry, earliest};
 use crate::callback::send_check::{SendCheck, SendFailure};
 use crate::daemon::AppState;
 use crate::daemon::actors::callback::{
     CallbackMsg, JobSend, deliver_job_event, job_event_line, resumption, sleep_hold,
     with_held_events,
 };
+use crate::daemon::actors::store::StoreChanges;
 use crate::daemon::actors::waiter::JobHandoff;
 use crate::daemon::actors::{StoreMsg, SupervisorMsg, WaiterRegistry, call};
 use crate::daemon::queue_api::{ClusterJobEvent, forward};
@@ -41,20 +41,17 @@ enum Stage {
 
 type Key = (Stage, JobId);
 
-/// Scan committed events at startup and after worker commits, with one sender per job and stage
+/// Scan committed events at startup, after each store change, and after
+/// each finished sender, with one sender per job and stage
 pub(crate) async fn run(state: AppState) {
+    let changes = StoreChanges::subscribe(&state.store).await;
     let mut active = HashSet::new();
     let mut retries: HashMap<Key, Retry> = HashMap::new();
     let mut workers = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut next_retry = None;
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                if let Err(error) = schedule(&state, &mut active, &retries, &mut workers).await {
-                    warn!("job event scan: {error}");
-                }
-            }
+            () = changes.changed_or(next_retry) => {}
             result = workers.join_next(), if !workers.is_empty() => {
                 if let Some(Ok((key, result))) = result {
                     active.remove(&key);
@@ -62,6 +59,13 @@ pub(crate) async fn run(state: AppState) {
                 }
             }
         }
+        next_retry = match schedule(&state, &mut active, &retries, &mut workers).await {
+            Ok(next) => next,
+            Err(error) => {
+                warn!("job event scan: {error}");
+                Some(Instant::now() + Duration::from_secs(1))
+            }
+        };
     }
 }
 
@@ -76,12 +80,14 @@ fn record_delivery(retries: &mut HashMap<Key, Retry>, key: Key, result: Result<(
     retries.insert(key, retry);
 }
 
+/// Start a sender for each job and stage with a pending event, and return
+/// the earliest time a backing-off one may be tried again
 async fn schedule(
     state: &AppState,
     active: &mut HashSet<Key>,
     retries: &HashMap<Key, Retry>,
     workers: &mut JoinSet<(Key, Result<(), AppError>)>,
-) -> Result<(), AppError> {
+) -> Result<Option<Instant>, AppError> {
     let outbox = call(&state.store, |reply| StoreMsg::PendingJobOutbox { reply }).await?;
     let inbox = call(&state.store, |reply| StoreMsg::PendingJobInbox { reply }).await?;
     let requests = outbox
@@ -92,16 +98,19 @@ async fn schedule(
                 .into_iter()
                 .map(|(route, event)| (Stage::Origin, Some(route), event)),
         );
+    let mut next_retry = None;
     for (stage, route, event) in requests {
         let key = (stage, event.event.job);
         if active.len() >= 8 {
             break;
         }
-        if active.contains(&key)
-            || retries
-                .get(&key)
-                .is_some_and(|retry| !retry.ready(Instant::now()))
+        if active.contains(&key) {
+            continue;
+        }
+        if let Some(retry) = retries.get(&key)
+            && !retry.ready(Instant::now())
         {
+            next_retry = earliest(next_retry, Some(retry.next()));
             continue;
         }
         active.insert(key);
@@ -113,7 +122,7 @@ async fn schedule(
             }
         }));
     }
-    Ok(())
+    Ok(next_retry)
 }
 
 async fn deliver_authority(state: &AppState, event: RoutedJobEvent) -> Result<(), AppError> {

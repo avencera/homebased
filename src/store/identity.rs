@@ -249,17 +249,7 @@ impl Store {
     /// Each task and queue job that still owes its origin thread events, by
     /// the rule of [`Self::waiting_threads`], tasks first
     pub fn owed_targets(&self) -> Result<Vec<OwedTarget>, AppError> {
-        let mut tasks = self.conn.prepare(
-            "SELECT route_json FROM origin_routes
-             WHERE outcome IS NULL AND json_valid(route_json)
-               AND COALESCE(json_extract(route_json, '$.last_execution_state'), 'queued')
-                   IN ('queued', 'running')
-               AND (json_extract(route_json, '$.submission.type')
-                        IN ('accepted', 'acceptance_unknown')
-                    OR json_extract(route_json, '$.submission.phase.type')
-                        IN ('waiting', 'launching'))
-             ORDER BY task_id",
-        )?;
+        let mut tasks = self.conn.prepare(&owed_routes_sql())?;
         let task_routes = tasks
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -446,15 +436,7 @@ impl Store {
     /// Find origin routes whose executor has not yet given a definitive answer
     pub fn unknown_origin_routes(&self) -> Result<Vec<OriginRoute>, IdentityError> {
         // the daemon rescans every minute, so skip decoding settled routes
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT request_id,task_id,route_json FROM origin_routes
-                 WHERE json_valid(route_json)
-                   AND json_extract(route_json, '$.submission.type') = 'acceptance_unknown'
-                 ORDER BY request_id",
-            )
-            .map_err(storage)?;
+        let mut statement = self.conn.prepare(&unknown_routes_sql()).map_err(storage)?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
@@ -626,6 +608,23 @@ impl Store {
             reason: PreAcceptanceRejection::Abandoned.as_str().into(),
         })
     }
+}
+
+/// Task routes that still owe their thread events, from the
+/// `origin_routes_owed` index
+pub(in crate::store) fn owed_routes_sql() -> String {
+    format!(
+        "SELECT route_json FROM origin_routes WHERE {} ORDER BY task_id",
+        super::schema::OWED_ROUTE
+    )
+}
+
+/// Routes whose executor has not answered, from the `origin_routes_unknown` index
+pub(in crate::store) fn unknown_routes_sql() -> String {
+    format!(
+        "SELECT request_id,task_id,route_json FROM origin_routes WHERE {} ORDER BY request_id",
+        super::schema::UNKNOWN_ROUTE
+    )
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 //! Restart-safe requester delivery and executor application
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use axum::http::StatusCode;
 use serde::Serialize;
@@ -9,6 +11,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::AppState;
+use super::actors::store::StoreChanges;
 use super::actors::{StoreMsg, SupervisorMsg, call};
 use super::cluster::{CancelBody, CancelExecution};
 use crate::cancellation::{
@@ -38,10 +41,19 @@ impl Retry {
     }
 }
 
-/// Scan durable work on startup and retry transient failures with bounded backoff
+/// How soon a cancellation whose application failed is tried again
+const APPLY_RETRY: Duration = Duration::from_secs(1);
+
+/// Scan durable work on startup and after each store change, and retry
+/// transient failures with bounded backoff
 pub(super) async fn run(state: AppState) {
+    let changes = StoreChanges::subscribe(&state.store).await;
     let mut retries: HashMap<Uuid, Retry> = HashMap::new();
+    let mut next: Option<Instant> = None;
     loop {
+        changes.changed_or(next).await;
+        next = None;
+        let mut retry_at = |at: Instant| next = Some(next.map_or(at, |next| next.min(at)));
         match call(&state.store, |reply| {
             StoreMsg::PendingExecutorCancellations { reply }
         })
@@ -51,10 +63,14 @@ pub(super) async fn run(state: AppState) {
                 for receipt in pending {
                     if let Err(error) = apply_executor(&state, receipt).await {
                         warn!("executor cancellation application: {error}");
+                        retry_at(Instant::now() + APPLY_RETRY);
                     }
                 }
             }
-            Err(error) => warn!("executor cancellation scan: {error}"),
+            Err(error) => {
+                warn!("executor cancellation scan: {error}");
+                retry_at(Instant::now() + APPLY_RETRY);
+            }
         }
         match call(&state.store, |reply| {
             StoreMsg::PendingCancellationRequests { reply }
@@ -62,12 +78,18 @@ pub(super) async fn run(state: AppState) {
         .await
         {
             Ok(pending) => {
+                retries.retain(|cancellation, _| {
+                    pending
+                        .iter()
+                        .any(|request| request.cancellation == *cancellation)
+                });
                 for request in pending {
                     let retry = retries.entry(request.cancellation).or_insert(Retry {
                         next: Instant::now(),
                         delay: Duration::from_secs(1),
                     });
                     if !retry.ready() {
+                        retry_at(retry.next);
                         continue;
                     }
                     match deliver(&state, &request).await {
@@ -77,13 +99,16 @@ pub(super) async fn run(state: AppState) {
                         Err(error) => {
                             warn!(task = %request.task, "cancellation delivery: {error}");
                             retry.failed();
+                            retry_at(retry.next);
                         }
                     }
                 }
             }
-            Err(error) => warn!("requester cancellation scan: {error}"),
+            Err(error) => {
+                warn!("requester cancellation scan: {error}");
+                retry_at(Instant::now() + APPLY_RETRY);
+            }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

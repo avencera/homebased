@@ -8,7 +8,7 @@ use super::{fmt_time, parse_time};
 use crate::domain::TaskId;
 use crate::error::AppError;
 use crate::pool::boot::BootPayload;
-use crate::pool::{Pool, PoolEnd, PoolMachine, PoolName, PoolState, SlotId};
+use crate::pool::{MachineState, Pool, PoolEnd, PoolMachine, PoolName, PoolState, SlotId};
 use crate::store::Store;
 
 /// What runs or waits on a temporary machine, before output times are read
@@ -74,6 +74,18 @@ impl Store {
             .transpose()
     }
 
+    /// The stored record of one pool, as saved
+    fn stored_pool_json(&self, name: &PoolName) -> Result<Option<String>, AppError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pool_json FROM pools WHERE name = ?1",
+                [name.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Every pool, newest first
     pub fn pools(&self) -> Result<Vec<Pool>, AppError> {
         let mut statement = self
@@ -115,7 +127,16 @@ impl Store {
     ///
     /// A reconcile pass reads the pool, waits on cloudlease, and saves; a
     /// `pool release` saved in between must not be undone by that save
+    ///
+    /// The reconciler saves every pass, so a record that would not change is
+    /// left alone without taking the write lock
     pub fn update_pool(&self, pool: &Pool) -> Result<(), AppError> {
+        if let Some(stored) = self.stored_pool_json(&pool.name)? {
+            let merged = merge_pool(&serde_json::from_str(&stored)?, pool);
+            if serde_json::to_string(&merged)? == stored {
+                return Ok(());
+            }
+        }
         self.immediate(|| {
             let Some(stored) = self.pool(&pool.name)? else {
                 return Err(AppError::Internal {
@@ -123,10 +144,7 @@ impl Store {
                 });
             };
 
-            let mut pool = pool.clone();
-            if stored.state.stage() > pool.state.stage() {
-                pool.state = stored.state;
-            }
+            let pool = merge_pool(&stored, pool);
             self.conn.execute(
                 "UPDATE pools SET state = ?2, pool_json = ?3 WHERE name = ?1",
                 params![
@@ -210,7 +228,27 @@ impl Store {
 
     /// Replace a machine's record; its create body is dropped once it is no
     /// longer `requested`
+    ///
+    /// A record that would not change is left alone, so an unchanged
+    /// reconcile pass commits nothing
     pub fn update_pool_machine(&self, machine: &PoolMachine) -> Result<(), AppError> {
+        let stored: Option<(String, String, bool)> = self
+            .conn
+            .query_row(
+                "SELECT state, machine_json, pending_boot IS NULL FROM pool_machines
+                 WHERE slot = ?1",
+                [machine.slot.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let requested = matches!(machine.state, MachineState::Requested);
+        if stored.is_some_and(|(state, json, boot_dropped)| {
+            state == machine.state.as_str()
+                && (requested || boot_dropped)
+                && serde_json::to_string(machine).is_ok_and(|new| new == json)
+        }) {
+            return Ok(());
+        }
         let changed = self.conn.execute(
             "UPDATE pool_machines SET state = ?2, machine_id = ?3, machine_json = ?4,
                  pending_boot = CASE WHEN ?2 = 'requested' THEN pending_boot END
@@ -264,9 +302,10 @@ impl Store {
             |row| row.get(0),
         )?;
         let pending_jobs: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM resource_jobs j
-             LEFT JOIN resource_job_delivery d ON d.job_id = j.id
-             WHERE j.event_seq > COALESCE(d.acknowledged_seq, 0)",
+            &format!(
+                "SELECT COUNT(*) FROM resource_jobs WHERE {}",
+                super::schema::UNACKNOWLEDGED_JOB
+            ),
             [],
             |row| row.get(0),
         )?;
@@ -276,4 +315,14 @@ impl Store {
             undelivered: usize::try_from(pending_tasks + pending_jobs).unwrap_or_default(),
         })
     }
+}
+
+/// `pool` as a save writes it over `stored`: a state further along than
+/// the new one is kept, so a `pool release` saved meanwhile is not undone
+fn merge_pool(stored: &Pool, pool: &Pool) -> Pool {
+    let mut pool = pool.clone();
+    if stored.state.stage() > pool.state.stage() {
+        pool.state = stored.state.clone();
+    }
+    pool
 }

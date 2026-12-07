@@ -562,8 +562,7 @@ fn task_mentions(conn: &Connection) -> Result<HashSet<Uuid>, AppError> {
 fn job_facts(conn: &Connection) -> Result<HashMap<Uuid, RecordFact>, AppError> {
     let mut statement = conn.prepare(
         "SELECT j.id, j.thread_id, j.state IN ('succeeded', 'failed', 'cancelled'), j.updated_at,
-             j.event_seq > COALESCE(
-                 (SELECT d.acknowledged_seq FROM resource_job_delivery d WHERE d.job_id = j.id), 0)
+             j.event_seq > j.acknowledged_seq
              OR EXISTS (SELECT 1 FROM resource_job_routes r
                  WHERE r.job_id = j.id AND r.settled_seq < r.accepted_seq)
          FROM resource_jobs j",

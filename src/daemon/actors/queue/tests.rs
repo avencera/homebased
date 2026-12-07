@@ -1359,3 +1359,35 @@ fn unconfirmed_cleanup_waits_for_release_and_fresh_reservation_waits_for_bound()
     assert_eq!(h.job(job).runs, 2);
     assert_eq!(h.events(job), vec![JobEventKind::JobSucceeded]);
 }
+
+#[test]
+fn an_idle_queue_sleeps_until_its_next_deadline_and_a_waiting_one_polls() {
+    use super::{Pace, RECONCILE_INTERVAL};
+    use crate::daemon::actors::store::CHANGE_FALLBACK;
+
+    let now = Utc::now();
+    let soon = now + chrono::Duration::seconds(10);
+    let later = now + chrono::Duration::seconds(20);
+    // no queued job and nothing timed: only a commit or the fallback wakes it
+    assert_eq!(Pace::Until(None).wait(now), CHANGE_FALLBACK);
+    assert_eq!(
+        Pace::Until(Some(later))
+            .min(Pace::Until(Some(soon)))
+            .min(Pace::Until(None))
+            .wait(now),
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        Pace::Until(Some(now + chrono::Duration::hours(1))).wait(now),
+        CHANGE_FALLBACK
+    );
+    assert_eq!(
+        Pace::Until(Some(now - chrono::Duration::seconds(1))).wait(now),
+        Duration::ZERO
+    );
+    // a queued job waits on memory or admission, which no commit announces
+    assert_eq!(
+        Pace::Until(Some(soon)).min(Pace::Poll).wait(now),
+        RECONCILE_INTERVAL
+    );
+}

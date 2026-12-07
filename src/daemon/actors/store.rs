@@ -2,8 +2,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::clock::Clock;
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
@@ -14,7 +18,7 @@ use crate::cancellation::{
 use crate::child_thread::{
     Lineage, LinkEnd, LinkId, LinkView, ReportSeq, ReportStage, ThreadReport,
 };
-use crate::daemon::actors::send_reply;
+use crate::daemon::actors::{call, send_reply};
 use crate::dependency::{DependencyId, DependencyLookup, HeldCancellation};
 use crate::domain::{
     ExitReason, ProcessStatus, TaskEnv, TaskExitEvidence, TaskId, TaskReport, TaskRow, ThreadId,
@@ -36,8 +40,8 @@ use crate::message::{
 };
 use crate::spec::NormalizedSpec;
 use crate::store::{
-    CancelResult, HeldCancel, IdentityError, LocalAdmission, OwedTarget, Store, TaskPresentation,
-    UnlaunchedTask,
+    CancelResult, DataVersion, HeldCancel, IdentityError, LocalAdmission, OwedTarget, Store,
+    TaskPresentation, UnlaunchedTask,
 };
 use crate::submission::{
     CallbackExecutable, DependentRoute, ExecutorIdentity, OriginRoute, RejectionTombstone,
@@ -287,9 +291,22 @@ pub(crate) enum StoreMsg {
     SleepingThreads {
         reply: RpcReplyPort<Result<Vec<ThreadId>, AppError>>,
     },
-    /// Wake the local queue after task mutations; worker commits also have a recovery scan
-    WatchQueue {
-        queue: ActorRef<super::queue::QueueMsg>,
+    /// Wake the local queue after every committed change
+    WatchQueue { queue: super::queue::QueueWake },
+    /// Wake a loop after every committed change, see [`StoreChanges`]
+    Subscribe {
+        reply: RpcReplyPort<Result<StoreChanges, AppError>>,
+    },
+    /// Look for commits other connections made, such as a task worker's exit
+    CheckCommits,
+    /// When the next waiting scheduled message is due
+    NextScheduledMessageDue {
+        reply: RpcReplyPort<Result<Option<DateTime<Utc>>, AppError>>,
+    },
+    /// When the next CI run on the machine passes its `kill_after`
+    NextCiKill {
+        machine: MachineId,
+        reply: RpcReplyPort<Result<Option<DateTime<Utc>>, AppError>>,
     },
     /// Fail executable resolution without exposing a launchable reservation
     QueueLaunchFailed {
@@ -1114,10 +1131,105 @@ impl From<PathBuf> for StoreArgs {
     }
 }
 
-/// Store connection and the local queue wakeup subscription
+/// Longest a loop waiting on [`StoreChanges`] sleeps without a change
+///
+/// Every commit wakes the loops, so this only bounds a wakeup that was missed
+pub(crate) const CHANGE_FALLBACK: Duration = Duration::from_secs(30);
+
+/// How often the actor looks for commits other connections made
+///
+/// A daemon message after such a commit finds it sooner: a task worker's exit
+/// releases its lock, and the task's watch then reads the task here
+const FOREIGN_CHECK: Duration = Duration::from_secs(1);
+
+/// One loop's wakeup on committed store changes
+///
+/// The store actor signals every subscriber after each message that changed
+/// a row, and when it sees another connection's commit. A signal sent while
+/// the loop is busy is kept, so a loop that rereads its pending work after
+/// each wakeup never misses a change
+pub(crate) struct StoreChanges {
+    notify: Arc<Notify>,
+}
+
+impl StoreChanges {
+    /// Subscribe to the store's changes, retrying until the store answers
+    ///
+    /// The first wait returns at once, so the loop reads its pending work at start
+    pub(crate) async fn subscribe(store: &ActorRef<StoreMsg>) -> Self {
+        loop {
+            match call(store, |reply| StoreMsg::Subscribe { reply }).await {
+                Ok(changes) => return changes,
+                Err(error) => {
+                    tracing::warn!("subscribe to store changes: {error}");
+                    tokio::time::sleep(FOREIGN_CHECK).await;
+                }
+            }
+        }
+    }
+
+    /// Wait for a change since the last wait, for `deadline`, or for
+    /// [`CHANGE_FALLBACK`], whichever comes first
+    pub(crate) async fn changed_or(&self, deadline: Option<Instant>) {
+        let fallback = Instant::now() + CHANGE_FALLBACK;
+        let until = deadline.map_or(fallback, |deadline| deadline.min(fallback));
+        tokio::select! {
+            () = self.notify.notified() => {}
+            () = tokio::time::sleep_until(until) => {}
+        }
+    }
+}
+
+/// The tokio instant of wall time `at`, read against `now`; a time already
+/// past is due now
+pub(crate) fn instant_at(at: DateTime<Utc>, now: DateTime<Utc>) -> Instant {
+    Instant::now() + (at - now).to_std().unwrap_or(Duration::ZERO)
+}
+
+/// Store connection and who to wake when it changes
 pub(crate) struct StoreState {
     store: Store,
-    queue: Option<ActorRef<super::queue::QueueMsg>>,
+    queue: Option<super::queue::QueueWake>,
+    /// Loops waiting on [`StoreChanges`]; a dropped loop's entry goes at the next signal
+    subscribers: Vec<Weak<Notify>>,
+    /// Other connections' commits as of the last check; `None` until one succeeds
+    seen: Option<DataVersion>,
+}
+
+impl StoreState {
+    /// Signal every subscriber and the queue when the message just handled
+    /// changed a row or another connection committed since the last check
+    ///
+    /// A read never signals, so a loop whose pass only reads goes back to sleep
+    fn publish(&mut self, changes_before: u64) {
+        let own = self.store.total_changes() != changes_before;
+        let foreign = match self.store.data_version() {
+            Ok(version) => self
+                .seen
+                .replace(version)
+                .is_some_and(|seen| seen != version),
+            // a check that keeps failing must not wake every loop on every
+            // message, so the loops' fallback covers it
+            Err(error) => {
+                tracing::warn!("store data version: {error}");
+                false
+            }
+        };
+        if !own && !foreign {
+            return;
+        }
+        self.subscribers
+            .retain(|subscriber| match subscriber.upgrade() {
+                Some(notify) => {
+                    notify.notify_one();
+                    true
+                }
+                None => false,
+            });
+        if let Some(queue) = &self.queue {
+            queue.wake();
+        }
+    }
 }
 
 impl std::ops::Deref for StoreState {
@@ -1140,12 +1252,18 @@ impl Actor for StoreActor {
 
     async fn pre_start(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         StoreArgs { path, clock }: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
+        let store = Store::open(&path)?.with_clock(clock);
+        let seen = store.data_version().ok();
+        // the interval ends with the actor, when its send fails
+        myself.send_interval(FOREIGN_CHECK, || StoreMsg::CheckCommits);
         Ok(StoreState {
-            store: Store::open(&path)?.with_clock(clock),
+            store,
             queue: None,
+            subscribers: Vec::new(),
+            seen,
         })
     }
 
@@ -1155,13 +1273,7 @@ impl Actor for StoreActor {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        let wake_queue = matches!(
-            &message,
-            StoreMsg::CasStatus { .. }
-                | StoreMsg::CasExit { .. }
-                | StoreMsg::RequestCancel { .. }
-                | StoreMsg::QueueInterface { .. }
-        );
+        let changes_before = state.total_changes();
         match message {
             StoreMsg::QueueEvents { job, reply } => send_reply(reply, state.job_events(job)),
             StoreMsg::QueueInterface {
@@ -1294,6 +1406,20 @@ impl Actor for StoreActor {
             }
             StoreMsg::SleepingThreads { reply } => send_reply(reply, state.sleeping_threads()),
             StoreMsg::WatchQueue { queue } => state.queue = Some(queue),
+            StoreMsg::Subscribe { reply } => {
+                let notify = Arc::new(Notify::new());
+                // the subscriber's first wait returns, so it reads its work at start
+                notify.notify_one();
+                state.subscribers.push(Arc::downgrade(&notify));
+                send_reply(reply, Ok(StoreChanges { notify }));
+            }
+            StoreMsg::CheckCommits => {}
+            StoreMsg::NextScheduledMessageDue { reply } => {
+                send_reply(reply, state.next_scheduled_message_due());
+            }
+            StoreMsg::NextCiKill { machine, reply } => {
+                send_reply(reply, state.next_ci_kill(machine));
+            }
             StoreMsg::QueueLaunchFailed {
                 machine,
                 job,
@@ -1865,9 +1991,10 @@ impl Actor for StoreActor {
                 send_reply(reply, state.chain_current_run(id));
             }
         }
-        if wake_queue && let Some(queue) = &state.queue {
-            let _ = queue.cast(super::queue::QueueMsg::Reconcile);
-        }
+        state.publish(changes_before);
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

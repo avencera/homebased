@@ -7,7 +7,7 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{Store, fmt_time};
+use super::{Store, fmt_time, parse_time};
 use crate::error::AppError;
 use crate::message::MessageId;
 use crate::message::schedule::{AttemptOutcome, ScheduleMessageRequest, ScheduledMessage};
@@ -84,6 +84,14 @@ impl Store {
         &mut self,
         now: DateTime<Utc>,
     ) -> Result<Vec<ScheduledMessage>, AppError> {
+        // the fire loop asks after every commit, so the write lock waits
+        // until a message is due
+        if self
+            .next_scheduled_message_due()?
+            .is_none_or(|due| due > now)
+        {
+            return Ok(Vec::new());
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -107,6 +115,21 @@ impl Store {
         }
         tx.commit()?;
         Ok(claimed)
+    }
+
+    /// When the earliest waiting message's next attempt is due, or `None`
+    /// when none waits
+    ///
+    /// # Errors
+    ///
+    /// `internal` for a stored time that does not parse
+    pub fn next_scheduled_message_due(&self) -> Result<Option<DateTime<Utc>>, AppError> {
+        let due: Option<String> = self.conn.query_row(
+            "SELECT MIN(due_at) FROM scheduled_messages WHERE due_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        due.as_deref().map(parse_time).transpose()
     }
 
     /// Record how one in-flight attempt ended
@@ -318,5 +341,36 @@ mod tests {
             store.cancel_scheduled_message(MessageId::new(), soon),
             Err(AppError::ScheduledMessageNotFound { .. })
         ));
+    }
+
+    #[test]
+    fn an_idle_claim_reads_without_waiting_for_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let now: DateTime<Utc> = "2026-12-04T21:00:00Z".parse().unwrap();
+        let soon = now + TimeDelta::minutes(5);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.next_scheduled_message_due().unwrap(), None);
+        store
+            .schedule_message(reminder(soon, "later"), now)
+            .unwrap();
+        assert_eq!(store.next_scheduled_message_due().unwrap(), Some(soon));
+
+        // another connection holds the write lock, as a busy worker would
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(20))
+            .unwrap();
+        let changes = store.total_changes();
+        assert!(store.claim_due_scheduled_messages(now).unwrap().is_empty());
+        assert_eq!(store.total_changes(), changes);
+        // a due message does need the lock
+        assert!(store.claim_due_scheduled_messages(soon).is_err());
+
+        writer.execute_batch("COMMIT").unwrap();
+        assert_eq!(store.claim_due_scheduled_messages(soon).unwrap().len(), 1);
+        assert_eq!(store.next_scheduled_message_due().unwrap(), None);
     }
 }

@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use chrono::Utc;
 use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use super::AppState;
+use super::actors::store::{StoreChanges, instant_at};
 use super::actors::{StoreMsg, call};
 use super::message_sender::{self, Timing};
 use crate::domain::API_VERSION;
@@ -24,8 +25,8 @@ use crate::message::schedule::{
     AttemptOutcome, ScheduleMessageRequest, ScheduledMessage, ScheduledMessageList, ScheduledState,
 };
 
-/// How often the loop looks for due messages, which bounds how late one goes out
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How soon the loop looks again after a store call failed
+const RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// Save a message to send at its time
 ///
@@ -91,12 +92,14 @@ pub(super) async fn run(state: AppState) {
         Ok(requeued) => info!(requeued, "requeued scheduled messages a stop interrupted"),
         Err(error) => warn!("requeue scheduled messages: {error}"),
     }
+    let changes = StoreChanges::subscribe(&state.store).await;
     let mut attempts = JoinSet::new();
-    let mut tick = tokio::time::interval(POLL_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // the first wait returns at once, so a message that fell due while the
+    // daemon was down goes out at start
+    let mut next_due: Option<Instant> = None;
     loop {
         tokio::select! {
-            _ = tick.tick() => {}
+            () = changes.changed_or(next_due) => {}
             Some(joined) = attempts.join_next() => {
                 if let Err(error) = joined {
                     warn!("scheduled message attempt panicked: {error}");
@@ -104,6 +107,7 @@ pub(super) async fn run(state: AppState) {
                 continue;
             }
         }
+        next_due = Some(Instant::now() + RETRY_AFTER);
         let due = match call(&state.store, |reply| StoreMsg::ClaimDueScheduledMessages {
             now: Utc::now(),
             reply,
@@ -118,6 +122,16 @@ pub(super) async fn run(state: AppState) {
         };
         for message in due {
             attempts.spawn(attempt(state.clone(), message));
+        }
+        // a settled attempt commits, so a retry it schedules wakes this loop
+        // to read its new due time
+        match call(&state.store, |reply| StoreMsg::NextScheduledMessageDue {
+            reply,
+        })
+        .await
+        {
+            Ok(due) => next_due = due.map(|at| instant_at(at, Utc::now())),
+            Err(error) => warn!("next scheduled message: {error}"),
         }
     }
 }

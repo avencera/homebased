@@ -2,8 +2,9 @@
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use super::Store;
 use super::identity::{insert_identity_on, task_row_exists};
+use super::schema::{PENDING_CANCELLATION_REQUEST, PENDING_EXECUTOR_CANCELLATION};
+use super::{Store, fmt_time};
 use crate::cancellation::{
     CancellationDelivery, CancellationReceipt, CancellationRequest, CancellationRequestIdentity,
     ExecutorCancelState,
@@ -30,6 +31,7 @@ impl Store {
         &mut self,
         request: CancellationRequest,
     ) -> Result<(CancellationRequest, bool), AppError> {
+        let now = fmt_time(self.now());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -52,9 +54,11 @@ impl Store {
             }
             return Ok((saved, false));
         }
+        let settled_at =
+            (!matches!(request.delivery, CancellationDelivery::Pending)).then_some(now);
         tx.execute(
-            "INSERT INTO cancellation_requests (task_id,request_json) VALUES (?1,?2)",
-            params![request.task.to_string(), encode(&request)?],
+            "INSERT INTO cancellation_requests (task_id,request_json,settled_at) VALUES (?1,?2,?3)",
+            params![request.task.to_string(), encode(&request)?, settled_at],
         )?;
         tx.commit()?;
         Ok((request, true))
@@ -78,9 +82,7 @@ impl Store {
 
     /// List pending requests for requester restart recovery
     pub fn pending_cancellation_requests(&self) -> Result<Vec<CancellationRequest>, AppError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT request_json FROM cancellation_requests")?;
+        let mut stmt = self.conn.prepare(&pending_requests_sql())?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut pending = Vec::new();
         for row in rows {
@@ -97,6 +99,7 @@ impl Store {
         &mut self,
         receipt: &CancellationReceipt,
     ) -> Result<CancellationRequest, AppError> {
+        let now = fmt_time(self.now());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -115,8 +118,9 @@ impl Store {
                     result: receipt.state.clone(),
                 };
                 tx.execute(
-                    "UPDATE cancellation_requests SET request_json=?1 WHERE task_id=?2",
-                    params![encode(&request)?, request.task.to_string()],
+                    "UPDATE cancellation_requests SET request_json=?1, settled_at=?3
+                     WHERE task_id=?2",
+                    params![encode(&request)?, request.task.to_string(), now],
                 )?;
                 tx.commit()?;
             }
@@ -133,6 +137,7 @@ impl Store {
         &mut self,
         request: CancellationRequestIdentity,
     ) -> Result<CancellationReceipt, AppError> {
+        let now = fmt_time(self.now());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -206,10 +211,18 @@ impl Store {
             insert_identity_on(&tx, request.task, request.origin_machine, &tombstone)?;
             ExecutorCancelState::PreventedBeforeStart { reason }
         };
+        // a receipt the executor answers at once never waits to be applied
+        let settled_at = (!matches!(state, ExecutorCancelState::PendingApplication)).then_some(now);
         let receipt = CancellationReceipt { request, state };
         tx.execute(
-            "INSERT INTO executor_cancellations (cancellation_id,task_id,receipt_json) VALUES (?1,?2,?3)",
-            params![request.cancellation.to_string(), request.task.to_string(), encode(&receipt)?],
+            "INSERT INTO executor_cancellations (cancellation_id,task_id,receipt_json,settled_at)
+             VALUES (?1,?2,?3,?4)",
+            params![
+                request.cancellation.to_string(),
+                request.task.to_string(),
+                encode(&receipt)?,
+                settled_at
+            ],
         )?;
         tx.commit()?;
         Ok(receipt)
@@ -217,9 +230,7 @@ impl Store {
 
     /// Find accepted cancellation receipts that still need process termination
     pub fn pending_executor_cancellations(&self) -> Result<Vec<CancellationReceipt>, AppError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT receipt_json FROM executor_cancellations")?;
+        let mut stmt = self.conn.prepare(&pending_receipts_sql())?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut pending = Vec::new();
         for row in rows {
@@ -237,6 +248,7 @@ impl Store {
         cancellation: uuid::Uuid,
         state: ExecutorCancelState,
     ) -> Result<CancellationReceipt, AppError> {
+        let now = fmt_time(self.now());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -247,13 +259,63 @@ impl Store {
         )?;
         let mut receipt: CancellationReceipt = decode(&data)?;
         if matches!(receipt.state, ExecutorCancelState::PendingApplication) {
+            // the executor only ever leaves `pending_application` for a final state
+            let settled_at =
+                (!matches!(state, ExecutorCancelState::PendingApplication)).then_some(now);
             receipt.state = state;
             tx.execute(
-                "UPDATE executor_cancellations SET receipt_json=?1 WHERE cancellation_id=?2",
-                params![encode(&receipt)?, cancellation.to_string()],
+                "UPDATE executor_cancellations SET receipt_json=?1, settled_at=?3
+                 WHERE cancellation_id=?2",
+                params![encode(&receipt)?, cancellation.to_string(), settled_at],
             )?;
             tx.commit()?;
         }
         Ok(receipt)
     }
+
+    /// Delete up to `limit` cancellations of each side that settled at or
+    /// before `cutoff`, returning how many went
+    ///
+    /// A pending one has no `settled_at`, so it always stays. A cancel of a
+    /// task whose request was pruned saves a new one, and the executor
+    /// answers it from the task's state, which identities keep
+    pub(crate) fn prune_settled_cancellations(
+        &self,
+        cutoff: &str,
+        limit: i64,
+    ) -> Result<usize, AppError> {
+        let requests = self.conn.execute(
+            "DELETE FROM cancellation_requests WHERE task_id IN (
+                 SELECT task_id FROM cancellation_requests
+                 WHERE settled_at IS NOT NULL AND settled_at <= ?1
+                 ORDER BY settled_at LIMIT ?2)",
+            params![cutoff, limit],
+        )?;
+        let receipts = self.conn.execute(
+            "DELETE FROM executor_cancellations WHERE cancellation_id IN (
+                 SELECT cancellation_id FROM executor_cancellations
+                 WHERE settled_at IS NOT NULL AND settled_at <= ?1
+                 ORDER BY settled_at LIMIT ?2)",
+            params![cutoff, limit],
+        )?;
+        Ok(requests + receipts)
+    }
+}
+
+/// Requests whose executor has not yet answered, in the shape the
+/// `cancellation_requests_pending` partial index serves
+pub(in crate::store) fn pending_requests_sql() -> String {
+    format!(
+        "SELECT request_json FROM cancellation_requests
+         WHERE {PENDING_CANCELLATION_REQUEST} ORDER BY task_id"
+    )
+}
+
+/// Receipts still awaiting process termination, in the shape the
+/// `executor_cancellations_pending` partial index serves
+pub(in crate::store) fn pending_receipts_sql() -> String {
+    format!(
+        "SELECT receipt_json FROM executor_cancellations
+         WHERE {PENDING_EXECUTOR_CANCELLATION} ORDER BY cancellation_id"
+    )
 }

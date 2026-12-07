@@ -19,12 +19,12 @@ use tokio::time::Instant;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
 use tracing::warn;
 
-use super::Retry;
+use super::{Retry, earliest};
 use crate::daemon::AppState;
 use crate::daemon::actors::callback::{CallbackMsg, deliver_watch_event, resumption};
+use crate::daemon::actors::store::StoreChanges;
 use crate::daemon::actors::{StoreMsg, SupervisorMsg, call};
 use crate::daemon::thread_api::{caller_t3_here, caller_wake_owed};
 use crate::error::AppError;
@@ -61,15 +61,11 @@ pub(crate) async fn run(state: AppState) {
     // task's wait, the limit counts from there, and a restart starts it over
     let mut waiting: HashMap<WatchId, (u64, DateTime<Utc>)> = HashMap::new();
     let mut workers = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let changes = StoreChanges::subscribe(&state.store).await;
+    let mut next_retry = None;
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                if let Err(error) = schedule(&state, &mut active, &retries, &attempts, &waiting, &mut workers).await {
-                    warn!("watch event scan: {error}");
-                }
-            }
+            () = changes.changed_or(next_retry) => {}
             result = workers.join_next(), if !workers.is_empty() => {
                 if let Some(Ok((watch, seq, result))) = result {
                     active.remove(&watch);
@@ -101,6 +97,22 @@ pub(crate) async fn run(state: AppState) {
                 }
             }
         }
+        next_retry = match schedule(
+            &state,
+            &mut active,
+            &retries,
+            &attempts,
+            &waiting,
+            &mut workers,
+        )
+        .await
+        {
+            Ok(next) => next,
+            Err(error) => {
+                warn!("watch event scan: {error}");
+                Some(Instant::now() + Duration::from_secs(1))
+            }
+        };
     }
 }
 
@@ -147,6 +159,8 @@ fn spent(attempts: &HashMap<WatchId, (u64, u32)>, watch: WatchId, seq: u64) -> u
 
 type Attempt = (WatchId, u64, Result<(), Unsettled>);
 
+/// Start a sender for each watch with a pending event, and return the
+/// earliest time a backing-off one may be tried again
 async fn schedule(
     state: &AppState,
     active: &mut HashSet<WatchId>,
@@ -154,18 +168,21 @@ async fn schedule(
     attempts: &HashMap<WatchId, (u64, u32)>,
     waiting: &HashMap<WatchId, (u64, DateTime<Utc>)>,
     workers: &mut JoinSet<Attempt>,
-) -> Result<(), AppError> {
+) -> Result<Option<Instant>, AppError> {
     let pending = call(&state.store, |reply| StoreMsg::PendingWatchEvents { reply }).await?;
+    let mut next_retry = None;
     for (watch, event) in pending {
         if active.len() >= MAX_SENDERS {
             break;
         }
         let id = watch.id;
-        if active.contains(&id)
-            || retries
-                .get(&id)
-                .is_some_and(|retry| !retry.ready(Instant::now()))
+        if active.contains(&id) {
+            continue;
+        }
+        if let Some(retry) = retries.get(&id)
+            && !retry.ready(Instant::now())
         {
+            next_retry = earliest(next_retry, Some(retry.next()));
             continue;
         }
         active.insert(id);
@@ -188,7 +205,7 @@ async fn schedule(
             (id, event.seq, result)
         });
     }
-    Ok(())
+    Ok(next_retry)
 }
 
 /// Try one event; with `last`, a retryable failure settles it as failed, and

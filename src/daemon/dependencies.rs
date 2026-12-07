@@ -37,16 +37,16 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 
 use super::AppState;
 use super::actors::memory::{Grant, MemoryMsg, TaskCandidate};
+use super::actors::store::StoreChanges;
 use super::actors::{StoreMsg, SupervisorMsg, call};
 use super::api::SubmitBody;
 use super::api::views::DependencyView;
 use super::cancel_delivery::CancelResponse;
-use super::event_sender::Retry;
+use super::event_sender::{Retry, earliest};
 use super::queue_api;
 use super::{local_submit, origin_submit};
 use crate::dependency::{
@@ -67,8 +67,28 @@ use crate::submission::{
     CallbackContext, DependentRoute, HeldPhase, NewHeldRoute, OriginRoute, SubmissionState,
 };
 
-/// How often the loop re-reads held routes; launches and endings are rare
+/// How often the loop re-reads held routes while one waits on something
+/// outside the store: memory room, a launch in flight, or a CI slot elsewhere
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// When the release loop must pass again if nothing is committed meanwhile
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Some route waits on memory room, a launch in flight, or placement
+    Poll,
+    /// Only a commit or a backoff's end moves anything
+    Commit,
+}
+
+impl Pace {
+    fn or(self, other: Self) -> Self {
+        if self == Self::Poll || other == Self::Poll {
+            Self::Poll
+        } else {
+            Self::Commit
+        }
+    }
+}
 
 /// Accept a submit, holding it on this daemon when a dependency is still
 /// pending or, with `wait_for_machine`, while its machine is unreachable
@@ -260,20 +280,36 @@ pub(super) async fn cancel(
 }
 
 /// Watch held routes for as long as the daemon runs
+///
+/// A pass runs after each store change, since a dependency ends by a commit,
+/// at the earliest backoff's end, and every [`POLL_INTERVAL`] while a route
+/// waits on something outside the store
 pub(super) async fn run(state: AppState) {
+    let changes = StoreChanges::subscribe(&state.store).await;
     let mut retries: HashMap<TaskId, Retry> = HashMap::new();
     let mut job_retries: HashMap<JobId, Retry> = HashMap::new();
-    let mut tick = tokio::time::interval(POLL_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut next = None;
     loop {
-        tick.tick().await;
-        if let Err(error) = settle(&state, &mut retries).await {
+        changes.changed_or(next).await;
+        let tasks = settle(&state, &mut retries).await.unwrap_or_else(|error| {
             warn!("task dependency release: {error}");
-        }
+            Pace::Poll
+        });
         // tasks settle first, so a job sees the endings this pass applied
-        if let Err(error) = settle_jobs(&state, &mut job_retries).await {
-            warn!("job dependency release: {error}");
-        }
+        let jobs = settle_jobs(&state, &mut job_retries)
+            .await
+            .unwrap_or_else(|error| {
+                warn!("job dependency release: {error}");
+                Pace::Poll
+            });
+        let backoff = earliest(
+            retries.values().map(|retry| retry.next()).min(),
+            job_retries.values().map(|retry| retry.next()).min(),
+        );
+        next = match tasks.or(jobs) {
+            Pace::Poll => earliest(backoff, Some(Instant::now() + POLL_INTERVAL)),
+            Pace::Commit => backoff,
+        };
     }
 }
 
@@ -283,7 +319,7 @@ pub(super) async fn run(state: AppState) {
 async fn settle_jobs(
     state: &AppState,
     retries: &mut HashMap<JobId, Retry>,
-) -> Result<(), AppError> {
+) -> Result<Pace, AppError> {
     let routes = call(&state.store, |reply| StoreMsg::HeldJobRoutes { reply }).await?;
     retries.retain(|job, _| routes.iter().any(|route| route.job == *job));
     let mut placing = Vec::new();
@@ -338,10 +374,16 @@ async fn settle_jobs(
         let sent = queue_api::send_job(state, route).await.map(|_| ());
         record_attempt(retries, job, sent, "held job send deferred");
     }
+    // a CI job waits for a free slot on some machine, which no commit here shows
+    let pace = if placing.is_empty() {
+        Pace::Commit
+    } else {
+        Pace::Poll
+    };
     for (job, sent) in super::ci_api::place_ready(state, &placing).await? {
         record_attempt(retries, job, sent, "CI job send deferred");
     }
-    Ok(())
+    Ok(pace)
 }
 
 /// Held CI routes of `class` that may go to any machine, split by whether
@@ -524,7 +566,7 @@ async fn local_callback(
 /// a timed-out launch or a daemon stop, is resumed first. A cancelled held
 /// task is itself an ending for tasks held on it, so the pass repeats until it
 /// cancels nothing
-async fn settle(state: &AppState, retries: &mut HashMap<TaskId, Retry>) -> Result<(), AppError> {
+async fn settle(state: &AppState, retries: &mut HashMap<TaskId, Retry>) -> Result<Pace, AppError> {
     let unstarted = call(&state.store, |reply| StoreMsg::UnstartedDependentTasks {
         reply,
     })
@@ -538,6 +580,7 @@ async fn settle(state: &AppState, retries: &mut HashMap<TaskId, Retry>) -> Resul
             unstarted.contains(task) || routes.iter().any(|held| held.route.task == *task)
         });
         let mut cancelled = false;
+        let mut pace = Pace::Commit;
         // a sleeping machine costs a probe timeout per attempt, so one pass asks it once
         let mut unreachable = HashSet::new();
         // in task UUID order, which is submit order
@@ -557,6 +600,7 @@ async fn settle(state: &AppState, retries: &mut HashMap<TaskId, Retry>) -> Resul
                 } => {}
                 // the executor may hold the task, so only a resend can resolve it
                 _ => {
+                    pace = Pace::Poll;
                     retry_release(state, retries, &mut unreachable, route, waits_for_machine).await;
                     continue;
                 }
@@ -577,7 +621,13 @@ async fn settle(state: &AppState, retries: &mut HashMap<TaskId, Retry>) -> Resul
             }
         }
         if !cancelled {
-            return release_by_memory(state, retries, &mut unreachable, memory).await;
+            // room frees as other work ends or host memory changes, so a
+            // ready task with a peak is offered again on the next poll
+            if !memory.is_empty() {
+                pace = Pace::Poll;
+            }
+            release_by_memory(state, retries, &mut unreachable, memory).await?;
+            return Ok(pace);
         }
     }
 }

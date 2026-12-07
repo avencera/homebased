@@ -41,6 +41,12 @@ A pruned task keeps its row, events, and reports. `task show` adds
 `output_pruned_at`, and `task log` fails with `output_pruned`, which says when
 the output went.
 
+Separately from these passes, every 6 hours the daemon deletes cancellation
+records that settled more than 30 days ago: the requests it sent once their
+executor answered, and the receipts it kept once it stopped the task. A later
+`task cancel` of the same task saves a new request, which the executor
+answers from the task's state.
+
 ```toml
 [retention]
 enabled = true       # false: prune only with `homebased gc`

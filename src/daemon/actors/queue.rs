@@ -3,7 +3,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 
 use nix::unistd::Pid;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
@@ -11,6 +14,7 @@ use tokio::task::AbortHandle;
 
 use crate::clock::Clock;
 use crate::daemon::actors::memory::{Grant, JobMemory, MemoryMsg};
+use crate::daemon::actors::store::CHANGE_FALLBACK;
 use crate::daemon::actors::{StoreMsg, call};
 use crate::daemon::ci_gauge::{checkout_root, read_gauge};
 use crate::domain::{ProcessStatus, TaskId, TaskWorkload, Workload};
@@ -35,6 +39,8 @@ pub(crate) use processes::{RunProcesses, Supervised};
 
 /// A reserved worker has this long to claim its task before the launch is abandoned
 pub(crate) const LAUNCH_CONFIRMATION_BOUND: Duration = Duration::from_secs(10);
+/// Pass interval while queued jobs wait, since memory room, preemption delays,
+/// and CI admission change without a store commit
 const RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) const QUEUE_NAME: &str = "homebased.queue";
@@ -50,6 +56,62 @@ pub(crate) enum QueueMsg {
         attempt: u32,
         result: Result<(), CleanupFailure>,
     },
+}
+
+/// The store's handle to wake the queue after a committed change
+///
+/// Wakes coalesce: every commit made before a pass starts asks for that one
+/// pass, so the queue's own writes during a pass ask for one more, not one each
+#[derive(Clone)]
+pub(crate) struct QueueWake {
+    queue: ActorRef<QueueMsg>,
+    /// Set while a wake is in the queue's mailbox and its pass has not started
+    pending: Arc<AtomicBool>,
+}
+
+impl QueueWake {
+    /// Ask for a pass unless one is already asked for
+    pub(crate) fn wake(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let _ = self.queue.cast(QueueMsg::Reconcile);
+        }
+    }
+}
+
+/// When the queue reconciles again if nothing is committed meanwhile
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Queued jobs wait on memory room, a preemption delay, or CI admission,
+    /// which change without a commit
+    Poll,
+    /// Only a commit or this time, a launch's confirmation bound or a CI
+    /// run's `kill_after`, moves anything
+    Until(Option<DateTime<Utc>>),
+}
+
+impl Pace {
+    /// The earlier of two paces
+    fn min(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Poll, _) | (_, Self::Poll) => Self::Poll,
+            (Self::Until(a), Self::Until(b)) => Self::Until(match (a, b) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }),
+        }
+    }
+
+    /// How long the queue sleeps before its next pass with no commit
+    fn wait(self, now: DateTime<Utc>) -> Duration {
+        match self {
+            Self::Poll => RECONCILE_INTERVAL,
+            Self::Until(None) => CHANGE_FALLBACK,
+            Self::Until(Some(at)) => (at - now)
+                .to_std()
+                .unwrap_or(Duration::ZERO)
+                .min(CHANGE_FALLBACK),
+        }
+    }
 }
 
 /// The machine-local queue actor, over the worker processes `P`
@@ -86,6 +148,8 @@ pub(crate) struct QueueArgs<P> {
 /// Only timers and cleanup handles are transient; all domain state is in the store
 pub(crate) struct QueueState<P> {
     args: QueueArgs<P>,
+    /// Shared with the store's [`QueueWake`]
+    wake_pending: Arc<AtomicBool>,
     timer: AbortHandle,
     notice: Option<AbortHandle>,
     cleanups: HashMap<TaskId, AbortHandle>,
@@ -113,14 +177,19 @@ impl<P: RunProcesses> Actor for QueueActor<P> {
         myself: ActorRef<QueueMsg>,
         args: QueueArgs<P>,
     ) -> Result<QueueState<P>, ActorProcessingErr> {
+        let wake_pending = Arc::new(AtomicBool::new(false));
         args.store.cast(StoreMsg::WatchQueue {
-            queue: myself.clone(),
+            queue: QueueWake {
+                queue: myself.clone(),
+                pending: Arc::clone(&wake_pending),
+            },
         })?;
         let timer = myself
             .send_after(Duration::ZERO, || QueueMsg::Reconcile)
             .abort_handle();
         Ok(QueueState {
             args,
+            wake_pending,
             timer,
             notice: None,
             cleanups: HashMap::new(),
@@ -134,6 +203,8 @@ impl<P: RunProcesses> Actor for QueueActor<P> {
         state: &mut QueueState<P>,
     ) -> Result<(), ActorProcessingErr> {
         state.timer.abort();
+        // a commit from here on asks for another pass, which reads it
+        state.wake_pending.store(false, Ordering::Release);
         if let QueueMsg::CleanupFinished {
             resource,
             task,
@@ -156,27 +227,38 @@ impl<P: RunProcesses> Actor for QueueActor<P> {
                 tracing::warn!(%task, "queue cleanup commit: {error}");
             }
         }
-        if let Err(error) = reconcile(&myself, state).await {
-            tracing::warn!("queue reconcile: {error}");
-        }
+        let pace = match reconcile(&myself, state).await {
+            Ok(pace) => pace,
+            Err(error) => {
+                tracing::warn!("queue reconcile: {error}");
+                Pace::Poll
+            }
+        };
+        let wait = pace.wait(state.args.clock.now());
         state.timer = myself
-            .send_after(RECONCILE_INTERVAL, || QueueMsg::Reconcile)
+            .send_after(wait, || QueueMsg::Reconcile)
             .abort_handle();
         Ok(())
     }
 }
 
+/// One pass over the stored runs and queue, returning when the next is due
 async fn reconcile<P: RunProcesses>(
     myself: &ActorRef<QueueMsg>,
     state: &mut QueueState<P>,
-) -> Result<(), AppError> {
+) -> Result<Pace, AppError> {
     let args = &state.args;
     let resources = call(&args.store, |reply| StoreMsg::QueueResources {
         machine: args.machine,
         reply,
     })
     .await?;
+    let mut pace = Pace::Until(None);
     for run in resources.into_iter().filter_map(|resource| resource.run) {
+        if let RunPhase::Launching { reserved_at } = run.phase {
+            let bound = chrono::Duration::from_std(LAUNCH_CONFIRMATION_BOUND).unwrap_or_default();
+            pace = pace.min(Pace::Until(Some(reserved_at + bound)));
+        }
         reconcile_run(myself, state, run).await?;
     }
 
@@ -196,6 +278,13 @@ async fn reconcile<P: RunProcesses>(
         .collect();
     if !peaks.is_empty() {
         snapshot.memory = Some(call(&args.memory, |reply| MemoryMsg::JobRoom { reply }).await?);
+    }
+    if snapshot
+        .queue
+        .iter()
+        .any(|job| job.state == QueuedState::Queued)
+    {
+        pace = Pace::Poll;
     }
     let decisions = decide(&snapshot);
     let mut memory_waits = decisions.memory_waits.clone();
@@ -290,10 +379,13 @@ async fn reconcile<P: RunProcesses>(
 
     // ci runs last and only logs, so a CI fault never skips GPU preemption
     // or blocked-job notices
-    if let Err(error) = schedule_ci(&state.args).await {
-        tracing::warn!("ci schedule: {error}");
+    match schedule_ci(&state.args).await {
+        Ok(ci) => Ok(pace.min(ci)),
+        Err(error) => {
+            tracing::warn!("ci schedule: {error}");
+            Ok(Pace::Poll)
+        }
     }
-    Ok(())
 }
 
 /// Kill CI runs past their limit, then start CI jobs on free slots while the
@@ -303,7 +395,10 @@ async fn reconcile<P: RunProcesses>(
 /// jobs. A pool starts at most its room, which a capacity cut lowers while
 /// retired slots still finish their runs. CI jobs only `wait`, so `decide`
 /// never asks to preempt one, and CI jobs have no blocked notices
-async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<(), AppError> {
+///
+/// Returns [`Pace::Poll`] while a queued CI job has a free slot, since the
+/// admission gauge reads the disk, and otherwise the next `kill_after`
+async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<Pace, AppError> {
     let expired = call(&args.store, |reply| StoreMsg::CiExpire {
         machine: args.machine,
         now: args.clock.now(),
@@ -323,7 +418,8 @@ async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<(), AppErro
         reply,
     })
     .await?;
-    let waiting = pools.iter().any(|pool| {
+    // a slot frees only by a commit, so a queued job with no room waits for one
+    let ready = pools.iter().any(|pool| {
         pool.room() > 0
             && pool
                 .snapshot
@@ -331,8 +427,13 @@ async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<(), AppErro
                 .iter()
                 .any(|job| job.state == QueuedState::Queued)
     });
-    if !waiting {
-        return Ok(());
+    if !ready {
+        let kill = call(&args.store, |reply| StoreMsg::NextCiKill {
+            machine: args.machine,
+            reply,
+        })
+        .await?;
+        return Ok(Pace::Until(kill));
     }
     let drain = call(&args.store, |reply| StoreMsg::CiSlotList {
         machine: args.machine,
@@ -345,7 +446,7 @@ async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<(), AppErro
     let admission = Admission::decide(drain.as_ref(), &gauge, &args.ci);
     if !admission.is_open() {
         tracing::debug!("CI admission closed: {}", admission.describe());
-        return Ok(());
+        return Ok(Pace::Poll);
     }
     for pool in pools {
         let room = pool.room();
@@ -353,7 +454,7 @@ async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<(), AppErro
             launch_job(args, launch.job, launch.resource).await?;
         }
     }
-    Ok(())
+    Ok(Pace::Poll)
 }
 
 async fn reconcile_run<P: RunProcesses>(
