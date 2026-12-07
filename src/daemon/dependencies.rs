@@ -300,6 +300,19 @@ pub(super) async fn cancel(
 /// at the earliest backoff's end, and every [`POLL_INTERVAL`] while a route
 /// waits on something outside the store
 pub(super) async fn run(state: AppState) {
+    match call(&state.store, |reply| {
+        StoreMsg::ReconcileCoalescedWaitingRoutes { reply }
+    })
+    .await
+    {
+        Ok(cancelled) if !cancelled.is_empty() => {
+            for id in cancelled {
+                let _ = state.supervisor.cast(SupervisorMsg::DispatchInbox { id });
+            }
+        }
+        Ok(_) => {}
+        Err(error) => warn!("reconcile coalesced waiting routes: {error}"),
+    }
     let changes = StoreChanges::subscribe(&state.store).await;
     let mut retries: Backoffs<TaskId> = Backoffs::default();
     let mut job_retries: Backoffs<JobId> = Backoffs::default();

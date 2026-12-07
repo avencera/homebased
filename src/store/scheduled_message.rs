@@ -5,7 +5,7 @@
 //! fire loop's claim cannot both win
 
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{Store, fmt_time, parse_time};
 use crate::error::AppError;
@@ -127,7 +127,7 @@ impl Store {
         active: &[MessageId],
     ) -> Result<ClaimedScheduledMessages, AppError> {
         let local_slots = max_in_flight.saturating_sub(active.len());
-        let initial_due = self.next_scheduled_message_due_with_limit(max_in_flight, active)?;
+        let initial_due = next_scheduled_message_due_on(&self.conn, max_in_flight, active)?;
         // the fire loop asks after every commit, so the write lock waits
         // until a waiting message is due or an orphaned claim expires
         if local_slots == 0 || initial_due.is_none_or(|due| due > now) {
@@ -167,12 +167,12 @@ impl Store {
             .saturating_sub(active_sending)
             .min(local_slots);
         if slots == 0 {
+            // compute the next wake time before committing so a query error
+            // rolls back instead of stranding state changes
+            let next_due = next_scheduled_message_due_on(&tx, max_in_flight, active)?;
             if reclaimed_any {
                 tx.commit()?;
-            } else {
-                drop(tx);
             }
-            let next_due = self.next_scheduled_message_due_with_limit(max_in_flight, active)?;
             return Ok(ClaimedScheduledMessages {
                 claimed: Vec::new(),
                 next_due,
@@ -202,15 +202,15 @@ impl Store {
             save(&tx, &message)?;
             claimed.push(message);
         }
-        if reclaimed_any || !claimed.is_empty() {
-            tx.commit()?;
-        } else {
-            drop(tx);
-        }
         let mut post_active = Vec::with_capacity(active.len() + claimed.len());
         post_active.extend_from_slice(active);
         post_active.extend(claimed.iter().map(ScheduledMessage::id));
-        let next_due = self.next_scheduled_message_due_with_limit(max_in_flight, &post_active)?;
+        // compute next_due inside the transaction before committing so an error
+        // rolls back the claim instead of leaving unstarted rows in `Sending`
+        let next_due = next_scheduled_message_due_on(&tx, max_in_flight, &post_active)?;
+        if reclaimed_any || !claimed.is_empty() {
+            tx.commit()?;
+        }
         Ok(ClaimedScheduledMessages { claimed, next_due })
     }
 
@@ -222,68 +222,7 @@ impl Store {
     ///
     /// `internal` for a stored time or row that does not decode
     pub fn next_scheduled_message_due(&self) -> Result<Option<DateTime<Utc>>, AppError> {
-        self.next_scheduled_message_due_with_limit(MAX_IN_FLIGHT, &[])
-    }
-
-    fn next_scheduled_message_due_with_limit(
-        &self,
-        max_in_flight: usize,
-        active: &[MessageId],
-    ) -> Result<Option<DateTime<Utc>>, AppError> {
-        // compare covering-index counts first: because `state = 'waiting'` iff
-        // `due_at IS NOT NULL`, equal counts mean zero `sending` rows and avoid
-        // table lookups over a waiting backlog
-        let open_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM scheduled_messages WHERE state IN ('waiting', 'sending')",
-            [],
-            |row| row.get(0),
-        )?;
-        if open_count == 0 {
-            return Ok(None);
-        }
-        let waiting_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM scheduled_messages WHERE due_at IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        let mut sending_count = 0usize;
-        let mut earliest_expiry: Option<DateTime<Utc>> = None;
-        if open_count > waiting_count {
-            let mut stmt = self.conn.prepare(
-                "SELECT record_json FROM scheduled_messages
-                 WHERE state IN ('waiting', 'sending') AND state = 'sending'",
-            )?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            for row in rows {
-                let message = decode(&row?)?;
-                sending_count += 1;
-                // active in-process sends wake the loop via `JoinSet`, not lease
-                // expiry, so skip their timestamps to avoid spinning past expiry
-                if !active.contains(&message.id())
-                    && let Some(expires) = message.state.claim_expires_at()
-                {
-                    earliest_expiry = Some(match earliest_expiry {
-                        Some(current) => current.min(expires),
-                        None => expires,
-                    });
-                }
-            }
-        }
-        if sending_count >= max_in_flight {
-            // while all slots are full, waking for past waiting rows would spin
-            // until a settlement commits or an orphaned claim expires
-            return Ok(earliest_expiry);
-        }
-        let due: Option<String> = self.conn.query_row(
-            "SELECT MIN(due_at) FROM scheduled_messages WHERE due_at IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        let waiting_due = due.as_deref().map(parse_time).transpose()?;
-        Ok(match (waiting_due, earliest_expiry) {
-            (Some(wait), Some(expire)) => Some(wait.min(expire)),
-            (wait, expire) => wait.or(expire),
-        })
+        next_scheduled_message_due_on(&self.conn, MAX_IN_FLIGHT, &[])
     }
 
     /// Record how one in-flight attempt ended
@@ -372,6 +311,67 @@ fn save(tx: &Transaction<'_>, message: &ScheduledMessage) -> Result<(), AppError
         ],
     )?;
     Ok(())
+}
+
+fn next_scheduled_message_due_on(
+    conn: &Connection,
+    max_in_flight: usize,
+    active: &[MessageId],
+) -> Result<Option<DateTime<Utc>>, AppError> {
+    // compare covering-index counts first: because `state = 'waiting'` iff
+    // `due_at IS NOT NULL`, equal counts mean zero `sending` rows and avoid
+    // table lookups over a waiting backlog
+    let open_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM scheduled_messages WHERE state IN ('waiting', 'sending')",
+        [],
+        |row| row.get(0),
+    )?;
+    if open_count == 0 {
+        return Ok(None);
+    }
+    let waiting_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM scheduled_messages WHERE due_at IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut sending_count = 0usize;
+    let mut earliest_expiry: Option<DateTime<Utc>> = None;
+    if open_count > waiting_count {
+        let mut stmt = conn.prepare(
+            "SELECT record_json FROM scheduled_messages
+             WHERE state IN ('waiting', 'sending') AND state = 'sending'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let message = decode(&row?)?;
+            sending_count += 1;
+            // active in-process sends wake the loop via `JoinSet`, not lease
+            // expiry, so skip their timestamps to avoid spinning past expiry
+            if !active.contains(&message.id())
+                && let Some(expires) = message.state.claim_expires_at()
+            {
+                earliest_expiry = Some(match earliest_expiry {
+                    Some(current) => current.min(expires),
+                    None => expires,
+                });
+            }
+        }
+    }
+    if sending_count >= max_in_flight {
+        // while all slots are full, waking for past waiting rows would spin
+        // until a settlement commits or an orphaned claim expires
+        return Ok(earliest_expiry);
+    }
+    let due: Option<String> = conn.query_row(
+        "SELECT MIN(due_at) FROM scheduled_messages WHERE due_at IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let waiting_due = due.as_deref().map(parse_time).transpose()?;
+    Ok(match (waiting_due, earliest_expiry) {
+        (Some(wait), Some(expire)) => Some(wait.min(expire)),
+        (wait, expire) => wait.or(expire),
+    })
 }
 
 fn decode(json: &str) -> Result<ScheduledMessage, AppError> {
@@ -753,5 +753,45 @@ mod tests {
                 ..
             } | ScheduledState::Sending { attempt: 2, .. }
         ));
+    }
+
+    #[test]
+    fn claim_rolls_back_when_next_wake_query_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        let now = Utc::now();
+        let valid_due = now + TimeDelta::seconds(10);
+        let later_due = now + TimeDelta::seconds(60);
+
+        let valid = store
+            .schedule_message(reminder(valid_due, "valid message"), now)
+            .unwrap();
+        let corrupt = store
+            .schedule_message(reminder(later_due, "corrupt timestamp"), now)
+            .unwrap();
+
+        // corrupt the later row's `due_at` so the next-wake parse fails after
+        // `valid` would otherwise be moved to `Sending`
+        store
+            .conn
+            .execute(
+                "UPDATE scheduled_messages SET due_at = 'not-a-timestamp' WHERE message_id = ?1",
+                [corrupt.id().to_string()],
+            )
+            .unwrap();
+
+        let err = store
+            .claim_due_scheduled_messages_active(valid_due + TimeDelta::seconds(1), &[])
+            .unwrap_err();
+        assert!(matches!(err, AppError::Internal { .. }));
+
+        // `valid` must remain `Waiting`, never stranded in `Sending`
+        let saved = store
+            .scheduled_messages(false)
+            .unwrap()
+            .into_iter()
+            .find(|msg| msg.id() == valid.id())
+            .unwrap();
+        assert!(matches!(saved.state, ScheduledState::Waiting { .. }));
     }
 }

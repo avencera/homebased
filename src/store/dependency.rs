@@ -128,6 +128,29 @@ pub(super) fn supersede_coalesced_waiting_on(
     Ok(superseded)
 }
 
+/// Whether `task` still waits on at least one unfinished dependency
+///
+/// Only routes already admitted by the origin hold on pending dependencies;
+/// `hold_and_send` only runs when every dependency already succeeded
+fn waiting_on_dependencies_on(conn: &Connection, task: TaskId) -> Result<bool, AppError> {
+    let Some((_, Some(after))) = dependent_route_on(conn, task)? else {
+        return Ok(false);
+    };
+    for &id in after.ids() {
+        let pending = if let Some(state) = task_dependency_state_on(conn, id.as_task())? {
+            matches!(state, DependencyState::Pending)
+        } else if let Some(state) = job_dependency_state_on(conn, id.as_job())? {
+            matches!(state, DependencyState::Pending)
+        } else {
+            false
+        };
+        if pending {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Inspect the newest non-rejected route with the same coalesce key and
 /// execution machine to decide whether `route` may launch, must defer, or is
 /// superseded
@@ -176,7 +199,20 @@ fn superseding_coalesced_task_on(
     match newer_route.submission {
         SubmissionState::Rejected { .. } => Ok(CoalescedSuperseder::None),
         SubmissionState::Held {
-            phase: HeldPhase::Waiting | HeldPhase::Launching,
+            phase: HeldPhase::Waiting,
+        } => {
+            // new submits with pending dependencies supersede atomically on
+            // insert; a row saved before that change that still waits on a
+            // pending dependency (including `route`) was already admitted and
+            // must supersede `route` instead of deadlocking
+            if waiting_on_dependencies_on(conn, by)? {
+                Ok(CoalescedSuperseder::Confirmed(by))
+            } else {
+                Ok(CoalescedSuperseder::Pending)
+            }
+        }
+        SubmissionState::Held {
+            phase: HeldPhase::Launching,
         } => Ok(CoalescedSuperseder::Pending),
         SubmissionState::Accepted
         | SubmissionState::AcceptanceUnknown
@@ -592,6 +628,55 @@ impl Store {
                 },
             )
             .collect()
+    }
+
+    /// Cancel waiting coalesced routes already superseded by a newer admitted
+    /// route before a daemon stop interrupted supersession
+    ///
+    /// Decisions are computed against the pre-update snapshot inside one
+    /// immediate transaction so multi-step chains (`A <- B <- C`) all cancel
+    /// together
+    pub fn reconcile_coalesced_waiting_routes(&mut self) -> Result<Vec<TaskId>, AppError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<String> = {
+            let mut statement = tx.prepare(
+                "SELECT route_json FROM origin_routes
+                 WHERE coalesce_key IS NOT NULL AND json_valid(route_json)
+                   AND json_extract(route_json, '$.submission.type') = 'held'
+                   AND json_extract(route_json, '$.submission.phase.type') = 'waiting'
+                 ORDER BY task_id",
+            )?;
+            let mapped = statement.query_map([], |row| row.get::<_, String>(0))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut to_cancel = Vec::new();
+        for json in rows {
+            let route = decode_route(&json)?;
+            if let CoalescedSuperseder::Confirmed(by) = superseding_coalesced_task_on(&tx, &route)?
+            {
+                to_cancel.push((route, by));
+            }
+        }
+        let mut cancelled = Vec::with_capacity(to_cancel.len());
+        for (mut route, by) in to_cancel {
+            let cause = HeldCancellation::Superseded { by };
+            route.submission = SubmissionState::Held {
+                phase: HeldPhase::Cancelled { cause },
+            };
+            append_unlaunched_event_on(
+                &tx,
+                &self.tasks_dir,
+                &mut route,
+                UnlaunchedEnding::Cancelled(cause),
+            )?;
+            cancelled.push(route.task);
+        }
+        if !cancelled.is_empty() {
+            tx.commit()?;
+        }
+        Ok(cancelled)
     }
 
     /// Older routes that a newer submit with this coalesce key and machine replaces
@@ -1290,6 +1375,81 @@ mod tests {
                     cause: HeldCancellation::Superseded { by }
                 }
             } if by == newer.task
+        ));
+    }
+
+    #[test]
+    fn restart_reconciles_legacy_unsuperseded_coalesced_dependency_chain() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        let machine = MachineId::new();
+
+        // simulate rows saved by an older daemon that inserted B (`after: [A]`)
+        // without atomically cancelling A before stopping
+        let older = held_route(machine);
+        let newer = held_route(machine);
+        store
+            .insert_origin_route_with(&older, &machine_terms(Some("fleet-update")))
+            .unwrap();
+        let mut newer_terms = machine_terms(Some("fleet-update"));
+        newer_terms.after = Some(Dependencies::new(vec![older.task.into()]).unwrap());
+        store
+            .insert_origin_route_with(&newer, &newer_terms)
+            .unwrap();
+
+        // an unrelated un-admitted `hold_and_send` pair on another key must
+        // stay untouched until its executor decides
+        let keep_older = held_route(machine);
+        let pending_newer = held_route(machine);
+        store
+            .insert_origin_route_with(&keep_older, &machine_terms(Some("other-key")))
+            .unwrap();
+        store
+            .insert_origin_route_with(&pending_newer, &machine_terms(Some("other-key")))
+            .unwrap();
+
+        let cancelled = store.reconcile_coalesced_waiting_routes().unwrap();
+        assert_eq!(cancelled, vec![older.task]);
+
+        // A is cancelled and its outcome ended so B is no longer deadlocked
+        assert_eq!(
+            store.dependency_states(&[older.task.into()]).unwrap(),
+            vec![(
+                older.task.into(),
+                Some((
+                    Dependency::Task(older.task),
+                    DependencyState::Ended(TaskOutcome::Cancelled.into())
+                ))
+            )]
+        );
+        assert_eq!(
+            store.dependency_states(&[keep_older.task.into()]).unwrap(),
+            vec![(
+                keep_older.task.into(),
+                Some((Dependency::Task(keep_older.task), DependencyState::Pending))
+            )]
+        );
+
+        // even if `begin_held_launch` runs directly before startup reconciliation,
+        // a legacy replacement waiting on A cancels A instead of deadlocking
+        let legacy_a = held_route(machine);
+        let legacy_b = held_route(machine);
+        store
+            .insert_origin_route_with(&legacy_a, &machine_terms(Some("direct-launch")))
+            .unwrap();
+        let mut legacy_b_terms = machine_terms(Some("direct-launch"));
+        legacy_b_terms.after = Some(Dependencies::new(vec![legacy_a.task.into()]).unwrap());
+        store
+            .insert_origin_route_with(&legacy_b, &legacy_b_terms)
+            .unwrap();
+        let resolved = store.begin_held_launch(legacy_a.task).unwrap();
+        assert!(matches!(
+            resolved.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Cancelled {
+                    cause: HeldCancellation::Superseded { by }
+                }
+            } if by == legacy_b.task
         ));
     }
 }

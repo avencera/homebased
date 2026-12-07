@@ -652,6 +652,10 @@ pub(crate) enum StoreMsg {
         newer: TaskId,
         reply: RpcReplyPort<Result<Vec<OriginRoute>, AppError>>,
     },
+    /// Cancel waiting coalesced routes already superseded before a daemon stop
+    ReconcileCoalescedWaitingRoutes {
+        reply: RpcReplyPort<Result<Vec<TaskId>, AppError>>,
+    },
     /// Read the dependencies saved with one origin route
     RouteReleaseTerms {
         id: TaskId,
@@ -1299,6 +1303,7 @@ impl StoreMsg {
             | Self::LowerPeak { .. }
             | Self::CancelHeldRoute { .. }
             | Self::BeginHeldLaunch { .. }
+            | Self::ReconcileCoalescedWaitingRoutes { .. }
             | Self::RefuseHeldLaunch { .. }
             | Self::ResolveOriginRoute { .. }
             | Self::AcceptInboundEvent { .. }
@@ -2080,6 +2085,9 @@ impl StoreWorker {
                 reply,
                 state.coalesced_waiting_routes(&key, execution_machine, newer),
             ),
+            StoreMsg::ReconcileCoalescedWaitingRoutes { reply } => {
+                send_reply(reply, state.reconcile_coalesced_waiting_routes());
+            }
             StoreMsg::RouteReleaseTerms { id, reply } => {
                 send_reply(reply, state.route_release_terms(id));
             }
