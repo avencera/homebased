@@ -29,8 +29,20 @@ pub enum CancelResult {
     AlreadyTerminal(TaskRow),
     /// Queued task flipped to Cancelled
     CancelledQueued(TaskRow),
-    /// Running task: caller must SIGTERM the worker group
+    /// Running task: caller may SIGTERM the verified `task-run` worker via [`Self::signal_worker`]
     SignalWorker(TaskRow),
+}
+
+impl CancelResult {
+    /// Send `SIGTERM` to the running worker only after verifying its PID still
+    /// belongs to this task's `task-run` process
+    ///
+    /// Leaves the durable cancellation marker in SQLite untouched when worker
+    /// identity cannot be confirmed
+    #[must_use]
+    pub fn signal_worker(&self) -> crate::runner::SignalWorkerOutcome {
+        crate::runner::signal_cancel_worker(self)
+    }
 }
 
 impl Store {

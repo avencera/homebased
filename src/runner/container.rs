@@ -1,5 +1,6 @@
 //! Task-run worker for a container task: launch or adopt, then record the witness
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tokio::time;
@@ -12,6 +13,7 @@ use super::{
 use crate::container::docker::{CreateContext, DockerCli, append_note, create_args};
 use crate::container::lifecycle::{
     CONTAINER_TIMING, ContainerLedger, ContainerRun, ContainerRunEnd, Interrupt, Interrupts,
+    OBSERVED_EXIT_FILE, ObservedContainerExit, read_observed_exit, write_observed_exit,
 };
 use crate::container::{ContainerUser, ContainerWorkload, check_container_host};
 use crate::domain::{
@@ -42,7 +44,11 @@ pub(super) async fn run(
 ) -> Result<(), AppError> {
     let id = row.id;
     let engine = DockerCli::new(row.binary.clone(), row.env.clone());
-    let ledger = StoreLedger { store, task: id };
+    let ledger = StoreLedger {
+        store,
+        task: id,
+        observed_exit_path: paths.dir.join(OBSERVED_EXIT_FILE),
+    };
     let mut interrupts = WorkerInterrupts::new(store, id, sigterm);
     let mut run = ContainerRun::new(
         &engine,
@@ -115,6 +121,7 @@ pub(super) async fn run(
 struct StoreLedger<'a> {
     store: &'a Arc<Mutex<Store>>,
     task: TaskId,
+    observed_exit_path: PathBuf,
 }
 
 impl ContainerLedger for StoreLedger<'_> {
@@ -136,6 +143,14 @@ impl ContainerLedger for StoreLedger<'_> {
 
     fn record_observed(&self) -> Result<(), AppError> {
         lock_store(self.store).reset_task_container_adoptions(self.task)
+    }
+
+    fn observed_exit(&self) -> Result<Option<ObservedContainerExit>, AppError> {
+        Ok(read_observed_exit(&self.observed_exit_path)?)
+    }
+
+    fn save_observed_exit(&self, exit: &ObservedContainerExit) -> Result<(), AppError> {
+        write_observed_exit(&self.observed_exit_path, exit)
     }
 }
 

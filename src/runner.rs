@@ -132,6 +132,328 @@ pub(crate) fn spawned_worker_exit(id: TaskId) -> Option<(u32, tokio::sync::watch
         .map(|worker| (worker.pid, worker.exited.clone()))
 }
 
+/// Outcome of attempting to signal a task's `task-run` worker on cancellation
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalWorkerOutcome {
+    /// Task is already terminal or was cancelled while queued; no worker to signal
+    NotRunning,
+    /// Running row has no recorded worker PID yet; durable cancel marker remains in SQLite
+    MissingPid,
+    /// Target PID matched this task's `task-run` worker and received `SIGTERM`
+    Signalled(Pid),
+    /// Target PID had already exited (`ESRCH`)
+    AlreadyExited(Pid),
+    /// Target PID could not be verified as this task's `task-run` worker (for
+    /// example, PID reuse after a crash or reboot); no signal was sent and the
+    /// durable cancel marker remains in SQLite
+    IdentityMismatch(Pid),
+    /// Sending `SIGTERM` to a verified worker failed with an OS error
+    SignalFailed {
+        /// Verified worker PID
+        pid: Pid,
+        /// Kernel error returned when sending `SIGTERM`
+        error: Errno,
+    },
+}
+
+/// Signal the worker of a committed cancellation only after verifying its identity
+#[must_use]
+pub fn signal_cancel_worker(result: &store::CancelResult) -> SignalWorkerOutcome {
+    match result {
+        store::CancelResult::AlreadyTerminal(_) | store::CancelResult::CancelledQueued(_) => {
+            SignalWorkerOutcome::NotRunning
+        }
+        store::CancelResult::SignalWorker(row) => match row.pid() {
+            Some(pid) => signal_task_worker(row.id, pid),
+            None => SignalWorkerOutcome::MissingPid,
+        },
+    }
+}
+
+/// Verify `pid` is running the expected `homebased` executable (exact or canonical path)
+fn is_homebased_executable(pid: Pid) -> bool {
+    let Some(actual) = worker_executable_path(pid) else {
+        return false;
+    };
+    let Ok(expected) = task_run_executable() else {
+        return false;
+    };
+    #[cfg(test)]
+    {
+        paths_match(&actual, &expected)
+            || paths_match(&actual, &crate::test_support::homebased_binary())
+    }
+    #[cfg(not(test))]
+    {
+        paths_match(&actual, &expected)
+    }
+}
+
+fn paths_match(actual: &Path, expected: &Path) -> bool {
+    if actual == expected {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(actual),
+        std::fs::canonicalize(expected),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn worker_executable_path(pid: Pid) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let bytes = path.as_os_str().as_bytes();
+    Some(match bytes.strip_suffix(b" (deleted)") {
+        Some(original) => std::path::Path::new(std::ffi::OsStr::from_bytes(original)).to_path_buf(),
+        None => path,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn worker_executable_path(pid: Pid) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let size = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: kernel writes at most `size` bytes into the initialized buffer
+    let length = unsafe { libc::proc_pidpath(pid.as_raw(), buffer.as_mut_ptr().cast(), size) };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    buffer.truncate(length);
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        buffer,
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn process_argv(pid: Pid) -> Option<Vec<Vec<u8>>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    parse_linux_cmdline(&raw)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_cmdline(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if raw.is_empty() {
+        return None;
+    }
+    // preserve interior empty arguments so an empty argv[1] cannot shift argv[2] into argv[1]
+    let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+    Some(
+        trimmed
+            .split(|byte| *byte == 0)
+            .map(<[u8]>::to_vec)
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn process_argv(pid: Pid) -> Option<Vec<Vec<u8>>> {
+    let mut mib_max = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: `mib_max` has 2 elements and `argmax` is a writable `c_int`
+    if unsafe {
+        libc::sysctl(
+            mib_max.as_mut_ptr(),
+            2,
+            std::ptr::from_mut(&mut argmax).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let cap = usize::try_from(argmax).ok()?;
+    let mut buffer = vec![0_u8; cap];
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.as_raw()];
+    let mut len = buffer.len();
+    // SAFETY: `mib` has 3 elements and kernel writes at most `len` bytes into `buffer`
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let bytes = buffer.get(..len)?;
+    let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    let argc = usize::try_from(argc).ok()?;
+    let mut rest = bytes.get(4..)?;
+    let path_end = rest.iter().position(|byte| *byte == 0)?;
+    // xnu aligns the saved path plus its stripped `executable_path=` prefix to 8 bytes
+    let arg_start =
+        (path_end + 1 + "executable_path=".len()).next_multiple_of(8) - "executable_path=".len();
+    if rest.get(path_end..arg_start)?.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    rest = rest.get(arg_start..)?;
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        args.push(rest[..end].to_vec());
+        rest = &rest[end + 1..];
+    }
+    Some(args)
+}
+
+/// Verify `args` is `<exe> <subcommand> ... --id <id> ...` with the worker
+/// subcommand strictly at `argv[1]`
+fn argv_matches_worker(args: &[Vec<u8>], subcommand: &[u8], id: &str) -> bool {
+    if args.get(1).map(Vec::as_slice) != Some(subcommand) {
+        return false;
+    }
+    let id_bytes = id.as_bytes();
+    args[2..]
+        .windows(2)
+        .any(|pair| pair[0].as_slice() == b"--id" && pair[1].as_slice() == id_bytes)
+}
+
+fn is_verified_task_worker(pid: Pid, id: TaskId) -> bool {
+    if !is_homebased_executable(pid) {
+        return false;
+    }
+    let Some(args) = process_argv(pid) else {
+        return false;
+    };
+    argv_matches_worker(&args, b"task-run", &id.to_string())
+}
+
+fn is_verified_service_worker(pid: Pid, id: crate::service::ServiceId) -> bool {
+    if !is_homebased_executable(pid) {
+        return false;
+    }
+    let Some(args) = process_argv(pid) else {
+        return false;
+    };
+    argv_matches_worker(&args, b"service-run", &id.to_string())
+}
+
+/// Send `SIGTERM` to `raw_pid` only if the kernel confirms it is the live
+/// `homebased service-run` worker for `id`
+#[must_use]
+pub(crate) fn signal_service_worker(
+    id: crate::service::ServiceId,
+    raw_pid: i32,
+) -> SignalWorkerOutcome {
+    signal_verified_worker(raw_pid, |pid| is_verified_service_worker(pid, id))
+}
+
+/// Send `SIGTERM` to `raw_pid` only if the kernel confirms it is the live
+/// `homebased task-run` worker for `id`
+///
+/// On Linux the process is pinned with `pidfd_open` before verifying its
+/// identity, executable, and argv and signalled through `pidfd_send_signal`,
+/// preventing a PID-reuse race between verification and signaling. Elsewhere,
+/// process identity is verified before and after checking executable and argv
+#[must_use]
+pub fn signal_task_worker(id: TaskId, raw_pid: i32) -> SignalWorkerOutcome {
+    signal_verified_worker(raw_pid, |pid| is_verified_task_worker(pid, id))
+}
+
+fn signal_verified_worker(raw_pid: i32, verify: impl Fn(Pid) -> bool) -> SignalWorkerOutcome {
+    let pid = Pid::from_raw(raw_pid);
+    if raw_pid <= 0 {
+        return SignalWorkerOutcome::IdentityMismatch(pid);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match pin_and_signal_worker_linux(pid, &verify) {
+            Ok(outcome) => return outcome,
+            // fall back to double-checked kill only when the kernel lacks pidfd syscalls
+            Err(Errno::ENOSYS) => {}
+            Err(_) => return SignalWorkerOutcome::IdentityMismatch(pid),
+        }
+    }
+
+    signal_worker_verified_kill(pid, &verify)
+}
+
+#[cfg(target_os = "linux")]
+fn pin_and_signal_worker_linux(
+    pid: Pid,
+    verify: &impl Fn(Pid) -> bool,
+) -> Result<SignalWorkerOutcome, Errno> {
+    // SAFETY: pidfd_open takes a positive PID and flags and returns an O_CLOEXEC fd or -1
+    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0) };
+    if raw_fd < 0 {
+        let err = Errno::last();
+        if err == Errno::ESRCH {
+            return Ok(SignalWorkerOutcome::AlreadyExited(pid));
+        }
+        return Err(err);
+    }
+    let Ok(fd) = i32::try_from(raw_fd) else {
+        return Err(Errno::EBADF);
+    };
+    // SAFETY: kernel just returned this descriptor and nothing else owns it
+    let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+
+    match cleanup::process_identity(pid) {
+        Ok(_) => {}
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+            return Ok(SignalWorkerOutcome::AlreadyExited(pid));
+        }
+        Err(_) => return Ok(SignalWorkerOutcome::IdentityMismatch(pid)),
+    }
+    if !verify(pid) {
+        return Ok(SignalWorkerOutcome::IdentityMismatch(pid));
+    }
+
+    // SAFETY: pidfd is a valid open pidfd and siginfo is null with flags 0
+    let status = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            Signal::SIGTERM as libc::c_int,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if status < 0 {
+        let error = Errno::last();
+        if error == Errno::ESRCH {
+            return Ok(SignalWorkerOutcome::AlreadyExited(pid));
+        }
+        if error == Errno::ENOSYS {
+            return Err(Errno::ENOSYS);
+        }
+        return Ok(SignalWorkerOutcome::SignalFailed { pid, error });
+    }
+    Ok(SignalWorkerOutcome::Signalled(pid))
+}
+
+fn signal_worker_verified_kill(pid: Pid, verify: &impl Fn(Pid) -> bool) -> SignalWorkerOutcome {
+    let before = match cleanup::process_identity(pid) {
+        Ok(identity) => identity,
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+            return SignalWorkerOutcome::AlreadyExited(pid);
+        }
+        Err(_) => return SignalWorkerOutcome::IdentityMismatch(pid),
+    };
+    if !verify(pid) {
+        return SignalWorkerOutcome::IdentityMismatch(pid);
+    }
+    if cleanup::process_identity(pid).ok() != Some(before) {
+        return SignalWorkerOutcome::IdentityMismatch(pid);
+    }
+    match kill(pid, Signal::SIGTERM) {
+        Ok(()) => SignalWorkerOutcome::Signalled(pid),
+        Err(Errno::ESRCH) => SignalWorkerOutcome::AlreadyExited(pid),
+        Err(error) => SignalWorkerOutcome::SignalFailed { pid, error },
+    }
+}
+
 /// Spawn `homebased task-run` with an inherited exclusive flock
 pub fn spawn_task_run(home: &Home, id: TaskId, lock: File) -> Result<u32, AppError> {
     let exe = task_run_executable()?;
@@ -1776,5 +2098,229 @@ mod tests {
             super::pending_cancellation(&store, id, &mut sigterm).await,
             Some(ExitReason::Signal { signal: 15 })
         );
+    }
+
+    #[tokio::test]
+    async fn signal_task_worker_refuses_unrelated_pid_and_signals_verified_worker() {
+        use nix::unistd::Pid;
+
+        let target_id = TaskId::new();
+        let other_id = TaskId::new();
+
+        // non-positive PIDs are never signalled
+        assert_eq!(
+            super::signal_task_worker(target_id, 0),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(0))
+        );
+        assert_eq!(
+            super::signal_task_worker(target_id, -1),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(-1))
+        );
+
+        // unrelated process must not be signalled
+        let mut unrelated = TokioCommand::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let unrelated_pid = i32::try_from(unrelated.id().unwrap()).unwrap();
+        assert_eq!(
+            super::signal_task_worker(target_id, unrelated_pid),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(unrelated_pid))
+        );
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "unrelated process must stay alive after identity mismatch"
+        );
+        let _ = unrelated.kill().await;
+        let _ = unrelated.wait().await;
+
+        // worker belonging to a different task must not be signalled
+        let mut other_worker = TokioCommand::new("/bin/sh")
+            .args([
+                "-c",
+                "read -r _",
+                "task-run",
+                "task-run",
+                "--id",
+                &other_id.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let _other_stdin = other_worker.stdin.take();
+        let other_pid = i32::try_from(other_worker.id().unwrap()).unwrap();
+        assert_eq!(
+            super::signal_task_worker(target_id, other_pid),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(other_pid))
+        );
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            other_worker.try_wait().unwrap().is_none(),
+            "worker for another task must not be signalled"
+        );
+        let _ = other_worker.kill().await;
+        let _ = other_worker.wait().await;
+
+        // non-homebased executable spoofing `task-run --id <target_id>` must be rejected
+        let mut spoofed = TokioCommand::new("/bin/sh")
+            .args([
+                "-c",
+                "read -r _",
+                "task-run",
+                "task-run",
+                "--id",
+                &target_id.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let _spoofed_stdin = spoofed.stdin.take();
+        let spoofed_pid = i32::try_from(spoofed.id().unwrap()).unwrap();
+        assert_eq!(
+            super::signal_task_worker(target_id, spoofed_pid),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(spoofed_pid))
+        );
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            spoofed.try_wait().unwrap().is_none(),
+            "non-homebased executable spoofing task-run args must not be signalled"
+        );
+        let _ = spoofed.kill().await;
+        let _ = spoofed.wait().await;
+
+        // verified real `homebased task-run` worker for target_id receives SIGTERM and exits
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let paths = home.prepare_task(target_id).unwrap();
+        let store = Store::open(&home.db_path()).unwrap();
+        let row = store::new_queued_task(crate::store::NewTask {
+            id: target_id,
+            name: crate::domain::TaskName::parse("verified worker signal").unwrap(),
+            thread: crate::domain::ThreadId(uuid::Uuid::now_v7()),
+            workload: crate::domain::Workload::Task(crate::domain::TaskWorkload {
+                command: crate::invocation::CommandLine::try_from_argv(vec![
+                    "/bin/sleep".into(),
+                    "30".into(),
+                ])
+                .unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd: "/tmp".into(),
+            timeout: Duration::from_secs(30),
+            env: crate::domain::TaskEnv {
+                path: "/bin".into(),
+                home: "/tmp".into(),
+            },
+            binary: "/bin/sleep".into(),
+        });
+        store.insert_task(&row).unwrap();
+        let lock = home::flock_exclusive(&paths.runner_lock, LockMode::Blocking).unwrap();
+        let exe = crate::test_support::homebased_binary();
+        let verified_pid = i32::try_from(
+            super::spawn_task_run_with_executable(&exe, &home, target_id, lock).unwrap(),
+        )
+        .unwrap();
+        let (_, mut exited) = super::spawned_worker_exit(target_id).unwrap();
+
+        let ready_deadline = time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = store.require_task(target_id).unwrap();
+            if matches!(current.state, crate::domain::TaskState::Running { .. })
+                && current.child.is_some()
+            {
+                break;
+            }
+            assert!(
+                time::Instant::now() < ready_deadline,
+                "worker did not start child in time: {current:?}"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // a real homebased worker for another task ID must not be signalled for other_id
+        assert_eq!(
+            super::signal_task_worker(other_id, verified_pid),
+            super::SignalWorkerOutcome::IdentityMismatch(Pid::from_raw(verified_pid))
+        );
+        assert!(!*exited.borrow());
+
+        // real homebased worker for target_id is verified and signalled
+        let cancel = store.request_cancel(target_id).unwrap();
+        assert_eq!(
+            cancel.signal_worker(),
+            super::SignalWorkerOutcome::Signalled(Pid::from_raw(verified_pid))
+        );
+        time::timeout(Duration::from_secs(5), async {
+            while !*exited.borrow_and_update() {
+                if exited.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("verified homebased worker must exit on SIGTERM");
+        assert_eq!(
+            store.require_task(target_id).unwrap().status(),
+            crate::domain::ProcessStatus::Cancelled
+        );
+
+        // already-exited PID reports AlreadyExited
+        assert_eq!(
+            super::signal_task_worker(target_id, verified_pid),
+            super::SignalWorkerOutcome::AlreadyExited(Pid::from_raw(verified_pid))
+        );
+    }
+
+    #[test]
+    fn argv_matches_worker_requires_subcommand_at_argv1_and_exact_id() {
+        let to_vec = |items: &[&str]| -> Vec<Vec<u8>> {
+            items.iter().map(|s| s.as_bytes().to_vec()).collect()
+        };
+        assert!(super::argv_matches_worker(
+            &to_vec(&[
+                "/usr/bin/homebased",
+                "task-run",
+                "--home",
+                "/tmp",
+                "--id",
+                "abc",
+                "--lock-fd",
+                "3"
+            ]),
+            b"task-run",
+            "abc"
+        ));
+        // subcommand token buried inside another command's args must be rejected
+        assert!(!super::argv_matches_worker(
+            &to_vec(&[
+                "/usr/bin/homebased",
+                "service",
+                "start",
+                "--",
+                "task-run",
+                "--id",
+                "abc"
+            ]),
+            b"task-run",
+            "abc"
+        ));
+        assert!(!super::argv_matches_worker(
+            &to_vec(&["/usr/bin/homebased", "service-run", "--id", "other"]),
+            b"service-run",
+            "abc"
+        ));
+        // interior empty argv[1] must be preserved so argv[2] cannot shift into argv[1]
+        let parsed =
+            super::parse_linux_cmdline(b"/usr/bin/homebased\0\0task-run\0--id\0abc\0").unwrap();
+        assert!(!super::argv_matches_worker(&parsed, b"task-run", "abc"));
     }
 }

@@ -14,8 +14,6 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
@@ -28,7 +26,7 @@ use super::thread_api::find_on;
 use super::thread_api::watch_scan::{CallerSeen, GONE_SCANS, owner_reference, owner_seen};
 use super::{AppState, standing};
 use crate::cleanup;
-use crate::domain::{API_VERSION, ThreadId};
+use crate::domain::{API_VERSION, ProcessGroupExitEvidence, ThreadId};
 use crate::error::AppError;
 use crate::home::{self, LockMode};
 use crate::runner;
@@ -92,14 +90,20 @@ async fn start(
         }),
     };
     let id = service.id;
+    // hold runner.lock before inserting the row so liveness recovery never
+    // mistakes an in-flight start for a crashed PID-less row
+    let lock = worker::acquire_lock(&state.home, id)?;
     call(&state.store, |reply| StoreMsg::InsertService {
         service: Box::new(service),
         reply,
     })
     .await?;
 
-    match worker::spawn(&state.home, id, &body.env) {
+    match worker::spawn_with_lock(&state.home, id, &body.env, &lock) {
         Ok(pid) => {
+            // the worker inherited the open file description, so closing the
+            // daemon's descriptor leaves runner.lock held by the worker
+            drop(lock);
             let pid = i32::try_from(pid).map_err(|_| AppError::Internal {
                 message: format!("service worker pid {pid} is out of range"),
             })?;
@@ -123,6 +127,7 @@ async fn start(
                 reply,
             })
             .await?;
+            drop(lock);
             return Err(error);
         }
     }
@@ -294,16 +299,30 @@ pub(super) async fn request_stop(
     if !record.is_live() {
         return Ok(());
     }
-    let Some(pid) = record.worker_pid else {
-        return Ok(());
-    };
     if !worker_alive(state, id) {
         end_lost(state, &record).await;
         return Ok(());
     }
-    // the worker forwards the stop to the service's own process group
-    if let Err(error) = kill(Pid::from_raw(pid), Signal::SIGTERM) {
-        warn!(%id, pid, "SIGTERM service worker: {error}");
+    let Some(pid) = record.worker_pid else {
+        return Ok(());
+    };
+    // the worker forwards the stop to the service's own process group; verify
+    // worker identity so a stale PID during recovery or PID reuse is never hit
+    match runner::signal_service_worker(id, pid) {
+        runner::SignalWorkerOutcome::NotRunning
+        | runner::SignalWorkerOutcome::MissingPid
+        | runner::SignalWorkerOutcome::Signalled(_)
+        | runner::SignalWorkerOutcome::AlreadyExited(_) => {}
+        runner::SignalWorkerOutcome::IdentityMismatch(pid) => {
+            warn!(
+                %id,
+                pid = pid.as_raw(),
+                "skipped SIGTERM service worker: pid is not this service's worker"
+            );
+        }
+        runner::SignalWorkerOutcome::SignalFailed { pid, error } => {
+            warn!(%id, pid = pid.as_raw(), "SIGTERM service worker: {error}");
+        }
     }
     Ok(())
 }
@@ -327,18 +346,63 @@ pub(super) fn worker_alive(state: &AppState, id: ServiceId) -> bool {
     }
 }
 
-/// End a service whose worker vanished, and stop what is left of it
+/// Stop what is left of a service whose worker vanished, then end its row
 ///
-/// A recorded stop request still decides the end, so a service stopped while
-/// its worker died sends no event. The process group is signalled only while
-/// its leader keeps the identity the worker recorded, so a reused process id
-/// is never hit
-pub(super) async fn end_lost(state: &AppState, record: &ServiceRecord) {
+/// Cleanup runs before committing `StoreMsg::EndService` so a daemon restart
+/// mid-cleanup leaves the row live for retry on startup and prevents a
+/// standing-service replacement from racing onto a port still held by the old
+/// process group. A recorded stop request still decides the end, so a service
+/// stopped while its worker died sends no event. The process group is
+/// signalled only while its leader keeps the identity the worker recorded, so
+/// a reused process id is never hit. Returns whether the row is now terminal
+pub(super) async fn end_lost(state: &AppState, record: &ServiceRecord) -> bool {
     let id = record.service.id;
+    // hold runner.lock across cleanup and EndService so concurrent liveness,
+    // standing, or stop callers cannot race past in-progress process-group
+    // cleanup after the group leader exits while a descendant still runs
+    let paths = state.home.service_paths(id);
+    if let Err(error) = std::fs::create_dir_all(&paths.dir) {
+        warn!(%id, "prepare lost service dir: {error}");
+        return false;
+    }
+    let _recovery_lock = match home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking) {
+        Ok(lock) => lock,
+        Err(AppError::LockHeld { .. }) => return false,
+        Err(error) => {
+            warn!(%id, "lock lost service for recovery: {error}");
+            return false;
+        }
+    };
+    let current = match call(&state.store, |reply| StoreMsg::GetService { id, reply }).await {
+        Ok(Some(current)) => current,
+        Ok(None) => return true,
+        Err(error) => {
+            warn!(%id, "read lost service: {error}");
+            return false;
+        }
+    };
+    if !current.is_live() {
+        return true;
+    }
+    let mut detail =
+        "its service-run worker ended without recording how the service ended".to_string();
+    if let Some(child) = current.child
+        && cleanup::process_identity(child.pid).ok() == Some(child)
+    {
+        let evidence = runner::cleanup_process_group(child.pid.as_raw()).await;
+        if evidence != ProcessGroupExitEvidence::ConfirmedExited {
+            warn!(
+                %id,
+                pid = child.pid.as_raw(),
+                "lost service process group exit was not confirmed"
+            );
+            detail.push_str("; process group cleanup was not confirmed");
+        }
+    }
     let ending = Ending {
         end: ServiceEnd::Lost,
         exit: None,
-        detail: Some("its service-run worker ended without recording how the service ended".into()),
+        detail: Some(detail),
         at: Utc::now(),
     };
     match call(&state.store, |reply| StoreMsg::EndService {
@@ -348,18 +412,15 @@ pub(super) async fn end_lost(state: &AppState, record: &ServiceRecord) {
     })
     .await
     {
-        Ok(true) => info!(%id, "service worker lost"),
-        Ok(false) => return,
+        Ok(true) => {
+            info!(%id, "service worker lost");
+            true
+        }
+        Ok(false) => true,
         Err(error) => {
             warn!(%id, "end lost service: {error}");
-            return;
+            false
         }
-    }
-    let Some(child) = record.child else {
-        return;
-    };
-    if cleanup::process_identity(child.pid).ok() == Some(child) {
-        tokio::spawn(runner::cleanup_process_group(child.pid.as_raw()));
     }
 }
 
@@ -407,7 +468,7 @@ async fn run_with_observer(state: AppState, mut on_pass: impl FnMut(bool)) {
     }
 }
 
-/// Check live services' workers once, returning whether any live services existed
+/// Check live services' workers once, returning whether any live services remain
 async fn liveness_pass(state: &AppState) -> Result<bool, AppError> {
     let records = call(&state.store, |reply| StoreMsg::ListServices {
         owner: None,
@@ -415,13 +476,15 @@ async fn liveness_pass(state: &AppState) -> Result<bool, AppError> {
         reply,
     })
     .await?;
-    // a row without a worker is still being started by its route
-    for record in records.iter().filter(|record| record.worker_pid.is_some()) {
-        if !worker_alive(state, record.service.id) {
-            end_lost(state, record).await;
+    // in-flight starts acquire runner.lock before InsertService, so any live
+    // row with a free lock (including PID-less rows left by a crash) is lost
+    let mut any_live = false;
+    for record in &records {
+        if worker_alive(state, record.service.id) || !end_lost(state, record).await {
+            any_live = true;
         }
     }
-    Ok(!records.is_empty())
+    Ok(any_live)
 }
 
 /// What the owner scan remembers between runs: scans in a row that found a
@@ -781,6 +844,551 @@ mod tests {
 
         loop_task.abort();
         supervisor.stop(None);
+        sup_handle.await.unwrap();
+    }
+
+    async fn test_service_state(dir: &std::path::Path) -> (AppState, tokio::task::JoinHandle<()>) {
+        let home = Home::resolve(Some(dir.join("state"))).unwrap();
+        home.ensure().unwrap();
+        let limits = MemoryLimits::new(&MemoryConfig::default());
+        let (supervisor, sup_handle) = Actor::spawn(
+            None,
+            SupervisorActor,
+            SupervisorArgs::new(home.clone(), None).with_memory(limits.clone()),
+        )
+        .await
+        .unwrap();
+        let store = call(&supervisor, |reply| SupervisorMsg::GetStore { reply })
+            .await
+            .unwrap();
+        let waiters = call(&supervisor, |reply| SupervisorMsg::GetWaiters { reply })
+            .await
+            .unwrap();
+        let memory = call(&supervisor, |reply| SupervisorMsg::GetMemory { reply })
+            .await
+            .unwrap();
+        let (_tx, shutdown) = watch::channel(false);
+        let (retention_handle, _rx) = retention::Retention::new(RetentionConfig::default());
+        let state = AppState {
+            home: home.clone(),
+            store,
+            supervisor,
+            web: None,
+            content: None,
+            content_https_port: None,
+            stream_slots: StreamSlots::new(),
+            machine: LocalMachine {
+                identity: LocalIdentity::start(&home).unwrap(),
+                name: MachineName::parse("svc-recovery-test").unwrap(),
+                protocol: SUPPORTED_PROTOCOLS,
+            },
+            fleet: FleetState::Disabled,
+            presence: Presence::start(Default::default()),
+            message_receiver: message_receiver::MessageReceiver::default(),
+            locks: DaemonLocks::default(),
+            thread_titles: None,
+            waiters,
+            shutdown,
+            ci: Default::default(),
+            memory,
+            memory_limits: limits,
+            retention: retention_handle,
+            pools: None,
+            fleet_link: None,
+            temporary: temporary::Member::new(false),
+            standing: standing::StandingServices::default(),
+            _t3_state: crate::t3::T3State::install(&dir.join("t3")),
+        };
+        (state, sup_handle)
+    }
+
+    fn owned_service(dir: &std::path::Path, id: ServiceId, name: &str) -> Service {
+        Service {
+            id,
+            name: name.into(),
+            cwd: dir.to_path_buf(),
+            command: vec!["sleep".into(), "60".into()],
+            readiness: Readiness::Spawned,
+            ready_timeout: Duration::from_secs(5),
+            created_at: Utc::now(),
+            kind: ServiceKind::Owned(Owned {
+                owner: ThreadId::DETACHED,
+                owner_t3: None,
+                callback: CallbackContext {
+                    env: TaskEnv {
+                        path: "/bin".into(),
+                        home: dir.display().to_string(),
+                    },
+                    cwd: dir.to_path_buf(),
+                    codex: CallbackExecutable::Unavailable {
+                        reason: "unused".into(),
+                    },
+                },
+                max: Duration::from_secs(60),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn liveness_reconciles_pidless_starting_and_stopping_owned_services_without_clobbering_inflight()
+     {
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let (state, sup_handle) = test_service_state(dir.path()).await;
+
+        // 1. crashed PID-less Starting owned service with no runner.lock
+        let crashed_starting = ServiceId::new();
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(owned_service(
+                dir.path(),
+                crashed_starting,
+                "crashed-starting",
+            )),
+            reply,
+        })
+        .await
+        .unwrap();
+
+        // 2. crashed PID-less Stopping owned service with no runner.lock
+        let crashed_stopping = ServiceId::new();
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(owned_service(
+                dir.path(),
+                crashed_stopping,
+                "crashed-stopping",
+            )),
+            reply,
+        })
+        .await
+        .unwrap();
+        call(&state.store, |reply| StoreMsg::RequestServiceStop {
+            id: crashed_stopping,
+            request: crate::service::StopRequest::Stopped,
+            reply,
+        })
+        .await
+        .unwrap();
+
+        // 3. in-flight owned service start: holds runner.lock before InsertService, worker_pid is None
+        let inflight = ServiceId::new();
+        let _inflight_lock = crate::service::worker::acquire_lock(&state.home, inflight).unwrap();
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(owned_service(dir.path(), inflight, "inflight")),
+            reply,
+        })
+        .await
+        .unwrap();
+
+        let has_live = super::liveness_pass(&state).await.unwrap();
+        assert!(has_live, "in-flight service must keep liveness active");
+
+        let starting_rec = call(&state.store, |reply| StoreMsg::GetService {
+            id: crashed_starting,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            starting_rec.ending.as_ref().map(|e| e.end),
+            Some(ServiceEnd::Lost)
+        );
+
+        let stopping_rec = call(&state.store, |reply| StoreMsg::GetService {
+            id: crashed_stopping,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            stopping_rec.ending.as_ref().map(|e| e.end),
+            Some(ServiceEnd::Stopped)
+        );
+
+        let inflight_rec = call(&state.store, |reply| StoreMsg::GetService {
+            id: inflight,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            inflight_rec.is_live(),
+            "in-flight start holding runner.lock must not be clobbered"
+        );
+
+        // 4. request_stop on a PID-less orphaned service ends it cleanly instead of leaving Stopping
+        let orphan_stop = ServiceId::new();
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(owned_service(dir.path(), orphan_stop, "orphan-stop")),
+            reply,
+        })
+        .await
+        .unwrap();
+        super::request_stop(&state, orphan_stop, crate::service::StopRequest::Stopped)
+            .await
+            .unwrap();
+        let orphan_rec = call(&state.store, |reply| StoreMsg::GetService {
+            id: orphan_stop,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            orphan_rec.ending.as_ref().map(|e| e.end),
+            Some(ServiceEnd::Stopped)
+        );
+
+        state.supervisor.stop(None);
+        sup_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn end_lost_awaits_verified_process_group_cleanup_before_committing_lost() {
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let (state, sup_handle) = test_service_state(dir.path()).await;
+
+        let ready_file = dir.path().join("ready");
+        let got_term = dir.path().join("got_term");
+        let release_file = dir.path().join("release");
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'echo term > \"$2\"; while [ ! -f \"$3\" ]; do sleep 0.02; done; exit 0' TERM; echo ready > \"$1\"; while :; do sleep 0.05; done",
+                "sh",
+            ])
+            .arg(&ready_file)
+            .arg(&got_term)
+            .arg(&release_file)
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !ready_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let child_pid = i32::try_from(child.id().unwrap()).unwrap();
+        let identity =
+            crate::cleanup::process_identity(nix::unistd::Pid::from_raw(child_pid)).unwrap();
+
+        let id = ServiceId::new();
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(owned_service(dir.path(), id, "graceful-exit")),
+            reply,
+        })
+        .await
+        .unwrap();
+        crate::store::Store::open(&state.home.db_path())
+            .unwrap()
+            .set_service_started(id, Some(identity), true, Utc::now())
+            .unwrap();
+        let record = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let state_for_cleanup = state.clone();
+        let cleanup_task =
+            tokio::spawn(async move { super::end_lost(&state_for_cleanup, &record).await });
+
+        // wait until cleanup sends SIGTERM to the child's process group
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !got_term.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // while the child process group is still alive, the service row MUST remain live
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mid_cleanup = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            mid_cleanup.is_live(),
+            "EndService must not commit before process-group cleanup finishes"
+        );
+
+        // release the child and reap it so its process group disappears
+        std::fs::write(&release_file, b"go").unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ended = tokio::time::timeout(Duration::from_secs(3), cleanup_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ended);
+        let final_rec = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            final_rec.ending.as_ref().map(|e| e.end),
+            Some(ServiceEnd::Lost)
+        );
+
+        state.supervisor.stop(None);
+        sup_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn end_lost_abort_mid_cleanup_keeps_row_live_and_skips_mismatched_identity() {
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let (state, sup_handle) = test_service_state(dir.path()).await;
+
+        // part 1: aborting end_lost mid-cleanup leaves row live for retry on restart
+        let ready_file = dir.path().join("ready2");
+        let got_term = dir.path().join("got_term2");
+        let release_file = dir.path().join("release2");
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'echo term > \"$2\"; while [ ! -f \"$3\" ]; do sleep 0.02; done; exit 0' TERM; echo ready > \"$1\"; while :; do sleep 0.05; done",
+                "sh",
+            ])
+            .arg(&ready_file)
+            .arg(&got_term)
+            .arg(&release_file)
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !ready_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let child_pid = i32::try_from(child.id().unwrap()).unwrap();
+        let identity =
+            crate::cleanup::process_identity(nix::unistd::Pid::from_raw(child_pid)).unwrap();
+
+        let id = ServiceId::new();
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(owned_service(dir.path(), id, "abort-mid-cleanup")),
+            reply,
+        })
+        .await
+        .unwrap();
+        crate::store::Store::open(&state.home.db_path())
+            .unwrap()
+            .set_service_started(id, Some(identity), true, Utc::now())
+            .unwrap();
+        let record = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let state_clone = state.clone();
+        let rec_clone = record.clone();
+        let first_attempt =
+            tokio::spawn(async move { super::end_lost(&state_clone, &rec_clone).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !got_term.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // simulate daemon crash mid-cleanup
+        first_attempt.abort();
+        let _ = first_attempt.await;
+
+        let after_crash = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            after_crash.is_live(),
+            "aborted cleanup must keep row live so next startup retries"
+        );
+
+        // release child and run recovery retry
+        std::fs::write(&release_file, b"go").unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(super::end_lost(&state, &after_crash).await);
+        let settled = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.ending.as_ref().map(|e| e.end),
+            Some(ServiceEnd::Lost)
+        );
+
+        // part 2: mismatched ProcessStartTime must NOT signal the unrelated process group
+        let mut unrelated = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let unrelated_pid = i32::try_from(unrelated.id().unwrap()).unwrap();
+        let real_identity =
+            crate::cleanup::process_identity(nix::unistd::Pid::from_raw(unrelated_pid)).unwrap();
+        let wrong_identity = crate::cleanup::ProcessIdentity {
+            pid: real_identity.pid,
+            start: crate::cleanup::ProcessStartTime::from_raw(
+                real_identity.start.as_raw().wrapping_add(1),
+            ),
+        };
+        let reused_id = ServiceId::new();
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(owned_service(dir.path(), reused_id, "reused-pid")),
+            reply,
+        })
+        .await
+        .unwrap();
+        crate::store::Store::open(&state.home.db_path())
+            .unwrap()
+            .set_service_started(reused_id, Some(wrong_identity), true, Utc::now())
+            .unwrap();
+        let reused_record = call(&state.store, |reply| StoreMsg::GetService {
+            id: reused_id,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(super::end_lost(&state, &reused_record).await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "mismatched ProcessIdentity must not signal unrelated process group"
+        );
+        let _ = unrelated.kill().await;
+        let _ = unrelated.wait().await;
+
+        state.supervisor.stop(None);
+        sup_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_end_lost_serializes_cleanup_while_grandchild_survives_leader_exit() {
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let (state, sup_handle) = test_service_state(dir.path()).await;
+
+        // leader spawns a grandchild in the same process group that traps SIGTERM
+        // until release_file appears; leader exits immediately on SIGTERM
+        let ready_file = dir.path().join("group_ready");
+        let got_term = dir.path().join("grandchild_term");
+        let release_file = dir.path().join("grandchild_release");
+        let mut leader = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "sh -c 'trap \"echo term > $1; while [ ! -f $2 ]; do sleep 0.02; done; exit 0\" TERM; echo ready > $0; while :; do sleep 0.05; done' \"$1\" \"$2\" \"$3\" & trap 'exit 0' TERM; while :; do sleep 0.05; done",
+                "sh",
+            ])
+            .arg(&ready_file)
+            .arg(&got_term)
+            .arg(&release_file)
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !ready_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let leader_pid = i32::try_from(leader.id().unwrap()).unwrap();
+        let identity =
+            crate::cleanup::process_identity(nix::unistd::Pid::from_raw(leader_pid)).unwrap();
+
+        let id = ServiceId::new();
+        call(&state.store, |reply| StoreMsg::InsertService {
+            service: Box::new(owned_service(dir.path(), id, "grandchild-holder")),
+            reply,
+        })
+        .await
+        .unwrap();
+        crate::store::Store::open(&state.home.db_path())
+            .unwrap()
+            .set_service_started(id, Some(identity), true, Utc::now())
+            .unwrap();
+        let record = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let s1 = state.clone();
+        let r1 = record.clone();
+        let first = tokio::spawn(async move { super::end_lost(&s1, &r1).await });
+
+        // wait for the leader to exit on SIGTERM while the grandchild stays alive
+        let _ = tokio::time::timeout(Duration::from_secs(3), leader.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !got_term.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // leader is now gone, grandchild still lives: a concurrent end_lost (e.g.
+        // standing reconcile racing liveness_pass) must NOT bypass cleanup and end the row
+        assert!(
+            !super::end_lost(&state, &record).await,
+            "concurrent end_lost must defer while first cleanup holds runner.lock"
+        );
+        let still_live = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            still_live.is_live(),
+            "service row must remain live until grandchild exits"
+        );
+
+        // release grandchild; first cleanup finishes and commits Lost
+        std::fs::write(&release_file, b"go").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), first)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let settled = call(&state.store, |reply| StoreMsg::GetService { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.ending.as_ref().map(|e| e.end),
+            Some(ServiceEnd::Lost)
+        );
+
+        state.supervisor.stop(None);
         sup_handle.await.unwrap();
     }
 }

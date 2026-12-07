@@ -106,11 +106,10 @@ async fn pass(
             continue;
         };
         had_standing = true;
-        // this loop records the worker in the pass that saves the row, so a
-        // row without one was left by a daemon that died between the two. Its
-        // worker may still run: while it holds its lock the row stays live,
-        // and a stop still reaches it through the stop request it polls
-        if record.worker_pid.is_none() && !worker_alive(state, record.service.id) {
+        // a standing run whose worker lock is free has no live worker or
+        // in-flight start; clean up its process group and end it before
+        // reconcile considers starting a replacement
+        if !worker_alive(state, record.service.id) {
             end_lost(state, record).await;
             continue;
         }
@@ -217,16 +216,22 @@ async fn start(state: &AppState, declared: &Declared) -> Result<(), AppError> {
         }),
     };
     let id = service.id;
+    // hold runner.lock before inserting the row so liveness checks never
+    // mistake an in-flight start or pre-spawn failure for a lost worker
+    let lock = worker::acquire_lock(&state.home, id)?;
     call(&state.store, |reply| StoreMsg::InsertService {
         service: Box::new(service),
         reply,
     })
     .await?;
     if let Err(message) = program {
-        return not_started(state, id, message).await;
+        let result = not_started(state, id, message).await;
+        drop(lock);
+        return result;
     }
-    match worker::spawn(&state.home, id, &declared.env) {
+    match worker::spawn_with_lock(&state.home, id, &declared.env, &lock) {
         Ok(pid) => {
+            drop(lock);
             let pid = i32::try_from(pid).map_err(|_| AppError::Internal {
                 message: format!("service worker pid {pid} is out of range"),
             })?;
@@ -239,7 +244,12 @@ async fn start(state: &AppState, declared: &Declared) -> Result<(), AppError> {
             info!(name = %declared.name, %id, "Started a standing service");
             Ok(())
         }
-        Err(error) => not_started(state, id, format!("could not start its worker: {error}")).await,
+        Err(error) => {
+            let result =
+                not_started(state, id, format!("could not start its worker: {error}")).await;
+            drop(lock);
+            result
+        }
     }
 }
 

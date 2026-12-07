@@ -13,18 +13,26 @@ use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::task::AbortHandle;
 
 use crate::cleanup;
+use crate::container::lifecycle::{OBSERVED_EXIT_FILE, read_observed_exit};
 use crate::daemon::actors::{StoreMsg, call};
 use crate::domain::{
-    AgentKind, ExitReason, ProcessStatus, TaskExitEvidence, TaskId, TaskRow, TaskState, Workload,
+    AgentKind, ContainerExitEvidence, ExitReason, ProcessGroupExitEvidence, ProcessStatus,
+    TaskExitEvidence, TaskId, TaskRow, TaskState, Workload,
 };
 use crate::error::AppError;
 use crate::home::{self, Home, LockMode};
-use crate::runner;
-use crate::store::{self, CancelResult};
+use crate::runner::{self, SignalWorkerOutcome};
+use crate::store::{CancelResult, ExitJson};
 use crate::usage;
 
 /// Retry interval when an attention event cannot be committed
 const ATTENTION_RETRY: Duration = Duration::from_secs(30);
+
+/// Initial retry delay when terminal settlement fails transiently after lock release
+const SETTLEMENT_RETRY_INITIAL: Duration = Duration::from_millis(250);
+
+/// Upper bound on exponential backoff between settlement retries
+const SETTLEMENT_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Adopting workers that may stop in a row before they reach a container
 ///
@@ -63,12 +71,74 @@ enum AttentionPhase {
     Done,
 }
 
+/// Bounded exponential backoff for retrying settlement after transient failures
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettlementBackoff {
+    attempts: u32,
+}
+
+impl SettlementBackoff {
+    const fn new() -> Self {
+        Self { attempts: 0 }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let shift = self.attempts.min(10);
+        self.attempts = self.attempts.saturating_add(1);
+        let factor = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        SETTLEMENT_RETRY_INITIAL
+            .saturating_mul(factor)
+            .min(SETTLEMENT_RETRY_MAX)
+    }
+}
+
+/// Observation phase for a task's worker lock and terminal settlement
+enum LockPhase {
+    /// Watching a live worker via child exit, pidfd/kqueue, or detached flock thread
+    Watching { watcher: Option<AbortHandle> },
+    /// Waiting to retry settlement after a transient store or watcher error
+    Retrying {
+        backoff: SettlementBackoff,
+        timer: AbortHandle,
+    },
+    /// Settled or actively processing a lock release
+    Idle,
+}
+
+impl LockPhase {
+    fn abort(&mut self) {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Watching {
+                watcher: Some(handle),
+            }
+            | Self::Retrying { timer: handle, .. } => handle.abort(),
+            Self::Watching { watcher: None } | Self::Idle => {}
+        }
+    }
+
+    fn take_backoff_and_abort(&mut self) -> SettlementBackoff {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Retrying { backoff, timer } => {
+                timer.abort();
+                backoff
+            }
+            Self::Watching { watcher } => {
+                if let Some(handle) = watcher {
+                    handle.abort();
+                }
+                SettlementBackoff::new()
+            }
+            Self::Idle => SettlementBackoff::new(),
+        }
+    }
+}
+
 /// Runtime state of one watch actor
 pub struct TaskWatch {
     id: TaskId,
     attention: AttentionPhase,
     attention_timer: Option<AbortHandle>,
-    lock_watcher: Option<AbortHandle>,
+    lock_phase: LockPhase,
 }
 
 impl TaskWatch {
@@ -83,22 +153,16 @@ impl TaskWatch {
         }
     }
 
-    fn replace_lock_watcher(&mut self, watcher: Option<AbortHandle>) {
-        self.cancel_lock_watcher();
-        self.lock_watcher = watcher;
-    }
-
-    fn cancel_lock_watcher(&mut self) {
-        if let Some(watcher) = self.lock_watcher.take() {
-            watcher.abort();
-        }
+    fn set_lock_phase(&mut self, phase: LockPhase) {
+        self.lock_phase.abort();
+        self.lock_phase = phase;
     }
 }
 
 impl Drop for TaskWatch {
     fn drop(&mut self) {
         self.cancel_attention_timer();
-        self.cancel_lock_watcher();
+        self.lock_phase.abort();
     }
 }
 
@@ -129,7 +193,9 @@ impl Actor for TaskActor {
             id,
             attention,
             attention_timer,
-            lock_watcher,
+            lock_phase: LockPhase::Watching {
+                watcher: lock_watcher,
+            },
         })
     }
 
@@ -141,21 +207,35 @@ impl Actor for TaskActor {
     ) -> Result<(), ActorProcessingErr> {
         match message {
             TaskMsg::LockReleased => {
-                state.cancel_lock_watcher();
+                let mut backoff = state.lock_phase.take_backoff_and_abort();
                 match apply_after_lock(self, state.id).await {
                     Ok(AfterLock::Settled) => myself.stop(None),
                     Ok(AfterLock::WorkerRunning(pid)) => {
                         match watch_worker(&myself, &self.home, state.id, pid) {
-                            Ok(watcher) => state.replace_lock_watcher(watcher),
+                            Ok(watcher) => {
+                                state.set_lock_phase(LockPhase::Watching { watcher });
+                            }
                             Err(err) => {
-                                tracing::warn!(id = %state.id, "watch adopting worker: {err}");
-                                myself.stop(None);
+                                let delay = backoff.next_delay();
+                                tracing::warn!(
+                                    id = %state.id,
+                                    retry_ms = delay.as_millis(),
+                                    "watch adopting worker, retrying: {err}"
+                                );
+                                let timer = schedule_settlement_retry(&myself, delay);
+                                state.set_lock_phase(LockPhase::Retrying { backoff, timer });
                             }
                         }
                     }
                     Err(err) => {
-                        tracing::warn!(id = %state.id, "apply after lock: {err}");
-                        myself.stop(None);
+                        let delay = backoff.next_delay();
+                        tracing::warn!(
+                            id = %state.id,
+                            retry_ms = delay.as_millis(),
+                            "apply after lock failed, retrying: {err}"
+                        );
+                        let timer = schedule_settlement_retry(&myself, delay);
+                        state.set_lock_phase(LockPhase::Retrying { backoff, timer });
                     }
                 }
             }
@@ -529,6 +609,12 @@ fn schedule_attention_retry(myself: &ActorRef<TaskMsg>) -> AbortHandle {
         .abort_handle()
 }
 
+fn schedule_settlement_retry(myself: &ActorRef<TaskMsg>, delay: Duration) -> AbortHandle {
+    myself
+        .send_after(delay, || TaskMsg::LockReleased)
+        .abort_handle()
+}
+
 /// Outcome of starting one attention attempt
 enum AttentionStep {
     /// The task has not started or output resumed, so another check is armed
@@ -613,6 +699,73 @@ enum AfterLock {
     WorkerRunning(Option<i32>),
 }
 
+/// Parsed state of a task's `exit.json` during post-lock settlement
+enum ExitJsonState {
+    /// Valid exit record written by the worker
+    Present(ExitJson),
+    /// No `exit.json` exists on disk
+    Missing,
+    /// `exit.json` exists on disk but could not be parsed (corrupt, truncated, or non-UTF-8)
+    Corrupt(String),
+}
+
+fn read_exit_json_for_recovery(path: &Path) -> Result<ExitJsonState, io::Error> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<ExitJson>(&bytes) {
+            Ok(exit) => Ok(ExitJsonState::Present(exit)),
+            Err(err) => Ok(ExitJsonState::Corrupt(err.to_string())),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ExitJsonState::Missing),
+        Err(err) => Err(err),
+    }
+}
+
+/// Validate that a parsed `exit.json` satisfies the store's exit-evidence and
+/// transition invariants so a semantically corrupt file never loops forever
+fn validate_exit_json_for_row(row: &TaskRow, exit: &ExitJson) -> Result<(), String> {
+    let from = row.status();
+    let to = ProcessStatus::from(&exit.reason);
+    crate::domain::check_status_transition(from, to).map_err(|err| err.to_string())?;
+    let evidence = exit.evidence();
+    if evidence.process_group == ProcessGroupExitEvidence::ConfirmedExited
+        && from != ProcessStatus::Running
+    {
+        return Err("confirmed process-group exit requires a running task worker".into());
+    }
+    if evidence.process_group == ProcessGroupExitEvidence::NoChildSpawned
+        && from != ProcessStatus::Queued
+        && !matches!(exit.reason, ExitReason::SpawnFailed { .. })
+    {
+        return Err("no-child evidence after start requires a spawn failure".into());
+    }
+    if evidence.container != ContainerExitEvidence::Unconfirmed
+        && !matches!(row.workload, Workload::Container(_))
+    {
+        return Err("container evidence requires a container task".into());
+    }
+    match &evidence.container {
+        ContainerExitEvidence::Unconfirmed => Ok(()),
+        _ if from != ProcessStatus::Running => {
+            Err("container evidence requires a running task worker".into())
+        }
+        ContainerExitEvidence::NeverStarted
+            if !matches!(
+                exit.reason,
+                ExitReason::SpawnFailed { .. } | ExitReason::Cancelled
+            ) =>
+        {
+            Err("never-started container evidence requires a spawn failure or a cancel".into())
+        }
+        ContainerExitEvidence::Confirmed { exit_code, .. }
+            if !matches!(exit.reason, ExitReason::Cancelled)
+                && exit.reason != (ExitReason::Exit { code: *exit_code }) =>
+        {
+            Err("confirmed container evidence must match the task exit code".into())
+        }
+        ContainerExitEvidence::NeverStarted | ContainerExitEvidence::Confirmed { .. } => Ok(()),
+    }
+}
+
 async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, AppError> {
     let Some(row) = call(&actor.store, |reply| StoreMsg::GetTask { id, reply }).await? else {
         return Ok(AfterLock::Settled);
@@ -622,19 +775,103 @@ async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, Ap
         return Ok(AfterLock::Settled);
     }
     let paths = actor.home.task_paths(id);
-    match store::read_exit_json(&paths.exit_json)? {
-        Some(exit) => {
-            apply_exit(actor, row, &exit.reason, exit.evidence()).await?;
+    // hold the runner lock across settlement (or pass it into adoption) so a
+    // concurrent launch retry cannot acquire the lock while we commit Lost/Exit
+    let held_lock = if matches!(paths.runner_lock.try_exists(), Ok(true)) {
+        match home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking) {
+            Ok(lock) => Some(lock),
+            Err(AppError::LockHeld { .. }) => return Ok(AfterLock::WorkerRunning(row.pid())),
+            Err(err) => return Err(err),
         }
-        None if matches!(row.workload, Workload::Container(_))
-            && matches!(row.state, TaskState::Running { .. }) =>
+    } else {
+        None
+    };
+    match read_exit_json_for_recovery(&paths.exit_json)? {
+        ExitJsonState::Present(exit) => {
+            let mut validation = validate_exit_json_for_row(&row, &exit);
+            if validation.is_ok()
+                && let ContainerExitEvidence::Confirmed { container_id, .. } =
+                    &exit.container_exit_evidence
+            {
+                let saved_id = call(&actor.store, |reply| StoreMsg::TaskContainer { id, reply })
+                    .await?
+                    .and_then(|record| record.container_id);
+                if let Some(saved_id) = saved_id
+                    && saved_id != *container_id
+                {
+                    validation = Err(format!(
+                        "confirmed container evidence {container_id} does not match saved container {saved_id}"
+                    ));
+                }
+            }
+            match validation {
+                Ok(()) => {
+                    apply_exit(actor, row, &exit.reason, exit.evidence()).await?;
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        %id,
+                        path = %paths.exit_json.display(),
+                        "inconsistent exit.json, falling back to recovery: {reason}"
+                    );
+                    return settle_corrupt_exit_json(actor, row, held_lock).await;
+                }
+            }
+        }
+        ExitJsonState::Missing
+            if matches!(row.workload, Workload::Container(_))
+                && matches!(row.state, TaskState::Running { .. }) =>
         {
-            return adopt_container(actor, row).await;
+            return adopt_container(actor, row, held_lock).await;
         }
-        None => {
+        ExitJsonState::Missing => {
             apply_lost(actor, row).await?;
         }
+        ExitJsonState::Corrupt(err) => {
+            tracing::warn!(
+                %id,
+                path = %paths.exit_json.display(),
+                "corrupt exit.json, falling back to recovery: {err}"
+            );
+            return settle_corrupt_exit_json(actor, row, held_lock).await;
+        }
     };
+    drop(held_lock);
+    Ok(AfterLock::Settled)
+}
+
+async fn settle_corrupt_exit_json(
+    actor: &TaskActor,
+    row: TaskRow,
+    held_lock: Option<std::fs::File>,
+) -> Result<AfterLock, AppError> {
+    let paths = actor.home.task_paths(row.id);
+    if matches!(row.workload, Workload::Container(_))
+        && matches!(row.state, TaskState::Running { .. })
+    {
+        if apply_observed_container_exit(actor, &row).await? {
+            drop(held_lock);
+            return Ok(AfterLock::Settled);
+        }
+        // no valid observed exit record exists; remove the corrupt exit.json and
+        // adopt the container so a still-running container is not stranded in Docker.
+        // If removal fails (e.g. read-only dir), fall back to Lost instead of looping.
+        if let Err(err) = std::fs::remove_file(&paths.exit_json)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                id = %row.id,
+                path = %paths.exit_json.display(),
+                "cannot remove corrupt exit.json, marking task lost: {err}"
+            );
+            apply_lost(actor, row).await?;
+            drop(held_lock);
+            return Ok(AfterLock::Settled);
+        }
+        return adopt_container(actor, row, held_lock).await;
+    }
+    apply_lost(actor, row).await?;
+    drop(held_lock);
     Ok(AfterLock::Settled)
 }
 
@@ -643,8 +880,12 @@ async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, Ap
 /// The container runs under dockerd, so the task stays running while it runs.
 /// The new worker finds the container by its saved ID, ID file, or name, and
 /// finishes the witness. A streak of workers that never reach the container
-/// ends with the task lost
-async fn adopt_container(actor: &TaskActor, row: TaskRow) -> Result<AfterLock, AppError> {
+/// ends with the task lost (unless an observed container exit was already persisted)
+async fn adopt_container(
+    actor: &TaskActor,
+    row: TaskRow,
+    held_lock: Option<std::fs::File>,
+) -> Result<AfterLock, AppError> {
     let id = row.id;
     let claimed = call(&actor.store, |reply| StoreMsg::ClaimContainerAdoption {
         id,
@@ -654,30 +895,95 @@ async fn adopt_container(actor: &TaskActor, row: TaskRow) -> Result<AfterLock, A
     .await?;
     if !claimed {
         tracing::warn!(%id, "container workers stopped {CONTAINER_ADOPTION_LIMIT} times in a row before they reached the container");
-        apply_lost(actor, row).await?;
+        apply_observed_container_exit_or_lost(actor, row).await?;
+        drop(held_lock);
         return Ok(AfterLock::Settled);
     }
     let paths = actor.home.task_paths(id);
-    let lock = match home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking) {
-        Ok(lock) => lock,
-        // another worker took the lock first, so watch that worker
-        Err(AppError::LockHeld { .. }) => return Ok(AfterLock::WorkerRunning(None)),
-        Err(err) => return Err(err),
+    let lock = match held_lock {
+        Some(lock) => lock,
+        None => match home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking) {
+            Ok(lock) => lock,
+            // another worker took the lock first, so watch that worker
+            Err(AppError::LockHeld { .. }) => return Ok(AfterLock::WorkerRunning(None)),
+            Err(err) => return Err(err),
+        },
     };
     let pid = match runner::spawn_task_run(&actor.home, id, lock) {
         Ok(pid) => pid,
         Err(err) => {
             tracing::warn!(%id, "spawn container adoption worker: {err}");
-            apply_lost(actor, row).await?;
+            apply_observed_container_exit_or_lost(actor, row).await?;
             return Ok(AfterLock::Settled);
         }
     };
     tracing::info!(%id, pid, "worker stopped; adopting the running container");
     let pid_i32 = i32::try_from(pid).ok();
-    if let Some(pid) = pid_i32 {
-        call(&actor.store, |reply| StoreMsg::SetPid { id, pid, reply }).await?;
+    if let Some(pid) = pid_i32
+        && let Err(err) = call(&actor.store, |reply| StoreMsg::SetPid { id, pid, reply }).await
+    {
+        // the worker is already running and writes its own pid on start, so keep watching it
+        tracing::warn!(%id, pid, "record adopting worker pid: {err}");
     }
     Ok(AfterLock::WorkerRunning(pid_i32))
+}
+
+/// Apply a verified persisted observed container exit if present and consistent
+/// with the saved container ID, returning `true` when it settled the task
+async fn apply_observed_container_exit(actor: &TaskActor, row: &TaskRow) -> Result<bool, AppError> {
+    let observed_path = actor.home.task_paths(row.id).dir.join(OBSERVED_EXIT_FILE);
+    let observed = match read_observed_exit(&observed_path) {
+        Ok(Some(observed)) => observed,
+        Ok(None) => return Ok(false),
+        Err(err) => {
+            tracing::warn!(
+                id = %row.id,
+                path = %observed_path.display(),
+                "read observed container exit: {err}"
+            );
+            return Ok(false);
+        }
+    };
+    let saved_id = call(&actor.store, |reply| StoreMsg::TaskContainer {
+        id: row.id,
+        reply,
+    })
+    .await?
+    .and_then(|record| record.container_id);
+    if let Some(saved_id) = saved_id
+        && saved_id != observed.container_id
+    {
+        tracing::warn!(
+            id = %row.id,
+            saved = %saved_id,
+            observed = %observed.container_id,
+            "observed container exit ID does not match saved container ID; ignoring"
+        );
+        return Ok(false);
+    }
+    apply_exit(
+        actor,
+        row.clone(),
+        &observed.reason,
+        TaskExitEvidence {
+            process_group: ProcessGroupExitEvidence::Unconfirmed,
+            container: ContainerExitEvidence::Unconfirmed,
+        },
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Preserve a persisted observed container exit when adoption cannot continue,
+/// falling back to `Lost` only when no valid exit was observed
+async fn apply_observed_container_exit_or_lost(
+    actor: &TaskActor,
+    row: TaskRow,
+) -> Result<TaskRow, AppError> {
+    if apply_observed_container_exit(actor, &row).await? {
+        return require_task(&actor.store, row.id).await;
+    }
+    apply_lost(actor, row).await
 }
 
 /// The worker released the lock without writing `exit.json`
@@ -794,21 +1100,24 @@ pub(crate) async fn cancel_task(
     Ok(result)
 }
 
-/// SIGTERM the worker of a stop the store just committed, when it still runs
+/// SIGTERM the worker of a stop the store just committed, only after verifying
+/// the recorded PID still belongs to this task's `task-run` worker
 pub(crate) fn signal_stop(id: TaskId, result: &CancelResult) {
-    match result {
-        CancelResult::AlreadyTerminal(_) => {}
-        CancelResult::CancelledQueued(_) => {}
-        // signal the worker pid, not `-pid`: `task-run` forwards to the child's own process group
-        CancelResult::SignalWorker(row) => {
-            if let Some(pid) = row.pid()
-                && let Err(err) = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGTERM,
-                )
-            {
-                tracing::warn!(%id, pid, "SIGTERM worker: {err}");
-            }
+    // signal the worker pid, not `-pid`: `task-run` forwards to the child's own process group
+    match result.signal_worker() {
+        SignalWorkerOutcome::NotRunning
+        | SignalWorkerOutcome::MissingPid
+        | SignalWorkerOutcome::Signalled(_)
+        | SignalWorkerOutcome::AlreadyExited(_) => {}
+        SignalWorkerOutcome::IdentityMismatch(pid) => {
+            tracing::warn!(
+                %id,
+                pid = pid.as_raw(),
+                "skipped SIGTERM: pid is not this task's worker; durable cancel marker remains"
+            );
+        }
+        SignalWorkerOutcome::SignalFailed { pid, error } => {
+            tracing::warn!(%id, pid = pid.as_raw(), "SIGTERM worker: {error}");
         }
     }
 }
@@ -956,7 +1265,7 @@ mod tests {
             id: TaskId::new(),
             attention: AttentionPhase::Armed,
             attention_timer: Some(timer),
-            lock_watcher: None,
+            lock_phase: super::LockPhase::Idle,
         };
         drop(watch);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1232,6 +1541,474 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(settled_flock.status(), ProcessStatus::Lost);
+
+        store.stop(None);
+        let _ = store_handle.await;
+    }
+
+    #[test]
+    fn settlement_backoff_grows_exponentially_and_caps_at_max() {
+        let mut backoff = super::SettlementBackoff::new();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(250));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(500));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(2));
+        for _ in 0..20 {
+            let delay = backoff.next_delay();
+            assert!(delay <= super::SETTLEMENT_RETRY_MAX);
+        }
+        assert_eq!(backoff.next_delay(), super::SETTLEMENT_RETRY_MAX);
+    }
+
+    #[tokio::test]
+    async fn lock_released_retries_transient_store_failure_until_settled() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FlakyStoreActor {
+            real: ractor::ActorRef<StoreMsg>,
+            fail_get_calls: Arc<AtomicUsize>,
+            get_attempts: Arc<AtomicUsize>,
+        }
+
+        impl ractor::Actor for FlakyStoreActor {
+            type Msg = StoreMsg;
+            type State = ();
+            type Arguments = ();
+
+            async fn pre_start(
+                &self,
+                _myself: ractor::ActorRef<Self::Msg>,
+                (): Self::Arguments,
+            ) -> Result<Self::State, ractor::ActorProcessingErr> {
+                Ok(())
+            }
+
+            async fn handle(
+                &self,
+                _myself: ractor::ActorRef<Self::Msg>,
+                message: Self::Msg,
+                _state: &mut Self::State,
+            ) -> Result<(), ractor::ActorProcessingErr> {
+                match message {
+                    StoreMsg::GetTask { id, reply } => {
+                        let attempt = self.get_attempts.fetch_add(1, Ordering::SeqCst);
+                        // attempt 0 is TaskActor::pre_start; fail attempts 1 and 2 transiently
+                        if attempt > 0
+                            && self
+                                .fail_get_calls
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                                    n.checked_sub(1)
+                                })
+                                .is_ok()
+                        {
+                            let _ = reply.send(Err(crate::error::AppError::DaemonBusy));
+                            return Ok(());
+                        }
+                        let _ = self.real.cast(StoreMsg::GetTask { id, reply });
+                    }
+                    other => {
+                        let _ = self.real.cast(other);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let (real_store, real_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
+            .await
+            .unwrap();
+        let fail_get_calls = Arc::new(AtomicUsize::new(2));
+        let get_attempts = Arc::new(AtomicUsize::new(0));
+        let (flaky_store, flaky_handle) = ractor::Actor::spawn(
+            None,
+            FlakyStoreActor {
+                real: real_store.clone(),
+                fail_get_calls: Arc::clone(&fail_get_calls),
+                get_attempts: Arc::clone(&get_attempts),
+            },
+            (),
+        )
+        .await
+        .unwrap();
+
+        let id = TaskId::new();
+        home.prepare_task(id).unwrap();
+        let mut row = new_queued_task(NewTask {
+            id,
+            name: crate::domain::TaskName::parse("retry transient store").unwrap(),
+            thread: "01a0ab97-a7aa-7463-a5b0-8d500e40e431".parse().unwrap(),
+            workload: Workload::Task(crate::domain::TaskWorkload {
+                command: crate::invocation::CommandLine::try_from_argv(vec!["/bin/true".into()])
+                    .unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            binary: Path::new("/bin/true").to_path_buf(),
+        });
+        row.state = crate::domain::TaskState::Running { pid: None };
+        crate::store::Store::open(&home.db_path())
+            .unwrap()
+            .insert_task(&row)
+            .unwrap();
+
+        // lock is free, so TaskActor immediately fires LockReleased, hits two
+        // DaemonBusy failures, retries with backoff, and settles the task Lost
+        let (_actor, handle) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: flaky_store.clone(),
+            },
+            id,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("TaskActor must retry transient errors until settled")
+            .unwrap();
+        assert_eq!(fail_get_calls.load(Ordering::SeqCst), 0);
+        assert!(get_attempts.load(Ordering::SeqCst) >= 4);
+        let settled = call(&real_store, |reply| StoreMsg::GetTask { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.status(), ProcessStatus::Lost);
+
+        flaky_store.stop(None);
+        let _ = flaky_handle.await;
+        real_store.stop(None);
+        let _ = real_handle.await;
+    }
+
+    #[tokio::test]
+    async fn corrupt_exit_json_marks_task_lost_without_looping() {
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
+            .await
+            .unwrap();
+
+        let id = TaskId::new();
+        let paths = home.prepare_task(id).unwrap();
+        // truncated/corrupt JSON must not stall or abandon recovery
+        std::fs::write(&paths.exit_json, "{ \"reason\": \"exit\"").unwrap();
+
+        let mut row = new_queued_task(NewTask {
+            id,
+            name: crate::domain::TaskName::parse("corrupt exit json").unwrap(),
+            thread: "01a0ab97-a7aa-7463-a5b0-8d500e40e431".parse().unwrap(),
+            workload: Workload::Task(crate::domain::TaskWorkload {
+                command: crate::invocation::CommandLine::try_from_argv(vec!["/bin/true".into()])
+                    .unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            binary: Path::new("/bin/true").to_path_buf(),
+        });
+        row.state = crate::domain::TaskState::Running { pid: None };
+        crate::store::Store::open(&home.db_path())
+            .unwrap()
+            .insert_task(&row)
+            .unwrap();
+
+        let (_actor, handle) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            id,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("corrupt exit.json must settle promptly")
+            .unwrap();
+        let settled = call(&store, |reply| StoreMsg::GetTask { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.status(), ProcessStatus::Lost);
+
+        store.stop(None);
+        let _ = store_handle.await;
+    }
+
+    #[tokio::test]
+    async fn container_adoption_exhaustion_preserves_persisted_observed_exit() {
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
+            .await
+            .unwrap();
+
+        let id = TaskId::new();
+        let paths = home.prepare_task(id).unwrap();
+        let workload = crate::container::ContainerWorkload::from_value(&serde_json::json!({
+            "image": format!("sha256:{}", "0".repeat(64)),
+            "memory": "1g"
+        }))
+        .unwrap();
+        let mut row = new_queued_task(NewTask {
+            id,
+            name: crate::domain::TaskName::parse("container observed fallback").unwrap(),
+            thread: "01a0ab97-a7aa-7463-a5b0-8d500e40e431".parse().unwrap(),
+            workload: Workload::Container(Box::new(workload)),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            binary: Path::new("/usr/bin/docker").to_path_buf(),
+        });
+        row.state = crate::domain::TaskState::Running { pid: None };
+        let direct_store = crate::store::Store::open(&home.db_path()).unwrap();
+        direct_store.insert_task(&row).unwrap();
+        for _ in 0..super::CONTAINER_ADOPTION_LIMIT {
+            assert!(
+                direct_store
+                    .claim_task_container_adoption(id, super::CONTAINER_ADOPTION_LIMIT)
+                    .unwrap()
+            );
+        }
+        let cid = crate::domain::ContainerId::parse(&"ab".repeat(32)).unwrap();
+        crate::container::lifecycle::write_observed_exit(
+            &paths.dir.join(super::OBSERVED_EXIT_FILE),
+            &crate::container::lifecycle::ObservedContainerExit {
+                container_id: cid,
+                exit_code: 0,
+                reason: crate::domain::ExitReason::Exit { code: 0 },
+            },
+        )
+        .unwrap();
+
+        let (_actor, handle) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            id,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        let settled = call(&store, |reply| StoreMsg::GetTask { id, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.status(), ProcessStatus::Succeeded);
+
+        store.stop(None);
+        let _ = store_handle.await;
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_and_conflicting_exit_json_settle_without_looping_and_preserve_container_exit()
+     {
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
+            .await
+            .unwrap();
+        let direct_store = crate::store::Store::open(&home.db_path()).unwrap();
+
+        // case 1: invalid UTF-8 bytes in exit.json settle Lost promptly
+        let utf8_id = TaskId::new();
+        let utf8_paths = home.prepare_task(utf8_id).unwrap();
+        std::fs::write(&utf8_paths.exit_json, [0xff, 0xfe, 0xfd]).unwrap();
+        let mut utf8_row = new_queued_task(NewTask {
+            id: utf8_id,
+            name: crate::domain::TaskName::parse("bad utf8 exit").unwrap(),
+            thread: "01a0ab97-a7aa-7463-a5b0-8d500e40e431".parse().unwrap(),
+            workload: Workload::Task(crate::domain::TaskWorkload {
+                command: crate::invocation::CommandLine::try_from_argv(vec!["/bin/true".into()])
+                    .unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            binary: Path::new("/bin/true").to_path_buf(),
+        });
+        utf8_row.state = crate::domain::TaskState::Running { pid: None };
+        direct_store.insert_task(&utf8_row).unwrap();
+        let (_a1, h1) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            utf8_id,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), h1)
+            .await
+            .expect("invalid UTF-8 exit.json must settle without looping")
+            .unwrap();
+        assert_eq!(
+            direct_store.require_task(utf8_id).unwrap().status(),
+            ProcessStatus::Lost
+        );
+
+        // case 2: valid JSON with conflicting exit evidence settles Lost promptly
+        let conflict_id = TaskId::new();
+        let conflict_paths = home.prepare_task(conflict_id).unwrap();
+        crate::store::write_exit_json(
+            &conflict_paths.exit_json,
+            &crate::domain::ExitReason::Exit { code: 0 },
+            crate::domain::ProcessGroupExitEvidence::NoChildSpawned,
+        )
+        .unwrap();
+        let mut conflict_row = utf8_row.clone();
+        conflict_row.id = conflict_id;
+        direct_store.insert_task(&conflict_row).unwrap();
+        let (_a2, h2) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            conflict_id,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), h2)
+            .await
+            .expect("conflicting exit.json must settle without looping")
+            .unwrap();
+        assert_eq!(
+            direct_store.require_task(conflict_id).unwrap().status(),
+            ProcessStatus::Lost
+        );
+
+        // case 3: truncated exit.json on a container task with valid container-exit.json preserves exit code
+        let container_id = TaskId::new();
+        let container_paths = home.prepare_task(container_id).unwrap();
+        std::fs::write(&container_paths.exit_json, "{ \"reason\":").unwrap();
+        let cid = crate::domain::ContainerId::parse(&"12".repeat(32)).unwrap();
+        crate::container::lifecycle::write_observed_exit(
+            &container_paths.dir.join(super::OBSERVED_EXIT_FILE),
+            &crate::container::lifecycle::ObservedContainerExit {
+                container_id: cid,
+                exit_code: 0,
+                reason: crate::domain::ExitReason::Exit { code: 0 },
+            },
+        )
+        .unwrap();
+        let workload = crate::container::ContainerWorkload::from_value(&serde_json::json!({
+            "image": format!("sha256:{}", "0".repeat(64)),
+            "memory": "1g"
+        }))
+        .unwrap();
+        let mut container_row = new_queued_task(NewTask {
+            id: container_id,
+            name: crate::domain::TaskName::parse("corrupt exit with container record").unwrap(),
+            thread: "01a0ab97-a7aa-7463-a5b0-8d500e40e431".parse().unwrap(),
+            workload: Workload::Container(Box::new(workload)),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            binary: Path::new("/usr/bin/docker").to_path_buf(),
+        });
+        container_row.state = crate::domain::TaskState::Running { pid: None };
+        direct_store.insert_task(&container_row).unwrap();
+        let (_a3, h3) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            container_id,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), h3)
+            .await
+            .expect("corrupt exit.json with container record must settle promptly")
+            .unwrap();
+        assert_eq!(
+            direct_store.require_task(container_id).unwrap().status(),
+            ProcessStatus::Succeeded
+        );
+
+        // case 4: observed container exit with mismatched saved container ID is ignored
+        let mismatch_id = TaskId::new();
+        let mismatch_paths = home.prepare_task(mismatch_id).unwrap();
+        let saved_cid = crate::domain::ContainerId::parse(&"aa".repeat(32)).unwrap();
+        let other_cid = crate::domain::ContainerId::parse(&"bb".repeat(32)).unwrap();
+        crate::container::lifecycle::write_observed_exit(
+            &mismatch_paths.dir.join(super::OBSERVED_EXIT_FILE),
+            &crate::container::lifecycle::ObservedContainerExit {
+                container_id: other_cid,
+                exit_code: 0,
+                reason: crate::domain::ExitReason::Exit { code: 0 },
+            },
+        )
+        .unwrap();
+        let mut mismatch_row = container_row;
+        mismatch_row.id = mismatch_id;
+        direct_store.insert_task(&mismatch_row).unwrap();
+        direct_store
+            .save_task_container_id(mismatch_id, &saved_cid)
+            .unwrap();
+        for _ in 0..super::CONTAINER_ADOPTION_LIMIT {
+            assert!(
+                direct_store
+                    .claim_task_container_adoption(mismatch_id, super::CONTAINER_ADOPTION_LIMIT)
+                    .unwrap()
+            );
+        }
+        let (_a4, h4) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            mismatch_id,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), h4)
+            .await
+            .expect("mismatched observed container exit must settle Lost")
+            .unwrap();
+        assert_eq!(
+            direct_store.require_task(mismatch_id).unwrap().status(),
+            ProcessStatus::Lost
+        );
 
         store.stop(None);
         let _ = store_handle.await;
