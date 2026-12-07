@@ -1271,12 +1271,48 @@ impl T3Client {
             }
         }
 
+        /// Owns a freshly issued session across the `oneshot` handoff so
+        /// dropping it in transit still registers and revokes the session
+        struct IssuedTransfer {
+            issued: Option<IssuedSession>,
+            env: T3Env,
+            caller_env: Option<T3Env>,
+            retired: Arc<StdMutex<HashMap<u64, RetiredSession>>>,
+            shutting_down: Arc<AtomicBool>,
+        }
+
+        impl IssuedTransfer {
+            fn take(mut self) -> Option<IssuedSession> {
+                self.issued.take()
+            }
+        }
+
+        impl Drop for IssuedTransfer {
+            fn drop(&mut self) {
+                let Some(orphaned) = self.issued.take() else {
+                    return;
+                };
+                let entry = RetiredSession::from_issued(orphaned, self.caller_env.as_ref());
+                let id = NEXT_RETIRED_ID.fetch_add(1, Ordering::Relaxed);
+                lock_unpoisoned(&self.retired).insert(id, entry);
+                if !self.shutting_down.load(Ordering::Acquire) {
+                    spawn_retire(
+                        self.env.clone(),
+                        Arc::clone(&self.retired),
+                        Arc::clone(&self.shutting_down),
+                        id,
+                    );
+                }
+            }
+        }
+
         self.in_flight_issues.fetch_add(1, Ordering::AcqRel);
         let counter_guard = IssueCounterGuard(Arc::clone(&self.in_flight_issues));
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel::<Result<IssuedTransfer, IssueError>>();
         let env_for_revoke = self.env.clone();
         let caller_env_for_revoke = caller_env.cloned();
         let retired = Arc::clone(&self.retired);
+        let shutting_down = Arc::clone(&self.shutting_down);
         let ttl_arg = self.session_ttl_arg;
         let ttl = self.session_ttl;
 
@@ -1287,24 +1323,16 @@ impl T3Client {
                 .await;
             match result {
                 Ok(issued) => {
-                    if let Err(Ok(orphaned)) = tx.send(Ok(issued)) {
-                        // caller cancelled before receiving the token; register and revoke it
-                        let entry =
-                            RetiredSession::from_issued(orphaned, caller_env_for_revoke.as_ref());
-                        let id = NEXT_RETIRED_ID.fetch_add(1, Ordering::Relaxed);
-                        lock_unpoisoned(&retired).insert(id, entry.clone());
-                        let _revoke_guard = entry.revoke_lock.lock().await;
-                        if lock_unpoisoned(&retired).contains_key(&id) {
-                            revoke_retired(
-                                &env_for_revoke,
-                                entry.caller_env.as_ref(),
-                                &entry.cli,
-                                &entry.session_id,
-                            )
-                            .await;
-                            lock_unpoisoned(&retired).remove(&id);
-                        }
-                    }
+                    let transfer = IssuedTransfer {
+                        issued: Some(issued),
+                        env: env_for_revoke,
+                        caller_env: caller_env_for_revoke,
+                        retired,
+                        shutting_down,
+                    };
+                    // if the caller dropped `rx` before or after send, `IssuedTransfer::drop`
+                    // registers the orphaned session and spawns revocation automatically
+                    let _ = tx.send(Ok(transfer));
                 }
                 Err(error) => {
                     let _ = tx.send(Err(error));
@@ -1312,9 +1340,13 @@ impl T3Client {
             }
         });
 
-        rx.await
+        let transfer = rx
+            .await
             .map_err(|_| ApiFailure::Unavailable("t3 auth session issue task dropped".into()))?
-            .map_err(ApiFailure::from)
+            .map_err(ApiFailure::from)?;
+        transfer.take().ok_or_else(|| {
+            ApiFailure::Unavailable("t3 auth session issue returned no token".into())
+        })
     }
 
     /// Ensure an authenticated session and live persistent [`WsConnection`]

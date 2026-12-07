@@ -229,12 +229,6 @@ impl WsConnection {
                 });
             }
         }
-        let Some(wait) = remaining_call(deadline) else {
-            return Err(CallError {
-                failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
-                sent: false,
-            });
-        };
         let id = self
             .next_request
             .fetch_add(1, Ordering::Relaxed)
@@ -247,6 +241,12 @@ impl WsConnection {
             "headers": []
         })
         .to_string();
+        if remaining_call(deadline).is_none() {
+            return Err(CallError {
+                failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
+                sent: false,
+            });
+        }
         let state = Arc::new(AtomicU8::new(REQUEST_QUEUED));
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -273,7 +273,7 @@ impl WsConnection {
             state: Arc::clone(&state),
         };
 
-        match time::timeout(wait, reply_rx).await {
+        match time::timeout_at(time::Instant::from_std(deadline), reply_rx).await {
             Ok(Ok(result)) => {
                 cancel_guard.disarm();
                 result
