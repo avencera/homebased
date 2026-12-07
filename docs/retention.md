@@ -139,10 +139,12 @@ so a large backlog drains over several passes. A thread's idle time counts from
 the latest of its creation, its last update, and its last message.
 
 homebased reads `statev2.sqlite` read-only and never writes it. It deletes each
-thread with T3's own `thread.delete` command, over one T3 session and one
-WebSocket per pass, and revokes the session when the pass ends. T3 marks the
-thread deleted and purges its turn items, nodes, messages, runs, and events;
-its six-hourly maintenance sweeps whatever that purge left.
+thread with T3's own `thread.delete` command. Inside the daemon, retention
+reuses the daemon's cached T3 session and persistent WebSocket (revoked on
+daemon shutdown or T3 server restart); standalone `homebased gc` opens one
+scoped session and WebSocket per pass and revokes the session when the pass
+ends. T3 marks the thread deleted and purges its turn items, nodes, messages,
+runs, and events; its six-hourly maintenance sweeps whatever that purge left.
 
 A pass never deletes a thread that:
 
