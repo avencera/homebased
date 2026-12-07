@@ -269,6 +269,13 @@ impl NvmlWorker {
             }
         };
 
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(NvmlCallError::TimedOut(format!(
+                "NVML probe did not answer within {timeout:?}"
+            )));
+        }
+
         let job_id = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.next_id = guard.next_id.wrapping_add(1);
@@ -291,14 +298,6 @@ impl NvmlWorker {
         });
         if self.tx.try_send(job).is_err() {
             return Err(NvmlCallError::Failed("NVML worker unavailable".to_owned()));
-        }
-
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            self.mark_stalled(job_id);
-            return Err(NvmlCallError::TimedOut(format!(
-                "NVML probe did not answer within {timeout:?}"
-            )));
         }
 
         match tokio::time::timeout(remaining, reply_rx).await {
@@ -386,6 +385,9 @@ where
             Err(err)
         }
         Err(NvmlCallError::Failed(err)) => {
+            if worker.is_stalled() {
+                return Err("NVML probe skipped while a prior driver call is stalled".to_owned());
+            }
             debug!(error = %err, "NVML query failed; falling back to nvidia-smi");
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
