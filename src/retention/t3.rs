@@ -45,7 +45,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use self::session::{DeleteError, Session};
-use super::{DAY, PassMode, age};
+use super::{DAY, LiveReason, PassMode, age};
 use crate::domain::TaskId;
 use crate::queue::JobId;
 use crate::queue::delivery::JobSubmission;
@@ -310,38 +310,44 @@ impl References {
             }
         }
         // work running on another machine, or held here, has only its route,
-        // which still owes its thread a callback; an executor's refusal went
-        // back to the caller, and nothing follows it
-        for (&task, standing) in &facts.task_routes {
-            if !matches!(standing, Standing::Live(_)) {
+        // which owes its thread a callback while an event of it is still to
+        // be delivered or the work has not ended
+        for (&task, &standing) in &facts.task_routes {
+            let Standing::Live(reason) = standing else {
                 continue;
-            }
-            let route = store
+            };
+            let Some(route) = store
                 .origin_route_by_task(TaskId(task))
-                .map_err(|error| error.to_string())?;
-            if let Some(route) = route
-                && !matches!(route.submission, SubmissionState::Rejected { .. })
-            {
+                .map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
+            // a direct refusal went back to the caller, and nothing follows
+            // it once its events are delivered
+            let refused = matches!(route.submission, SubmissionState::Rejected { .. });
+            if reason == LiveReason::UnsettledEvents || !refused {
                 references.add(&route.thread.to_string());
             }
         }
         // a job route's standing follows its delivered events, which can all
-        // be settled while the job still runs, so only its final event or a
-        // refusal ends it
-        for &job in facts.job_routes.keys() {
+        // be settled while an accepted job still runs elsewhere; only its
+        // final event ends that
+        for (&job, &standing) in &facts.job_routes {
             let job = JobId::from_uuid(job);
             let Some(route) = store.job_route(job).map_err(|error| error.to_string())? else {
                 continue;
             };
-            let open = match route.submission {
-                JobSubmission::Held | JobSubmission::Unknown => true,
-                JobSubmission::Accepted => store
-                    .job_final_event(job)
-                    .map_err(|error| error.to_string())?
-                    .is_none(),
-                JobSubmission::Rejected { .. } | JobSubmission::Ended { .. } => false,
+            let owes = match standing {
+                Standing::Live(_) => true,
+                Standing::Ended(_) => {
+                    matches!(route.submission, JobSubmission::Accepted)
+                        && store
+                            .job_final_event(job)
+                            .map_err(|error| error.to_string())?
+                            .is_none()
+                }
             };
-            if open {
+            if owes {
                 references.add(&route.thread.to_string());
             }
         }

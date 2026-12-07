@@ -87,11 +87,15 @@ pub fn run_pass(
     // T3 threads come after homebased's own output, and a T3 problem only
     // marks its own part of the report. The facts are read again, since work
     // submitted while the output was scanned can name an old thread
-    let t3 = match store.retention_facts(checkout_root) {
-        Ok(facts) => super::t3::run(t3, &store, &facts, &config.t3, mode, stop),
-        Err(error) => super::T3Report::Skipped {
-            reason: format!("could not read what homebased still needs: {error}"),
-        },
+    let t3 = if !config.t3.enabled {
+        super::T3Report::Disabled
+    } else {
+        match store.retention_facts(checkout_root) {
+            Ok(facts) => super::t3::run(t3, &store, &facts, &config.t3, mode, stop),
+            Err(error) => super::T3Report::Skipped {
+                reason: format!("could not read what homebased still needs: {error}"),
+            },
+        }
     };
 
     let (bytes, free_bytes) = store.database_usage()?;

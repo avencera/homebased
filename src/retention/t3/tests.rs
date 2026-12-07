@@ -443,6 +443,12 @@ impl Setup {
     }
 
     fn remote_task_as(&self, thread: &str, submission: SubmissionState) {
+        self.remote_task_with(thread, submission, false);
+    }
+
+    /// `undelivered` ends the task with an event still in the origin inbox,
+    /// as a held launch the executor refused does
+    fn remote_task_with(&self, thread: &str, submission: SubmissionState, undelivered: bool) {
         let spec: NormalizedSpec = serde_json::from_value(json!({
             "api_version": 1,
             "thread": thread,
@@ -476,11 +482,21 @@ impl Setup {
                 ],
             )
             .unwrap();
+        if undelivered {
+            self.store_conn
+                .execute_batch(&format!(
+                    "INSERT INTO origin_inbox (task_id, seq, event_json, delivery_json)
+                     VALUES ('{task}', 1, '{{}}', '{{}}');
+                     UPDATE origin_routes SET outcome = 'failed' WHERE task_id = '{task}';",
+                    task = route.task
+                ))
+                .unwrap();
+        }
     }
 
-    /// A job accepted by a queue on another machine, whose events so far are
-    /// all delivered; `finished` stores its final event in the inbox
-    fn remote_job(&self, thread: &str, finished: bool) {
+    /// A job accepted by a queue on another machine; `finished` stores its
+    /// final event in the inbox, and `delivered` settles every event stored
+    fn remote_job(&self, thread: &str, finished: bool, delivered: bool) {
         let spec = JobSpec::parse_value(&json!({
             "api_version": 1, "thread": thread,
             "name": "remote job", "cwd": "/tmp", "priority": "low", "preempt": { "mode": "wait" },
@@ -504,15 +520,17 @@ impl Setup {
             rerun: None,
             cancel_requested: false,
         };
-        let seq = i64::from(finished);
+        let accepted = i64::from(finished);
+        let settled = if delivered { accepted } else { 0 };
         self.store_conn
             .execute(
                 "INSERT INTO resource_job_routes (job_id, route_json, accepted_seq, settled_seq)
-                 VALUES (?1, ?2, ?3, ?3)",
+                 VALUES (?1, ?2, ?3, ?4)",
                 params![
                     route.job.to_string(),
                     serde_json::to_string(&route).unwrap(),
-                    seq
+                    accepted,
+                    settled
                 ],
             )
             .unwrap();
@@ -1046,13 +1064,25 @@ fn remote_work_keeps_its_thread_until_it_ends_or_is_refused() {
         ("finished-job", "22222222-2222-4222-8222-222222222222"),
         ("accepted-task", "33333333-3333-4333-8333-333333333333"),
         ("refused-task", "44444444-4444-4444-8444-444444444444"),
+        ("finishing-job", "55555555-5555-4555-8555-555555555555"),
+        ("refusal-pending", "66666666-6666-4666-8666-666666666666"),
     ];
     let state = setup.state();
     for (thread, session) in sessions {
         state.thread(thread, 20).session(thread, session);
     }
-    setup.remote_job(sessions[0].1, false);
-    setup.remote_job(sessions[1].1, true);
+    setup.remote_job(sessions[0].1, false, true);
+    setup.remote_job(sessions[1].1, true, true);
+    // the final event is stored but not yet delivered
+    setup.remote_job(sessions[4].1, true, false);
+    // a held task the executor refused, whose failure is not yet delivered
+    setup.remote_task_with(
+        sessions[5].1,
+        SubmissionState::Rejected {
+            reason: "invalid_spec".into(),
+        },
+        true,
+    );
     setup.remote_task_as(sessions[2].1, SubmissionState::Accepted);
     setup.remote_task_as(
         sessions[3].1,
@@ -1065,5 +1095,5 @@ fn remote_work_keeps_its_thread_until_it_ends_or_is_refused() {
     let mut deleted = ids(&pass);
     deleted.sort_unstable();
     assert_eq!(deleted, ["finished-job", "refused-task"]);
-    assert_eq!(pass.kept.get(&T3KeepReason::Homebased), Some(&2));
+    assert_eq!(pass.kept.get(&T3KeepReason::Homebased), Some(&4));
 }
