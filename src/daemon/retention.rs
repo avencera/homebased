@@ -20,7 +20,8 @@ use super::actors::store::StoreMsg;
 use super::ci_gauge::checkout_root;
 use crate::API_VERSION;
 use crate::error::AppError;
-use crate::retention::{GcReport, PassMode, RetentionConfig, run_pass};
+use crate::retention::{GcReport, PassMode, RetentionConfig, T3Report, run_pass};
+use crate::t3::T3Env;
 
 /// Delay before the first timed pass, so a restart does not walk the state
 /// directory while the daemon reconciles its workers
@@ -127,7 +128,7 @@ async fn pass(state: &AppState, mode: PassMode) -> Result<GcReport, AppError> {
     tokio::task::spawn_blocking(move || {
         // the runtime waits for blocking work at exit, so a pass stops early
         let stop = || *shutdown.borrow();
-        run_pass(&home, &root, &config, mode, &stop)
+        run_pass(&home, &root, &T3Env::from_env(), &config, mode, &stop)
     })
     .await
     .map_err(|error| AppError::Internal {
@@ -206,5 +207,24 @@ fn log_pass(report: &GcReport) {
     }
     for failure in &report.failures {
         warn!(path = %failure.path.display(), error = %failure.error, "retention could not remove");
+    }
+    match &report.t3 {
+        Some(T3Report::Planned(pass)) => {
+            if !pass.deleted.is_empty() {
+                info!(
+                    deleted = pass.deleted.len(),
+                    deferred = pass.deferred,
+                    "retention deleted idle T3 threads"
+                );
+            }
+            if let Some(reason) = &pass.unavailable {
+                warn!(%reason, "retention could not reach T3 to delete threads");
+            }
+            for failure in &pass.failures {
+                warn!(thread = %failure.thread, error = %failure.error, "retention could not delete a T3 thread");
+            }
+        }
+        Some(T3Report::Skipped { reason }) => warn!(%reason, "retention skipped T3 threads"),
+        Some(T3Report::Disabled) | None => {}
     }
 }

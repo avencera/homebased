@@ -15,6 +15,7 @@ use super::{
 use crate::domain::ThreadId;
 use crate::home::Home;
 use crate::store::Store;
+use crate::t3::T3Env;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -134,8 +135,21 @@ impl Fixture {
         self.home.tasks_dir().join(id.to_string())
     }
 
+    /// A home without T3 Code, whose T3 part of a pass is skipped
+    fn no_t3(&self) -> T3Env {
+        T3Env::new(self._dir.path().to_path_buf(), std::ffi::OsString::new())
+    }
+
     fn pass(&self, config: &RetentionConfig, mode: PassMode) -> super::GcReport {
-        run_pass(&self.home, &self.checkouts(), config, mode, &|| false).unwrap()
+        run_pass(
+            &self.home,
+            &self.checkouts(),
+            &self.no_t3(),
+            config,
+            mode,
+            &|| false,
+        )
+        .unwrap()
     }
 }
 
@@ -300,6 +314,12 @@ fn a_pass_prunes_only_ended_output_nothing_needs_and_tombstones_its_rows() {
     let report = fixture.pass(&config, PassMode::Apply);
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(report.pruned.len(), 5);
+    // a home without T3 skips only the T3 part
+    assert!(
+        matches!(&report.t3, Some(super::T3Report::Skipped { reason }) if reason.contains("not installed")),
+        "{:?}",
+        report.t3
+    );
     for id in &pruned_old {
         assert!(!fixture.task_dir(*id).exists());
     }
@@ -446,6 +466,7 @@ fn chains_waiting_reports_open_jobs_and_work_during_the_walk_keep_output_until_t
     let report = run_pass(
         &fixture.home,
         &fixture.checkouts(),
+        &fixture.no_t3(),
         &config,
         PassMode::Apply,
         &submit_during_walk,

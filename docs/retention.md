@@ -62,6 +62,12 @@ keep_last = 3        # newest ended runs of each owner thread, always kept
 
 [retention.ci]
 max_age = "7d"       # slot clones; the next CI job on the slot clones again
+
+[retention.t3]
+enabled = true       # false: never delete T3 threads, not even with `homebased gc`
+max_age = "7d"       # idle at least this long; at least min_age
+keep_last = 0        # newest top-level threads of each T3 project, always kept
+batch_limit = 100    # most threads one pass deletes
 ```
 
 Each `max_size_gib` is a ceiling on that kind's total size on disk. While a
@@ -72,6 +78,55 @@ longer than its 14-day default.
 `min_age` must be at least 3 days, the longest an event waits for its thread,
 so a late final event never names output that is gone, and every `max_age` must
 be at least `min_age`.
+
+## T3 Code threads
+
+T3 Code keeps every thread's tool output, node tree, and messages in
+`~/.t3/userdata/statev2.sqlite` until the thread is deleted, so the file only
+grows. After pruning its own output, each pass deletes T3 threads that have
+been idle longer than `retention.t3.max_age`, at most `batch_limit` per pass,
+so a large backlog drains over several passes. A thread's idle time counts from
+the latest of its creation, its last update, and its last message.
+
+homebased reads `statev2.sqlite` read-only and never writes it. It deletes each
+thread with T3's own `thread.delete` command, over one T3 session and one
+WebSocket per pass, and revokes the session when the pass ends. T3 marks the
+thread deleted and purges its turn items, nodes, messages, runs, and events;
+its six-hourly maintenance sweeps whatever that purge left.
+
+A pass never deletes a thread that:
+
+- is pinned, or snoozed until a time still to come
+- has a run that has not ended, or waits on a question or approval
+- is the child of a delegated task that its live parent has not settled
+- has effects T3 has not run yet
+- homebased still uses: an open child-thread link that has not reported, a
+  live watch, a sleeping thread, a live service, or a task or job that has not
+  ended and been reported
+- was active within `max_age`, or is one of its project's newest `keep_last`
+  top-level threads
+- has a subagent, side chat, or fork that is kept, since T3 deletes a thread's
+  subagents and side chats with it
+
+Subagents and side chats are deleted before the thread they came from, oldest
+first. Right before each delete the pass reads the thread again and skips it if
+it woke, was pinned or snoozed, or gained a child since the pass planned. A run
+or request status that a later T3 adds counts as busy.
+
+If `statev2.sqlite` is missing, cannot be read, or lacks the tables the pass
+reads, the pass skips T3 threads and says why. If T3's server is not running or
+cannot be reached, it deletes nothing and says so. Neither stops the rest of the
+pass. A delete T3 refuses is listed, and the pass goes on with threads that do
+not depend on it.
+
+Deleted rows free pages inside the file, which T3 reuses before the file grows
+again. T3 returns free pages to disk only when the file has
+`auto_vacuum = INCREMENTAL`, which files created before T3 Code turned it on do
+not. The report says when it is off: run `t3 doctor --fix` once, which pauses
+T3's background service, rewrites the file with incremental vacuum on, and can
+take an hour on a large file. The desktop app must be closed while it runs.
+
+## Running a pass now
 
 Run a pass now with `homebased gc`:
 
@@ -84,7 +139,10 @@ homebased --json gc --dry-run
 
 The report lists each kind's entries, size, and how many were pruned or kept
 and why, the largest pruned entries, and the database size with its free
-space. `--json` lists every pruned entry. A vacuum holds the database while it
+space. Its T3 part counts live threads, those idle past `max_age`, those deleted
+(or that `--dry-run` would delete), those left for later passes, and those kept
+by reason, lists the deleted threads, and shows `statev2.sqlite`'s size and
+free space. `--json` lists every pruned entry and deleted thread. A vacuum holds the database while it
 runs, so other daemon work waits for it; run it only when the report shows
 free space worth returning. `gc` exits non-zero when it could not remove
-something, and the next pass tries again.
+something or T3 failed a delete, and the next pass tries again.

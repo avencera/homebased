@@ -16,6 +16,7 @@ use super::{
 use crate::error::AppError;
 use crate::home::{Home, RUNNER_LOCK_FILE};
 use crate::store::{Store, Tombstone};
+use crate::t3::T3Env;
 
 /// Whether a pass removes what it plans to prune
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +34,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tombstones saved per transaction before their directories are removed
 const TOMBSTONE_BATCH: usize = 256;
 
-/// Run one pass over `home` with its own database connection
+/// Run one pass over `home` with its own database connection, then over the
+/// T3 Code install of `t3`
 ///
 /// It reads large directory trees and removes files, so it runs on a blocking
 /// thread and never holds the daemon's store actor. `stop` is checked between
@@ -41,6 +43,7 @@ const TOMBSTONE_BATCH: usize = 256;
 pub fn run_pass(
     home: &Home,
     checkout_root: &Path,
+    t3: &T3Env,
     config: &RetentionConfig,
     mode: PassMode,
     stop: &dyn Fn() -> bool,
@@ -81,8 +84,12 @@ pub fn run_pass(
         PassMode::Apply => apply(&store, started_at, &decided, &trash, &mut failures, stop)?,
     };
 
+    // T3 threads come after homebased's own output, and a T3 problem only
+    // marks its own part of the report
+    let t3 = super::t3::run(t3, &store, &facts, &config.t3, mode, stop);
+
     let (bytes, free_bytes) = store.database_usage()?;
-    Ok(report(
+    let mut report = report(
         mode,
         started_at,
         &decided,
@@ -93,7 +100,9 @@ pub fn run_pass(
             free_bytes,
             vacuumed_bytes: None,
         },
-    ))
+    );
+    report.t3 = Some(t3);
+    Ok(report)
 }
 
 /// Where removed directories are moved before they are deleted, each on the
@@ -331,6 +340,7 @@ fn report(
         pruned,
         failures,
         database,
+        t3: None,
     }
 }
 

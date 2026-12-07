@@ -1,0 +1,1038 @@
+//! Retention of old, idle T3 Code threads
+//!
+//! T3 keeps every thread's tool output, node tree, and messages in
+//! `~/.t3/userdata/statev2.sqlite` until the thread is deleted, so the file
+//! only grows. A pass reads that database read-only, plans which live threads
+//! have been idle longer than [`T3Rule::max_age`] with nothing that still
+//! needs them, and soft-deletes up to [`T3Rule::batch_limit`] of them with T3's
+//! own `thread.delete` command. homebased never writes T3's database: T3's
+//! `thread.delete` marks the thread deleted and queues a `thread-content.purge`
+//! that removes its turn items, nodes, messages, runs, subagent records, and
+//! events, and T3's six-hourly maintenance sweeps whatever that purge left
+//!
+//! # T3 Code `0.1.14` contracts this depends on
+//!
+//! - `orchestration.dispatchCommand` takes `{"type": "thread.delete",
+//!   "commandId", "threadId"}`. Deleting a thread also deletes its live side
+//!   chats and the subagent threads under it, found by `lineage`, and cancels
+//!   its active runs and pending requests, so the plan keeps a thread whose
+//!   dependents it keeps, deletes dependents first, and rechecks each thread
+//!   right before its delete
+//! - The purge skips a deleted thread that a live run fork still inherits
+//!   from, or whose open delegated task a live parent still reads
+//! - Freed pages go to SQLite's freelist. T3 returns them to the filesystem
+//!   only when the file has `auto_vacuum = INCREMENTAL`; an older file needs
+//!   one `t3 doctor --fix` with T3 stopped, which the report points out
+//! - `orchestration_v2_projection_threads` has `updated_at`, `archived_at`,
+//!   `deleted_at`, and `payload_json` with `pinnedAt`, `snoozedUntil`,
+//!   `lineage.parentThreadId`, `lineage.relationshipToParent`,
+//!   `lineage.sideChat`, and `forkedFrom.threadId`. Run, request, subagent,
+//!   and effect statuses outside the terminal sets below count as busy, so a
+//!   status a later T3 adds keeps its thread
+
+mod session;
+
+#[cfg(test)]
+mod tests;
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use self::session::{DeleteError, Session};
+use super::{DAY, PassMode, age};
+use crate::store::{RetentionFacts, ServiceState, Standing, Store};
+use crate::t3::T3Env;
+use crate::thread_watch::WatchTarget;
+
+/// Settings of T3 thread retention, from `[retention.t3]` in `config.toml`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct T3Rule {
+    /// Whether passes delete T3 threads at all
+    pub enabled: bool,
+    /// A thread idle at least this long may be deleted; at least
+    /// [`super::RetentionConfig::min_age`]
+    #[serde(with = "humantime_serde")]
+    pub max_age: Duration,
+    /// The newest top-level threads of each T3 project that are always kept,
+    /// whatever their age
+    pub keep_last: u32,
+    /// Most threads one pass deletes, so a backlog drains over several passes
+    /// instead of all at once
+    pub batch_limit: u32,
+}
+
+impl Default for T3Rule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_age: 7 * DAY,
+            keep_last: 0,
+            batch_limit: 100,
+        }
+    }
+}
+
+/// What the T3 part of a pass did
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum T3Report {
+    /// `[retention.t3] enabled = false`
+    Disabled,
+    /// T3's state could not be read, so nothing was planned or deleted
+    Skipped {
+        /// Why
+        reason: String,
+    },
+    /// The pass planned, and unless it was a dry run, deleted
+    Planned(T3Pass),
+}
+
+impl T3Report {
+    /// Deletes that failed
+    #[must_use]
+    pub fn failures(&self) -> &[T3Failure] {
+        match self {
+            Self::Planned(pass) => &pass.failures,
+            Self::Disabled | Self::Skipped { .. } => &[],
+        }
+    }
+}
+
+/// What one planned T3 pass found and deleted
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3Pass {
+    /// Live threads, which are not deleted yet
+    pub threads: usize,
+    /// Threads the plan may delete
+    pub eligible: usize,
+    /// Threads deleted, or that a dry run would delete, in delete order
+    pub deleted: Vec<T3Deleted>,
+    /// Eligible threads left for a later pass: past `batch_limit`, busy again
+    /// at their recheck, or after a failure
+    pub deferred: usize,
+    /// Threads kept, by the first reason that keeps each
+    pub kept: BTreeMap<T3KeepReason, usize>,
+    /// Why no delete was sent, when T3's server could not be reached
+    pub unavailable: Option<String>,
+    /// Deletes that failed
+    pub failures: Vec<T3Failure>,
+    /// Size of `statev2.sqlite`
+    pub storage: T3Storage,
+}
+
+/// One deleted thread
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3Deleted {
+    /// T3 thread id
+    pub thread: String,
+    /// Title
+    pub title: String,
+    /// Where it sits under its parent
+    pub kind: T3ThreadKind,
+    /// Its last activity, which its age counts from
+    pub last_activity: DateTime<Utc>,
+}
+
+/// A delete that failed
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3Failure {
+    /// T3 thread id
+    pub thread: String,
+    /// What went wrong
+    pub error: String,
+}
+
+/// Size of T3's state database
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3Storage {
+    /// Pages in use plus free pages, in bytes
+    pub bytes: u64,
+    /// Free pages SQLite reuses before it grows the file, in bytes
+    pub free_bytes: u64,
+    /// Whether the file has `auto_vacuum = INCREMENTAL`, which T3 needs to
+    /// return free pages to the filesystem; `t3 doctor --fix` with T3 stopped
+    /// turns it on
+    pub incremental_vacuum: bool,
+}
+
+/// Where a thread sits under its parent
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum T3ThreadKind {
+    /// A thread with no parent
+    TopLevel,
+    /// A subagent thread under its parent
+    Subagent,
+    /// A side chat forked from its parent
+    SideChat,
+    /// A child of another kind
+    Child,
+}
+
+/// Why a pass keeps a live T3 thread
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum T3KeepReason {
+    /// Its row could not be read, such as a time that does not parse
+    Unreadable,
+    /// It is pinned
+    Pinned,
+    /// It is snoozed until a time still to come
+    Snoozed,
+    /// A run of it has not ended
+    ActiveRun,
+    /// It waits on a question or an approval
+    PendingRequest,
+    /// It is the child of a delegated task that a live parent has not settled
+    OpenDelegatedTask,
+    /// T3 still has effects to run for it
+    PendingEffects,
+    /// homebased still names it: an open child-thread link, a live watch, a
+    /// sleeping thread, a live service, or a task or job not yet ended and
+    /// reported
+    Homebased,
+    /// It was active within `max_age`
+    Recent,
+    /// One of its project's newest `keep_last` top-level threads
+    KeptLast,
+    /// A side chat, subagent, or fork of it is kept, which its delete would
+    /// take with it or leave without the thread it came from
+    Dependent,
+}
+
+impl T3KeepReason {
+    /// Wire name
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::Pinned => "pinned",
+            Self::Snoozed => "snoozed",
+            Self::ActiveRun => "active_run",
+            Self::PendingRequest => "pending_request",
+            Self::OpenDelegatedTask => "open_delegated_task",
+            Self::PendingEffects => "pending_effects",
+            Self::Homebased => "homebased",
+            Self::Recent => "recent",
+            Self::KeptLast => "kept_last",
+            Self::Dependent => "dependent",
+        }
+    }
+}
+
+/// Run the T3 part of a pass
+///
+/// Every T3 problem ends in [`T3Report::Skipped`] or a report entry, never an
+/// error, so it cannot fail the rest of the pass
+pub(super) fn run(
+    env: &T3Env,
+    store: &Store,
+    facts: &RetentionFacts,
+    rule: &T3Rule,
+    mode: PassMode,
+    stop: &dyn Fn() -> bool,
+) -> T3Report {
+    if !rule.enabled {
+        return T3Report::Disabled;
+    }
+    let state = env.userdata().join("statev2.sqlite");
+    if !state.is_file() {
+        return T3Report::Skipped {
+            reason: "T3 Code is not installed: no statev2.sqlite".into(),
+        };
+    }
+    let snapshot = match read_snapshot(&state) {
+        Ok(snapshot) => snapshot,
+        Err(reason) => return T3Report::Skipped { reason },
+    };
+    let references = match References::read(store, facts) {
+        Ok(references) => references,
+        Err(error) => {
+            return T3Report::Skipped {
+                reason: format!("could not read what homebased still needs: {error}"),
+            };
+        }
+    };
+    let now = Utc::now();
+    let plan = plan(rule, now, &snapshot, &references);
+    let selected: Vec<usize> = plan
+        .order
+        .iter()
+        .copied()
+        .take(usize::try_from(rule.batch_limit).unwrap_or(usize::MAX))
+        .collect();
+
+    let mut outcome = Applied::default();
+    match mode {
+        PassMode::DryRun => outcome.deleted = selected,
+        PassMode::Apply if selected.is_empty() => {}
+        PassMode::Apply => {
+            let cutoff = now - chrono::Duration::from_std(rule.max_age).unwrap_or_default();
+            let mut deleter = RpcDeleter::new(env);
+            outcome = apply(
+                &state,
+                &snapshot,
+                &plan,
+                &selected,
+                cutoff,
+                &mut deleter,
+                stop,
+            );
+            deleter.finish();
+        }
+    }
+    T3Report::Planned(report(&snapshot, &plan, outcome))
+}
+
+/// What homebased itself still needs, as thread ids and agent session ids
+#[derive(Debug, Default)]
+pub(super) struct References(HashSet<String>);
+
+impl References {
+    fn read(store: &Store, facts: &RetentionFacts) -> Result<Self, crate::error::AppError> {
+        let mut references = Self::default();
+        for fact in facts.tasks.values().chain(facts.jobs.values()) {
+            if matches!(fact.standing, Standing::Live(_)) {
+                references.add(&fact.thread.to_string());
+            }
+        }
+        for service in facts.services.values() {
+            if let (Some(owner), ServiceState::Live(_)) = (service.owner, service.state) {
+                references.add(&owner.to_string());
+            }
+        }
+        for thread in store.sleeping_threads()? {
+            references.add(&thread.to_string());
+        }
+        for worker in store.worker_threads()? {
+            if worker.running {
+                references.add(&worker.thread.to_string());
+            }
+        }
+        for record in store.watch_records(None, false)? {
+            let watch = record.watch;
+            references.add(&watch.caller.to_string());
+            if let Some(caller) = &watch.caller_t3 {
+                references.add(caller);
+            }
+            match &watch.target {
+                WatchTarget::T3 { t3_thread, .. } => references.add(t3_thread),
+                WatchTarget::Session { session, .. } => references.add(&session.to_string()),
+            }
+        }
+        for link in store.thread_links()? {
+            // a child that has reported, or was put away, waits on nothing
+            let reported = link.report_received
+                || link.closed
+                || matches!(
+                    link.report,
+                    Some(
+                        crate::child_thread::ReportStageKind::Sent
+                            | crate::child_thread::ReportStageKind::Settled
+                    )
+                );
+            if !reported {
+                references.add(&link.lineage.parent.t3_thread);
+                references.add(&link.lineage.child.t3_thread);
+            }
+        }
+        Ok(references)
+    }
+
+    // ids compare without case, which can only keep more threads
+    pub(super) fn add(&mut self, id: &str) {
+        self.0.insert(id.to_ascii_lowercase());
+    }
+
+    fn names(&self, id: &str) -> bool {
+        self.0.contains(&id.to_ascii_lowercase())
+    }
+}
+
+/// One live thread as read from `statev2.sqlite`
+#[derive(Debug, Clone)]
+struct Thread {
+    id: String,
+    project: String,
+    title: String,
+    kind: T3ThreadKind,
+    parent: Option<String>,
+    forked_from: Option<String>,
+    /// `None` when the row could not be read, which keeps the thread
+    activity: Option<Activity>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Activity {
+    last: DateTime<Utc>,
+    pinned: bool,
+    snoozed_until: Option<DateTime<Utc>>,
+}
+
+/// Everything a plan reads, from short read-only queries
+#[derive(Debug)]
+struct Snapshot {
+    threads: Vec<Thread>,
+    /// `(source, target)` of each side-chat fork
+    forks: Vec<(String, String)>,
+    active_runs: HashSet<String>,
+    pending_requests: HashSet<String>,
+    open_tasks: HashSet<String>,
+    pending_effects: HashSet<String>,
+    /// Agent session ids of each thread's provider threads
+    sessions: HashMap<String, Vec<String>>,
+    storage: T3Storage,
+}
+
+const RUN_DONE: &str = "('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')";
+const REQUEST_DONE: &str = "('resolved', 'expired', 'cancelled')";
+const TASK_DONE: &str = "('completed', 'failed', 'cancelled', 'interrupted')";
+// the purge itself and title generation need nothing a delete removes
+const EFFECT_BUSY: &str = "status NOT IN ('succeeded', 'cancelled', 'failed')
+     AND effect_type NOT IN ('thread-content.purge', 'thread-title.generate')";
+
+macro_rules! payload {
+    ($path:literal) => {
+        concat!(
+            "CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '",
+            $path,
+            "') END"
+        )
+    };
+}
+
+const THREADS_SQL: &str = concat!(
+    "SELECT t.thread_id, t.project_id, t.title, t.created_at, t.updated_at,
+            json_valid(t.payload_json), ",
+    payload!("$.pinnedAt"),
+    ", ",
+    payload!("$.snoozedUntil"),
+    ", ",
+    payload!("$.lineage.parentThreadId"),
+    ", ",
+    payload!("$.lineage.relationshipToParent"),
+    ", ",
+    payload!("$.lineage.sideChat"),
+    ", ",
+    payload!("$.forkedFrom.threadId"),
+    ",
+            (SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m
+             WHERE m.thread_id = t.thread_id)
+     FROM orchestration_v2_projection_threads t
+     WHERE t.deleted_at IS NULL"
+);
+
+const FORKS_SQL: &str = "SELECT source_thread_id, target_thread_id
+     FROM orchestration_v2_projection_context_transfers WHERE type = 'fork'";
+
+const SESSIONS_SQL: &str = "SELECT thread_id,
+         CASE WHEN json_valid(payload_json)
+              THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END
+     FROM orchestration_v2_projection_provider_threads WHERE thread_id IS NOT NULL";
+
+fn active_runs_sql() -> String {
+    format!(
+        "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs
+         WHERE status NOT IN {RUN_DONE}"
+    )
+}
+
+fn pending_requests_sql() -> String {
+    format!(
+        "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests
+         WHERE status NOT IN {REQUEST_DONE}"
+    )
+}
+
+// T3's purge keeps a child whose open task a live parent still settles
+fn open_tasks_sql() -> String {
+    format!(
+        "SELECT DISTINCT s.child_thread_id FROM orchestration_v2_projection_subagents s
+         JOIN orchestration_v2_projection_threads p ON p.thread_id = s.thread_id
+         WHERE s.child_thread_id IS NOT NULL AND p.deleted_at IS NULL
+           AND s.status NOT IN {TASK_DONE}"
+    )
+}
+
+fn pending_effects_sql() -> String {
+    format!("SELECT DISTINCT thread_id FROM orchestration_v2_effect_outbox WHERE {EFFECT_BUSY}")
+}
+
+/// Open T3's database read-only; each query runs in its own short
+/// autocommit read, so no snapshot stays open while T3 checkpoints
+fn connect(path: &Path) -> Result<Connection, String> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection =
+        Connection::open_with_flags(path, flags).map_err(|_| "statev2.sqlite cannot be read")?;
+    connection
+        .busy_timeout(Duration::from_secs(1))
+        .map_err(|_| "statev2.sqlite cannot be read")?;
+    Ok(connection)
+}
+
+fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
+    let db = connect(path)?;
+    let failed = |what: &str, error: rusqlite::Error| match error {
+        rusqlite::Error::SqliteFailure(failure, _)
+            if matches!(
+                failure.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            format!("statev2.sqlite was locked while reading {what}")
+        }
+        error => format!("statev2.sqlite does not have the {what} this pass reads: {error}"),
+    };
+
+    let mut statement = db
+        .prepare(THREADS_SQL)
+        .map_err(|error| failed("threads", error))?;
+    let threads = statement
+        .query_map([], read_thread)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|error| failed("threads", error))?;
+    drop(statement);
+
+    let pairs = |sql: &str, what: &str| -> Result<Vec<(String, Option<String>)>, String> {
+        let mut statement = db.prepare(sql).map_err(|error| failed(what, error))?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .and_then(Iterator::collect)
+            .map_err(|error| failed(what, error))
+    };
+    let ids = |sql: &str, what: &str| -> Result<HashSet<String>, String> {
+        let mut statement = db.prepare(sql).map_err(|error| failed(what, error))?;
+        statement
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map(|ids| ids.into_iter().flatten().collect())
+            .map_err(|error| failed(what, error))
+    };
+
+    let forks = pairs(FORKS_SQL, "context transfers")?
+        .into_iter()
+        .filter_map(|(source, target)| Some((source, target?)))
+        .collect();
+    let mut sessions: HashMap<String, Vec<String>> = HashMap::new();
+    for (thread, session) in pairs(SESSIONS_SQL, "provider threads")? {
+        if let Some(session) = session {
+            sessions.entry(thread).or_default().push(session);
+        }
+    }
+    let active_runs = ids(&active_runs_sql(), "runs")?;
+    let pending_requests = ids(&pending_requests_sql(), "runtime requests")?;
+    let open_tasks = ids(&open_tasks_sql(), "subagents")?;
+    let pending_effects = ids(&pending_effects_sql(), "effect outbox")?;
+    let storage = read_storage(&db).map_err(|error| failed("page counts", error))?;
+
+    Ok(Snapshot {
+        threads,
+        forks,
+        active_runs,
+        pending_requests,
+        open_tasks,
+        pending_effects,
+        sessions,
+        storage,
+    })
+}
+
+fn read_storage(db: &Connection) -> rusqlite::Result<T3Storage> {
+    let pragma = |name: &str| {
+        db.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))
+            .map(|value| u64::try_from(value).unwrap_or_default())
+    };
+    let page_size = pragma("page_size")?;
+    Ok(T3Storage {
+        bytes: pragma("page_count")?.saturating_mul(page_size),
+        free_bytes: pragma("freelist_count")?.saturating_mul(page_size),
+        incremental_vacuum: pragma("auto_vacuum")? == 2,
+    })
+}
+
+fn read_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
+    let text = |index: usize| row.get::<_, Option<String>>(index);
+    let parent = text(8)?;
+    let side_chat = row.get::<_, Option<i64>>(10)? == Some(1);
+    let kind = match (parent.is_some(), text(9)?.as_deref(), side_chat) {
+        (false, ..) => T3ThreadKind::TopLevel,
+        (true, _, true) => T3ThreadKind::SideChat,
+        (true, Some("subagent"), false) => T3ThreadKind::Subagent,
+        (true, ..) => T3ThreadKind::Child,
+    };
+    let valid = row.get::<_, Option<i64>>(5)? == Some(1);
+    let pinned = row.get::<_, rusqlite::types::Value>(6)? != rusqlite::types::Value::Null;
+    let times = [text(3)?, text(4)?, text(12)?];
+    let snoozed = text(7)?;
+    let activity = if valid {
+        activity(&times, pinned, snoozed.as_deref())
+    } else {
+        None
+    };
+
+    Ok(Thread {
+        id: row.get(0)?,
+        project: row.get(1)?,
+        title: row.get(2)?,
+        kind,
+        parent,
+        forked_from: text(11)?,
+        activity,
+    })
+}
+
+/// A thread's activity, unless one of its times does not parse
+fn activity(times: &[Option<String>], pinned: bool, snoozed: Option<&str>) -> Option<Activity> {
+    let mut last = None;
+    for time in times.iter().flatten() {
+        let time = parse_time(time)?;
+        last = last.max(Some(time));
+    }
+    let snoozed_until = match snoozed {
+        Some(time) => Some(parse_time(time)?),
+        None => None,
+    };
+    Some(Activity {
+        last: last?,
+        pinned,
+        snoozed_until,
+    })
+}
+
+fn parse_time(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+/// Which threads to keep, and the order to delete the rest in
+#[derive(Debug)]
+struct Plan {
+    /// Per thread, in snapshot order: why it is kept, or `None` when it may
+    /// be deleted
+    kept: Vec<Option<T3KeepReason>>,
+    /// Every thread that may be deleted, each after all its dependents,
+    /// oldest first
+    order: Vec<usize>,
+    /// Per thread, the live threads its delete would take or orphan
+    dependents: Vec<Vec<usize>>,
+}
+
+fn plan(rule: &T3Rule, now: DateTime<Utc>, snapshot: &Snapshot, references: &References) -> Plan {
+    let threads = &snapshot.threads;
+    let index: HashMap<&str, usize> = threads
+        .iter()
+        .enumerate()
+        .map(|(position, thread)| (thread.id.as_str(), position))
+        .collect();
+
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); threads.len()];
+    let links = threads
+        .iter()
+        .enumerate()
+        .flat_map(|(child, thread)| {
+            [thread.parent.as_deref(), thread.forked_from.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(move |source| (source, child))
+        })
+        .chain(snapshot.forks.iter().filter_map(|(source, target)| {
+            index
+                .get(target.as_str())
+                .map(|&target| (source.as_str(), target))
+        }));
+    for (source, child) in links {
+        if let Some(&source) = index.get(source)
+            && source != child
+            && !dependents[source].contains(&child)
+        {
+            dependents[source].push(child);
+        }
+    }
+    let mut sources: Vec<Vec<usize>> = vec![Vec::new(); threads.len()];
+    for (source, children) in dependents.iter().enumerate() {
+        for &child in children {
+            sources[child].push(source);
+        }
+    }
+
+    let newest = newest_per_project(threads, rule.keep_last);
+    let mut kept: Vec<Option<T3KeepReason>> = threads
+        .iter()
+        .enumerate()
+        .map(|(position, thread)| {
+            own_reason(
+                rule,
+                now,
+                snapshot,
+                references,
+                thread,
+                newest.contains(&position),
+            )
+        })
+        .collect();
+
+    // deleting a thread takes or orphans its dependents, so a kept one keeps
+    // every thread it came from
+    let mut stack: Vec<usize> = (0..threads.len())
+        .filter(|&at| kept[at].is_some())
+        .collect();
+    while let Some(child) = stack.pop() {
+        for &source in &sources[child] {
+            if kept[source].is_none() {
+                kept[source] = Some(T3KeepReason::Dependent);
+                stack.push(source);
+            }
+        }
+    }
+
+    // dependents first, then the oldest of whatever is ready
+    let mut waiting: Vec<usize> = dependents.iter().map(Vec::len).collect();
+    let mut ready: BinaryHeap<Reverse<(DateTime<Utc>, usize)>> = BinaryHeap::new();
+    let last = |at: usize| {
+        threads[at]
+            .activity
+            .map_or(DateTime::<Utc>::MAX_UTC, |activity| activity.last)
+    };
+    for at in 0..threads.len() {
+        if kept[at].is_none() && waiting[at] == 0 {
+            ready.push(Reverse((last(at), at)));
+        }
+    }
+    let mut order = Vec::new();
+    while let Some(Reverse((_, at))) = ready.pop() {
+        order.push(at);
+        for &source in &sources[at] {
+            waiting[source] -= 1;
+            if waiting[source] == 0 && kept[source].is_none() {
+                ready.push(Reverse((last(source), source)));
+            }
+        }
+    }
+    // only a cycle of dependents never becomes ready; keep it whole
+    let ordered: HashSet<usize> = order.iter().copied().collect();
+    for (at, reason) in kept.iter_mut().enumerate() {
+        if reason.is_none() && !ordered.contains(&at) {
+            *reason = Some(T3KeepReason::Dependent);
+        }
+    }
+
+    Plan {
+        kept,
+        order,
+        dependents,
+    }
+}
+
+fn own_reason(
+    rule: &T3Rule,
+    now: DateTime<Utc>,
+    snapshot: &Snapshot,
+    references: &References,
+    thread: &Thread,
+    newest: bool,
+) -> Option<T3KeepReason> {
+    let Some(activity) = thread.activity else {
+        return Some(T3KeepReason::Unreadable);
+    };
+    let id = thread.id.as_str();
+    let named = references.names(id)
+        || snapshot
+            .sessions
+            .get(id)
+            .is_some_and(|sessions| sessions.iter().any(|session| references.names(session)));
+    let reason = if activity.pinned {
+        T3KeepReason::Pinned
+    } else if activity.snoozed_until.is_some_and(|until| until > now) {
+        T3KeepReason::Snoozed
+    } else if snapshot.active_runs.contains(id) {
+        T3KeepReason::ActiveRun
+    } else if snapshot.pending_requests.contains(id) {
+        T3KeepReason::PendingRequest
+    } else if snapshot.open_tasks.contains(id) {
+        T3KeepReason::OpenDelegatedTask
+    } else if snapshot.pending_effects.contains(id) {
+        T3KeepReason::PendingEffects
+    } else if named {
+        T3KeepReason::Homebased
+    } else if age(now, activity.last) < rule.max_age {
+        T3KeepReason::Recent
+    } else if newest {
+        T3KeepReason::KeptLast
+    } else {
+        return None;
+    };
+    Some(reason)
+}
+
+/// Positions of each project's newest `keep_last` top-level threads
+fn newest_per_project(threads: &[Thread], keep_last: u32) -> HashSet<usize> {
+    if keep_last == 0 {
+        return HashSet::new();
+    }
+    let mut by_project: HashMap<&str, Vec<(DateTime<Utc>, usize)>> = HashMap::new();
+    for (position, thread) in threads.iter().enumerate() {
+        if let (T3ThreadKind::TopLevel, Some(activity)) = (thread.kind, thread.activity) {
+            by_project
+                .entry(thread.project.as_str())
+                .or_default()
+                .push((activity.last, position));
+        }
+    }
+    let keep = usize::try_from(keep_last).unwrap_or(usize::MAX);
+    by_project
+        .into_values()
+        .flat_map(|mut threads| {
+            threads.sort_by(|left, right| right.cmp(left));
+            threads.into_iter().take(keep).map(|(_, position)| position)
+        })
+        .collect()
+}
+
+/// What an apply did with the selected threads
+#[derive(Debug, Default)]
+struct Applied {
+    /// Snapshot positions deleted, in order
+    deleted: Vec<usize>,
+    unavailable: Option<String>,
+    failures: Vec<T3Failure>,
+}
+
+/// Sends deletes; the RPC session in a pass, a recorder in tests
+trait Deleter {
+    /// Prepare to delete; an error means no delete can be sent
+    fn open(&mut self) -> Result<(), String>;
+    fn delete(&mut self, thread: &str) -> Result<(), DeleteError>;
+}
+
+/// Opens one T3 session on the first delete and reuses it for the pass
+struct RpcDeleter<'a> {
+    env: &'a T3Env,
+    session: Option<Session>,
+}
+
+impl<'a> RpcDeleter<'a> {
+    fn new(env: &'a T3Env) -> Self {
+        Self { env, session: None }
+    }
+
+    fn finish(self) {
+        if let Some(session) = self.session {
+            session.close();
+        }
+    }
+}
+
+impl Deleter for RpcDeleter<'_> {
+    fn open(&mut self) -> Result<(), String> {
+        if self.session.is_none() {
+            self.session = Some(Session::open(self.env)?);
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, thread: &str) -> Result<(), DeleteError> {
+        match &mut self.session {
+            Some(session) => session.delete_thread(thread),
+            None => Err(DeleteError::Broken("no T3 session is open".into())),
+        }
+    }
+}
+
+/// Delete `selected` in order, rechecking each right before its delete
+fn apply(
+    state: &Path,
+    snapshot: &Snapshot,
+    plan: &Plan,
+    selected: &[usize],
+    cutoff: DateTime<Utc>,
+    deleter: &mut dyn Deleter,
+    stop: &dyn Fn() -> bool,
+) -> Applied {
+    let mut applied = Applied::default();
+    if let Err(reason) = deleter.open() {
+        applied.unavailable = Some(reason);
+        return applied;
+    }
+    let db = match connect(state) {
+        Ok(db) => db,
+        Err(reason) => {
+            applied.unavailable = Some(reason);
+            return applied;
+        }
+    };
+    let mut gone: HashSet<&str> = HashSet::new();
+    for &at in selected {
+        if stop() {
+            break;
+        }
+        let thread = &snapshot.threads[at];
+        // a dependent whose delete failed would go with this one
+        if plan.dependents[at]
+            .iter()
+            .any(|&child| !gone.contains(snapshot.threads[child].id.as_str()))
+        {
+            continue;
+        }
+        match recheck(&db, &thread.id, cutoff, &gone) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                applied.failures.push(T3Failure {
+                    thread: thread.id.clone(),
+                    error,
+                });
+                break;
+            }
+        }
+        match deleter.delete(&thread.id) {
+            Ok(()) => {
+                gone.insert(thread.id.as_str());
+                applied.deleted.push(at);
+            }
+            Err(error) => {
+                applied.failures.push(T3Failure {
+                    thread: thread.id.clone(),
+                    error: error.detail().to_owned(),
+                });
+                // a broken socket fails every later call too
+                if matches!(error, DeleteError::Broken(_)) {
+                    break;
+                }
+            }
+        }
+    }
+    applied
+}
+
+const RECHECK_SQL: &str = concat!(
+    "SELECT t.updated_at, t.created_at, json_valid(t.payload_json), ",
+    payload!("$.pinnedAt"),
+    ", ",
+    payload!("$.snoozedUntil"),
+    ",
+            (SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m
+             WHERE m.thread_id = t.thread_id)
+     FROM orchestration_v2_projection_threads t
+     WHERE t.thread_id = ?1 AND t.deleted_at IS NULL"
+);
+
+const DEPENDENTS_SQL: &str = concat!(
+    "SELECT t.thread_id FROM orchestration_v2_projection_threads t
+     WHERE t.deleted_at IS NULL AND (",
+    payload!("$.lineage.parentThreadId"),
+    " = ?1 OR ",
+    payload!("$.forkedFrom.threadId"),
+    " = ?1)
+     UNION
+     SELECT c.target_thread_id FROM orchestration_v2_projection_context_transfers c
+     JOIN orchestration_v2_projection_threads t ON t.thread_id = c.target_thread_id
+     WHERE c.type = 'fork' AND c.source_thread_id = ?1 AND t.deleted_at IS NULL"
+);
+
+fn busy_sql() -> String {
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
+                        WHERE thread_id = ?1 AND status NOT IN {RUN_DONE})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                        WHERE thread_id = ?1 AND status NOT IN {REQUEST_DONE})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
+                        JOIN orchestration_v2_projection_threads p ON p.thread_id = s.thread_id
+                        WHERE s.child_thread_id = ?1 AND p.deleted_at IS NULL
+                          AND s.status NOT IN {TASK_DONE})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
+                        WHERE thread_id = ?1 AND {EFFECT_BUSY})"
+    )
+}
+
+/// Whether `thread` may still be deleted: live, unpinned, not snoozed, idle
+/// since `cutoff`, not busy, and with no live dependent outside `gone`
+///
+/// The plan read the database before the first delete, and a thread can
+/// wake meanwhile; T3's delete would cancel its new run
+fn recheck(
+    db: &Connection,
+    thread: &str,
+    cutoff: DateTime<Utc>,
+    gone: &HashSet<&str>,
+) -> Result<bool, String> {
+    let read = |error: rusqlite::Error| format!("recheck before delete failed: {error}");
+    let row = db
+        .query_row(RECHECK_SQL, [thread], |row| {
+            Ok((
+                [
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(5)?,
+                ],
+                row.get::<_, Option<i64>>(2)? == Some(1),
+                row.get::<_, rusqlite::types::Value>(3)? != rusqlite::types::Value::Null,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .optional()
+        .map_err(read)?;
+    let Some((times, valid, pinned, snoozed)) = row else {
+        // deleted meanwhile
+        return Ok(false);
+    };
+    let idle = times
+        .iter()
+        .flatten()
+        .all(|time| parse_time(time).is_some_and(|time| time <= cutoff));
+    let snoozed =
+        snoozed.is_some_and(|until| parse_time(&until).is_none_or(|until| until > Utc::now()));
+    if !valid || pinned || snoozed || !idle {
+        return Ok(false);
+    }
+    let busy: bool = db
+        .query_row(&busy_sql(), [thread], |row| row.get(0))
+        .map_err(read)?;
+    if busy {
+        return Ok(false);
+    }
+    let mut statement = db.prepare_cached(DEPENDENTS_SQL).map_err(read)?;
+    let dependents = statement
+        .query_map([thread], |row| row.get::<_, String>(0))
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(read)?;
+    Ok(dependents
+        .iter()
+        .all(|dependent| gone.contains(dependent.as_str())))
+}
+
+fn report(snapshot: &Snapshot, plan: &Plan, applied: Applied) -> T3Pass {
+    let mut kept: BTreeMap<T3KeepReason, usize> = BTreeMap::new();
+    for reason in plan.kept.iter().flatten() {
+        *kept.entry(*reason).or_default() += 1;
+    }
+    let deleted: Vec<T3Deleted> = applied
+        .deleted
+        .iter()
+        .filter_map(|&at| {
+            let thread = &snapshot.threads[at];
+            Some(T3Deleted {
+                thread: thread.id.clone(),
+                title: thread.title.clone(),
+                kind: thread.kind,
+                last_activity: thread.activity?.last,
+            })
+        })
+        .collect();
+    T3Pass {
+        threads: snapshot.threads.len(),
+        eligible: plan.order.len(),
+        deferred: plan.order.len().saturating_sub(deleted.len()),
+        deleted,
+        kept,
+        unavailable: applied.unavailable,
+        failures: applied.failures,
+        storage: snapshot.storage,
+    }
+}
