@@ -16,18 +16,12 @@
 //! Git runs with a deadline and without a terminal, so a credential or host key
 //! prompt fails instead of hanging the daemon
 
-use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
-
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
+use std::process::Command;
+use std::time::Duration;
 
 use super::T3Env;
+use crate::cleanup::subprocess::{SubprocessError, SubprocessOptions, run_bounded_blocking};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest the base check's fetch of one branch may take, which T3 then
@@ -35,8 +29,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest a clone may take; the launch request waits this much longer
 pub const CLONE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const OUTPUT_LIMIT: u64 = 64 * 1024;
+const OUTPUT_LIMIT: usize = 64 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 // enough of git's stderr to say why a clone failed
 const STDERR_CHARS: usize = 400;
 
@@ -422,69 +417,40 @@ impl<'a> Git<'a> {
         args: &[&str],
         timeout: Duration,
     ) -> Result<GitOutput, String> {
-        let mut child = Command::new("git")
+        let mut command = Command::new("git");
+        command
             .args(args)
             .current_dir(dir.unwrap_or(&self.env.home))
             .env("PATH", &self.env.path)
             .env("HOME", &self.env.home)
             // fail rather than wait for a credential prompt nobody answers
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .map_err(|error| format!("could not start git: {error}"))?;
-        let stdout = collect(child.stdout.take());
-        let stderr = collect(child.stderr.take());
-
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|error| format!("could not wait for git: {error}"))?
-            {
-                break status;
+            .env("GIT_TERMINAL_PROMPT", "0");
+        let output = run_bounded_blocking(
+            command,
+            SubprocessOptions {
+                timeout,
+                output_limit: OUTPUT_LIMIT,
+                drain_timeout: DRAIN_TIMEOUT,
+                reap_timeout: REAP_TIMEOUT,
+            },
+        )
+        .map_err(|error| match error {
+            SubprocessError::Spawn(error) => format!("could not start git: {error}"),
+            SubprocessError::Wait(error) | SubprocessError::Runtime(error) => {
+                format!("could not wait for git: {error}")
             }
-            if Instant::now() >= deadline {
-                if let Ok(pid) = i32::try_from(child.id()) {
-                    let _ = kill(Pid::from_raw(-pid), Signal::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "git {} timed out after {}s",
-                    args.first().unwrap_or(&""),
-                    timeout.as_secs()
-                ));
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+            SubprocessError::TimedOut { timeout, .. } => format!(
+                "git {} timed out after {}s",
+                args.first().unwrap_or(&""),
+                timeout.as_secs()
+            ),
+        })?;
         Ok(GitOutput {
-            success: status.success(),
-            stdout: drain(&stdout),
-            stderr: drain(&stderr),
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
-}
-
-/// Read a pipe on its own thread, so a full pipe never blocks git
-fn collect(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
-    let (sender, receiver) = mpsc::channel();
-    if let Some(pipe) = pipe {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.take(OUTPUT_LIMIT).read_to_end(&mut bytes);
-            let _ = sender.send(bytes);
-        });
-    }
-    receiver
-}
-
-/// What a pipe carried, waiting briefly for a descendant that holds it open
-fn drain(receiver: &mpsc::Receiver<Vec<u8>>) -> String {
-    let bytes = receiver.recv_timeout(DRAIN_TIMEOUT).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[cfg(test)]

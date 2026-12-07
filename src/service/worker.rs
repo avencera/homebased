@@ -14,6 +14,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -35,16 +36,16 @@ use crate::run_env;
 use crate::runner;
 use crate::store::Store;
 
-/// How often the worker checks readiness and its deadlines
-const TICK: Duration = Duration::from_millis(250);
+/// How often the worker probes readiness before the service is ready
+const READY_TICK: Duration = Duration::from_millis(250);
 
 // with no readiness check, a service is up once it has run this long, so one
 // that dies at once, such as on a bad flag, fails `start` instead of passing it
 // and waking the owner with SERVICE_EXITED a moment later
 const SPAWN_SETTLE: Duration = Duration::from_secs(1);
 
-/// Ticks between reads of a stop request, which SIGTERM normally brings at once
-const STOP_POLL_TICKS: u32 = 4;
+/// Fallback DB poll for a recorded stop request when SIGTERM was missed
+const STOP_FALLBACK_POLL: Duration = Duration::from_secs(5);
 
 /// How long one port probe may take
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -70,9 +71,9 @@ pub fn spawn(home: &Home, id: ServiceId, env: &BTreeMap<String, String>) -> Resu
             Stdio::null()
         }
     };
-    let mut cmd = StdCommand::new(runner::task_run_executable()?);
-    cmd.env_clear().envs(env);
-    run_env::scrub(&mut cmd)
+    let mut std_cmd = StdCommand::new(runner::task_run_executable()?);
+    std_cmd.env_clear().envs(env);
+    run_env::scrub(&mut std_cmd)
         .arg("service-run")
         .arg("--home")
         .arg(home.root())
@@ -84,17 +85,37 @@ pub fn spawn(home: &Home, id: ServiceId, env: &BTreeMap<String, String>) -> Resu
         .stdout(Stdio::null())
         .stderr(worker_stderr);
     unsafe {
-        cmd.pre_exec(move || runner::prepare_worker(fd));
+        std_cmd.pre_exec(move || runner::prepare_worker(fd));
     }
-    let child = cmd.spawn().map_err(|err| AppError::Internal {
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mut cmd = TokioCommand::from(std_cmd);
+        // service workers must outlive daemon shutdown and restart
+        cmd.kill_on_drop(false);
+        let mut child = cmd.spawn().map_err(|err| AppError::Internal {
+            message: format!("spawn service-run: {err}"),
+        })?;
+        let pid = child.id().ok_or_else(|| AppError::Internal {
+            message: "spawned service-run exited before pid was read".into(),
+        })?;
+        // the worker holds the same open file description, so the lock stays held
+        drop(lock);
+        handle.spawn(async move {
+            // reap on Tokio's SIGCHLD driver instead of a dedicated OS thread
+            if let Err(err) = child.wait().await {
+                warn!("reap service-run: {err}");
+            }
+        });
+        return Ok(pid);
+    }
+
+    let child = std_cmd.spawn().map_err(|err| AppError::Internal {
         message: format!("spawn service-run: {err}"),
     })?;
     let pid = child.id();
-    // the worker holds the same open file description, so the lock stays held
     drop(lock);
     std::thread::spawn(move || {
         let mut child = child;
-        // reap the worker so it does not linger as a zombie of the daemon
         if let Err(err) = child.wait() {
             warn!("reap service-run: {err}");
         }
@@ -112,21 +133,24 @@ pub async fn run(home: Home, id: ServiceId, lock_fd: i32) -> Result<(), AppError
     // the service must not hold the lock, or a leftover could hide a lost worker
     fcntl(&lock, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(io::Error::from)?;
 
-    let store = Store::open_with_busy_timeout(&home.db_path(), runner::WORKER_BUSY_TIMEOUT)?;
-    let record = store
+    let store = Arc::new(Mutex::new(Store::open_with_busy_timeout(
+        &home.db_path(),
+        runner::WORKER_BUSY_TIMEOUT,
+    )?));
+    let record = runner::lock_store(&store)
         .service_record(id)?
         .ok_or(AppError::ServiceNotFound { service: id })?;
     if !record.is_live() {
         return Ok(());
     }
     if record.stop_request.is_some() {
-        store.end_service(id, ending(ServiceEnd::Stopped, None, None))?;
+        runner::lock_store(&store).end_service(id, ending(ServiceEnd::Stopped, None, None))?;
         return Ok(());
     }
 
     let paths = home.service_paths(id);
     let ending = supervise(&store, &record.service, &paths, &mut sigterm).await;
-    store.end_service(id, ending)?;
+    runner::lock_store(&store).end_service(id, ending)?;
     drop(lock);
     Ok(())
 }
@@ -151,7 +175,7 @@ enum Stop {
 }
 
 async fn supervise(
-    store: &Store,
+    store: &Arc<Mutex<Store>>,
     service: &Service,
     paths: &ServicePaths,
     sigterm: &mut tokio::signal::unix::Signal,
@@ -190,9 +214,19 @@ async fn supervise(
         return ending(ServiceEnd::NotReady, exit, Some("exited at once".into()));
     };
     let identity = cleanup::process_identity(Pid::from_raw(pgid)).ok();
-    let mut ready = false;
-    if let Err(err) = store.set_service_started(service.id, identity, ready, Utc::now()) {
-        warn!(id = %service.id, "record service start: {err}");
+    let started_res = {
+        let store = store.clone();
+        let id = service.id;
+        let now = Utc::now();
+        tokio::task::spawn_blocking(move || {
+            runner::lock_store(&store).set_service_started(id, identity, false, now)
+        })
+        .await
+    };
+    match started_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(id = %service.id, "record service start: {err}"),
+        Err(err) => warn!(id = %service.id, "record service start task: {err}"),
     }
 
     let started = Instant::now();
@@ -200,41 +234,75 @@ async fn supervise(
     // a standing service has no lifetime limit
     let max_deadline = service.max().map(|max| started + max);
     let mut probe = Probe::new(&service.readiness, &paths.output, started);
-    let mut tick = time::interval(TICK);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut ticks: u32 = 0;
-    let stop = loop {
+    let mut stop_poll = time::interval(STOP_FALLBACK_POLL);
+    stop_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut stop_check: Option<tokio::task::JoinHandle<bool>> = None;
+
+    // phase 1: poll readiness every 250ms only until the service is ready
+    let mut ready_tick = time::interval(READY_TICK);
+    ready_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let early_stop = loop {
         tokio::select! {
             status = child.wait() => {
                 let exit = runner::status_to_reason(status).ok();
                 // the leader is gone, but what it started may still hold the port
                 runner::cleanup_process_group(pgid).await;
-                return match ready {
-                    true => ending(ServiceEnd::Exited, exit, None),
-                    false => ending(ServiceEnd::NotReady, exit, Some("exited before it was ready".into())),
-                };
+                return ending(ServiceEnd::NotReady, exit, Some("exited before it was ready".into()));
             }
-            _ = sigterm.recv() => break Stop::Signalled,
-            _ = tick.tick() => {
-                ticks = ticks.wrapping_add(1);
-                let now = Instant::now();
-                if !ready && probe.ready().await {
-                    ready = true;
-                    if let Err(err) = store.set_service_ready(service.id, Utc::now()) {
-                        warn!(id = %service.id, "record service ready: {err}");
-                    }
+            _ = sigterm.recv() => break Some(Stop::Signalled),
+            () = sleep_deadline(max_deadline) => break Some(Stop::MaxElapsed),
+            () = time::sleep_until(ready_deadline) => {
+                if probe.ready().await {
+                    record_ready(store, service.id).await;
+                    break None;
                 }
-                if !ready && now >= ready_deadline {
-                    break Stop::NotReady;
+                break Some(Stop::NotReady);
+            }
+            _ = ready_tick.tick() => {
+                if probe.ready().await {
+                    record_ready(store, service.id).await;
+                    break None;
                 }
-                if max_deadline.is_some_and(|deadline| now >= deadline) {
-                    break Stop::MaxElapsed;
+            }
+            checked = runner::next_handle(&mut stop_check) => {
+                if matches!(checked, Ok(true)) {
+                    break Some(Stop::Signalled);
                 }
-                if ticks.is_multiple_of(STOP_POLL_TICKS) && stop_requested(store, service.id) {
-                    break Stop::Signalled;
+            }
+            _ = stop_poll.tick() => {
+                if stop_check.is_none() {
+                    stop_check = Some(spawn_stop_check(store, service.id));
                 }
             }
         }
+    };
+
+    // phase 2: once ready, stop 250ms ticks and sleep until exit, signal,
+    // max_deadline, or the slow fallback DB check
+    let stop = match early_stop {
+        Some(stop) => stop,
+        None => loop {
+            tokio::select! {
+                status = child.wait() => {
+                    let exit = runner::status_to_reason(status).ok();
+                    // the leader is gone, but what it started may still hold the port
+                    runner::cleanup_process_group(pgid).await;
+                    return ending(ServiceEnd::Exited, exit, None);
+                }
+                _ = sigterm.recv() => break Stop::Signalled,
+                () = sleep_deadline(max_deadline) => break Stop::MaxElapsed,
+                checked = runner::next_handle(&mut stop_check) => {
+                    if matches!(checked, Ok(true)) {
+                        break Stop::Signalled;
+                    }
+                }
+                _ = stop_poll.tick() => {
+                    if stop_check.is_none() {
+                        stop_check = Some(spawn_stop_check(store, service.id));
+                    }
+                }
+            }
+        },
     };
 
     let (_, natural) = runner::cancel_child_group(&mut child, pgid).await;
@@ -258,6 +326,30 @@ async fn supervise(
             Some("the worker was sent SIGTERM".into()),
         ),
     }
+}
+
+async fn sleep_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn record_ready(store: &Arc<Mutex<Store>>, id: ServiceId) {
+    let store = store.clone();
+    let now = Utc::now();
+    match tokio::task::spawn_blocking(move || runner::lock_store(&store).set_service_ready(id, now))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(%id, "record service ready: {err}"),
+        Err(err) => warn!(%id, "record service ready task: {err}"),
+    }
+}
+
+fn spawn_stop_check(store: &Arc<Mutex<Store>>, id: ServiceId) -> tokio::task::JoinHandle<bool> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || stop_requested(&runner::lock_store(&store), id))
 }
 
 fn stop_requested(store: &Store, id: ServiceId) -> bool {

@@ -32,7 +32,7 @@
 //! The calls block on system calls and sleeps for up to
 //! [`CleanupTiming::deadline`], so async callers run them on a blocking thread
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
@@ -50,6 +50,7 @@ mod descendants;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod subprocess;
 #[cfg(test)]
 mod tests;
 
@@ -120,6 +121,20 @@ pub fn process_identity(pid: Pid) -> io::Result<ProcessIdentity> {
     }
 }
 
+/// Whether `pid` is a `task-run` worker started for `id`
+#[must_use]
+pub(crate) fn is_task_worker(pid: Pid, id: TaskId) -> bool {
+    let Some(args) = os::command_args(pid) else {
+        return false;
+    };
+    let id_bytes = id.to_string().into_bytes();
+    let has_subcommand = args.iter().any(|arg| arg.as_slice() == b"task-run");
+    let has_id = args
+        .windows(2)
+        .any(|pair| pair[0].as_slice() == b"--id" && pair[1] == id_bytes);
+    has_subcommand && has_id
+}
+
 /// Every live process whose `HOMEBASED_TASK_ID` is `marker`
 ///
 /// The same scan a sweep starts with, without signalling anything. Processes
@@ -147,6 +162,88 @@ pub fn marked_processes(marker: TaskId) -> io::Result<Vec<ProcessIdentity>> {
         }
     }
     Ok(found)
+}
+
+/// Live processes in `candidate_pids` that carry a `HOMEBASED_TASK_ID` in `markers`
+///
+/// Inspects only `candidate_pids` without listing the host process table
+pub(crate) fn marked_pids_in_subset_with<S: ProcessSource>(
+    source: &mut S,
+    candidate_pids: &HashSet<i32>,
+    markers: &HashSet<TaskId>,
+) -> HashMap<TaskId, HashSet<i32>> {
+    if candidate_pids.is_empty() || markers.is_empty() {
+        return HashMap::new();
+    }
+    let by_bytes: HashMap<Vec<u8>, TaskId> = markers
+        .iter()
+        .map(|id| (id.to_string().into_bytes(), *id))
+        .collect();
+    let mut found: HashMap<TaskId, HashSet<i32>> = HashMap::new();
+    for &raw_pid in candidate_pids {
+        if raw_pid <= 0 {
+            continue;
+        }
+        let pid = Pid::from_raw(raw_pid);
+        let Read::Found(environment) = source.environment(pid) else {
+            continue;
+        };
+        let matched: Vec<TaskId> = environment
+            .task_id_values()
+            .filter_map(|value| by_bytes.get(value).copied())
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        if matches!(source.info(pid), Read::Found(_)) {
+            for task in matched {
+                found.entry(task).or_default().insert(raw_pid);
+            }
+        }
+    }
+    found
+}
+
+/// Which tasks in `markers` have at least one live marked process, in a single
+/// pass over the host process table
+///
+/// Stops scanning early once every task in `markers` has been seen live
+pub(crate) fn marked_tasks_present_with<S: ProcessSource>(
+    source: &mut S,
+    markers: &HashSet<TaskId>,
+) -> io::Result<HashSet<TaskId>> {
+    if markers.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut remaining: HashMap<Vec<u8>, TaskId> = markers
+        .iter()
+        .map(|id| (id.to_string().into_bytes(), *id))
+        .collect();
+    let mut present = HashSet::new();
+    for pid in source.list()? {
+        if remaining.is_empty() {
+            break;
+        }
+        let Read::Found(environment) = source.environment(pid) else {
+            continue;
+        };
+        let matched: Vec<Vec<u8>> = environment
+            .task_id_values()
+            .filter(|value| remaining.contains_key(*value))
+            .map(<[u8]>::to_vec)
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        if matches!(source.info(pid), Read::Found(_)) {
+            for key in matched {
+                if let Some(task) = remaining.remove(&key) {
+                    present.insert(task);
+                }
+            }
+        }
+    }
+    Ok(present)
 }
 
 /// Consecutive empty scans that finish cleanup even when listed processes
@@ -673,14 +770,18 @@ impl Environment {
         self.entries().next().is_none()
     }
 
-    /// Whether any `HOMEBASED_TASK_ID` entry names `marker`
-    fn carries(&self, marker: &[u8]) -> bool {
-        self.entries().any(|entry| {
+    /// Values of all `HOMEBASED_TASK_ID` entries in the block
+    fn task_id_values(&self) -> impl Iterator<Item = &[u8]> {
+        self.entries().filter_map(|entry| {
             entry
                 .strip_prefix(run_env::TASK_ID.as_bytes())
                 .and_then(|rest| rest.strip_prefix(b"="))
-                .is_some_and(|value| value == marker)
         })
+    }
+
+    /// Whether any `HOMEBASED_TASK_ID` entry names `marker`
+    fn carries(&self, marker: &[u8]) -> bool {
+        self.task_id_values().any(|value| value == marker)
     }
 }
 

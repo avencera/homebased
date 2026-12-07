@@ -6,24 +6,23 @@
 //! sends unconditionally
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use tracing::warn;
 
 use super::claude_inbox::{ClaudeInbox, ClaudeSession};
 use super::send_check::{SendFailure, SendGate};
 use super::session_files::Missing;
 use super::stale_context::{CodexRollouts, ContextUse, Resumption};
+use crate::cleanup::subprocess::{
+    SubprocessError, SubprocessOptions, run_on_runtime, wait_bounded,
+};
 use crate::daemon::compaction_log::{self, Trigger};
 use crate::domain::{ActiveTurn, TaskEnv, ThreadId};
 use crate::error::AppError;
@@ -47,8 +46,11 @@ const COMPACTION_HOLD_LIMIT: TimeDelta = TimeDelta::minutes(12);
 /// Extra time to reap a child after its process group receives SIGKILL.
 const QUEUE_REAP_TIMEOUT_SECS: u64 = 2;
 
-/// Maximum drain wait for each of stdout and stderr after direct-child exit.
+/// Maximum drain wait for stdout and stderr after direct-child exit
 const QUEUE_PIPE_DRAIN_TIMEOUT_SECS: u64 = 2;
+
+/// Maximum bytes retained per stream from one `codex queue` attempt
+const QUEUE_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 /// Check immutable origin context before reserving a command attempt
 pub(crate) fn check_saved_callback(context: &CallbackContext) -> Result<(), String> {
@@ -816,9 +818,9 @@ fn queue_command_once(
     }
 }
 
-/// Drive one child to completion or deadline. Drains stdout/stderr on helper
-/// threads so a chatty child cannot deadlock a filled pipe, and kills the
-/// process group when the deadline elapses
+/// Drive one child to completion or deadline. Drains stdout/stderr
+/// asynchronously on Tokio's reactor so a chatty child cannot deadlock a filled
+/// pipe, and kills the process group when the deadline elapses
 pub(super) fn run_command_deadline(
     cmd: &mut Command,
     timeout: Duration,
@@ -849,92 +851,49 @@ pub(super) fn run_command_deadline(
         Err(SendFailure::Failed(message) | SendFailure::Held(message)) => return Err(message),
     }
     clear_close_on_exec(lock_fd).map_err(|err| format!("prepare delivery lock: {err}"))?;
-    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
-    // the queue process and any descendants now own the locked open-file
-    // description; the daemon must not keep its inherited copy alive
-    drop(lock);
-    let pid = child.id() as i32;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "missing stdout".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "missing stderr".to_string())?;
-    let (tx_out, rx_out) = mpsc::channel();
-    let (tx_err, rx_err) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut stdout = stdout;
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx_out.send(buf);
-    });
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut stderr = stderr;
-        let _ = stderr.read_to_end(&mut buf);
-        let _ = tx_err.send(buf);
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                return Err(terminate_timed_out_child(
-                    &mut child, pid, timeout, &rx_out, &rx_err,
-                ));
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(err) => return Err(err.to_string()),
-        }
+    let owned = std::mem::replace(cmd, Command::new(""));
+    let options = SubprocessOptions {
+        timeout,
+        output_limit: QUEUE_OUTPUT_LIMIT,
+        drain_timeout: Duration::from_secs(QUEUE_PIPE_DRAIN_TIMEOUT_SECS),
+        reap_timeout: Duration::from_secs(QUEUE_REAP_TIMEOUT_SECS),
     };
-
-    let drain_timeout = Duration::from_secs(QUEUE_PIPE_DRAIN_TIMEOUT_SECS);
-    let stdout = rx_out.recv_timeout(drain_timeout).unwrap_or_default();
-    let stderr = rx_err.recv_timeout(drain_timeout).unwrap_or_default();
-    Ok(Some(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    }))
-}
-
-fn terminate_timed_out_child(
-    child: &mut Child,
-    pid: i32,
-    timeout: Duration,
-    stdout: &mpsc::Receiver<Vec<u8>>,
-    stderr: &mpsc::Receiver<Vec<u8>>,
-) -> String {
-    // kill the whole group, then reap; never leave an unbounded wait
-    let _ = kill(Pid::from_raw(-pid), Signal::SIGKILL);
-    let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-    let reap_deadline = Instant::now() + Duration::from_secs(QUEUE_REAP_TIMEOUT_SECS);
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let _ = stdout.recv_timeout(Duration::from_millis(100));
-                let _ = stderr.recv_timeout(Duration::from_millis(100));
-                let timeout_secs = timeout.as_secs();
-                let exit = status
-                    .code()
-                    .unwrap_or_else(|| status.signal().unwrap_or(-1));
-
-                return format!("codex queue timed out after {timeout_secs}s (exit={exit})");
-            }
-            Ok(None) if Instant::now() >= reap_deadline => {
-                let timeout_secs = timeout.as_secs();
-                return format!(
-                    "codex queue timed out after {timeout_secs}s and child did not reap"
-                );
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(err) => return err.to_string(),
+    let output = run_on_runtime(async move {
+        let mut command = tokio::process::Command::from(owned);
+        command.kill_on_drop(true);
+        let child = command.spawn().map_err(SubprocessError::Spawn)?;
+        // the queue process and any descendants now own the locked open-file
+        // description; the daemon must not keep its inherited copy alive
+        drop(lock);
+        wait_bounded(child, options).await
+    })
+    .map_err(|error| match error {
+        SubprocessError::Spawn(err)
+        | SubprocessError::Wait(err)
+        | SubprocessError::Runtime(err) => err.to_string(),
+        SubprocessError::TimedOut {
+            timeout,
+            exit: Some(status),
+        } => {
+            let timeout_secs = timeout.as_secs();
+            let exit = status
+                .code()
+                .unwrap_or_else(|| status.signal().unwrap_or(-1));
+            format!("codex queue timed out after {timeout_secs}s (exit={exit})")
         }
-    }
+        SubprocessError::TimedOut {
+            timeout,
+            exit: None,
+        } => {
+            let timeout_secs = timeout.as_secs();
+            format!("codex queue timed out after {timeout_secs}s and child did not reap")
+        }
+    })?;
+    Ok(Some(std::process::Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    }))
 }
 
 fn clear_close_on_exec(fd: i32) -> io::Result<()> {
