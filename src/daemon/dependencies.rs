@@ -286,8 +286,8 @@ pub(super) async fn cancel(
 /// waits on something outside the store
 pub(super) async fn run(state: AppState) {
     let changes = StoreChanges::subscribe(&state.store).await;
-    let mut retries: HashMap<TaskId, Retry> = HashMap::new();
-    let mut job_retries: HashMap<JobId, Retry> = HashMap::new();
+    let mut retries: Backoffs<TaskId> = Backoffs::default();
+    let mut job_retries: Backoffs<JobId> = Backoffs::default();
     let mut next = None;
     loop {
         changes.changed_or(next).await;
@@ -302,51 +302,97 @@ pub(super) async fn run(state: AppState) {
                 warn!("job dependency release: {error}");
                 Pace::Poll
             });
-        next = wake_at(tasks.or(jobs), &retries, &job_retries, Instant::now());
+        next = wake_at(
+            tasks.or(jobs),
+            earliest(retries.take_held(), job_retries.take_held()),
+            Instant::now(),
+        );
     }
 }
 
-/// When the release loop runs its next pass without a commit: at the earliest
-/// backoff still ahead, and within [`POLL_INTERVAL`] while a route waits on
-/// something outside the store
-///
-/// A backoff that already passed stays in its map while its route makes no
-/// new attempt, such as a CI job with no free slot, so it never counts
-fn wake_at(
-    pace: Pace,
-    retries: &HashMap<TaskId, Retry>,
-    job_retries: &HashMap<JobId, Retry>,
-    now: Instant,
-) -> Option<Instant> {
-    let backoff = earliest(
-        retries
-            .values()
-            .filter_map(|retry| retry.waiting_until(now))
-            .min(),
-        job_retries
-            .values()
-            .filter_map(|retry| retry.waiting_until(now))
-            .min(),
-    );
+/// When the release loop runs its next pass without a commit: when the
+/// earliest backoff that held back an attempt in this pass ends, at once if
+/// it ended during the pass, and within [`POLL_INTERVAL`] while a route waits
+/// on something outside the store
+fn wake_at(pace: Pace, held: Option<Instant>, now: Instant) -> Option<Instant> {
     match pace {
-        Pace::Poll => earliest(backoff, Some(now + POLL_INTERVAL)),
-        Pace::Commit => backoff,
+        Pace::Poll => earliest(held, Some(now + POLL_INTERVAL)),
+        Pace::Commit => held,
+    }
+}
+
+/// The backoffs of routes whose last attempt failed
+///
+/// A backoff that already passed stays while its route makes no new attempt,
+/// such as a CI job with no free slot, so only one that held back an attempt
+/// wakes the loop
+struct Backoffs<K> {
+    retries: HashMap<K, Retry>,
+    /// The earliest end of a backoff that held back an attempt since the last
+    /// [`Backoffs::take_held`]
+    held: Option<Instant>,
+}
+
+impl<K> Default for Backoffs<K> {
+    fn default() -> Self {
+        Self {
+            retries: HashMap::new(),
+            held: None,
+        }
+    }
+}
+
+impl<K: Eq + Hash + Copy + fmt::Display> Backoffs<K> {
+    /// Whether `key`'s last attempt failed too recently to try again
+    fn holds(&mut self, key: K) -> bool {
+        let Some(until) = self
+            .retries
+            .get(&key)
+            .and_then(|retry| retry.waiting_until(Instant::now()))
+        else {
+            return false;
+        };
+        self.held = earliest(self.held, Some(until));
+        true
+    }
+
+    /// Forget a backoff after a successful attempt, or extend it after a failure
+    fn record(&mut self, key: K, result: Result<(), AppError>, deferred: &str) {
+        let Err(error) = result else {
+            self.retries.remove(&key);
+            return;
+        };
+        // a held remote task may wait days for a sleeping machine
+        if matches!(error, AppError::MachineUnavailable { .. }) {
+            debug!(%key, "{deferred}: {error}");
+        } else {
+            warn!(%key, "{deferred}: {error}");
+        }
+        let retry = Retry::after_failure(self.retries.get(&key).copied(), Instant::now());
+        self.retries.insert(key, retry);
+    }
+
+    /// Drop the backoffs of routes that are no longer held
+    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.retries.retain(|key, _| keep(key));
+    }
+
+    /// The earliest end of a backoff that held back an attempt since the last call
+    fn take_held(&mut self) -> Option<Instant> {
+        self.held.take()
     }
 }
 
 /// Send each held job whose tasks all succeeded, end each one whose task
 /// ended any other way, and resend each sent job its authority has not
 /// confirmed
-async fn settle_jobs(
-    state: &AppState,
-    retries: &mut HashMap<JobId, Retry>,
-) -> Result<Pace, AppError> {
+async fn settle_jobs(state: &AppState, retries: &mut Backoffs<JobId>) -> Result<Pace, AppError> {
     let routes = call(&state.store, |reply| StoreMsg::HeldJobRoutes { reply }).await?;
-    retries.retain(|job, _| routes.iter().any(|route| route.job == *job));
+    retries.retain(|job| routes.iter().any(|route| route.job == *job));
     let mut placing = Vec::new();
     for route in routes {
         let job = route.job;
-        if backing_off(retries, job) {
+        if retries.holds(job) {
             continue;
         }
         let _guard = state.locks.job_submissions.lock(job).await;
@@ -393,7 +439,7 @@ async fn settle_jobs(
             _ => continue,
         };
         let sent = queue_api::send_job(state, route).await.map(|_| ());
-        record_attempt(retries, job, sent, "held job send deferred");
+        retries.record(job, sent, "held job send deferred");
     }
     // a CI job waits for a free slot on some machine, which no commit here shows
     let pace = if placing.is_empty() {
@@ -402,7 +448,7 @@ async fn settle_jobs(
         Pace::Poll
     };
     for (job, sent) in super::ci_api::place_ready(state, &placing).await? {
-        record_attempt(retries, job, sent, "CI job send deferred");
+        retries.record(job, sent, "CI job send deferred");
     }
     Ok(pace)
 }
@@ -587,7 +633,7 @@ async fn local_callback(
 /// a timed-out launch or a daemon stop, is resumed first. A cancelled held
 /// task is itself an ending for tasks held on it, so the pass repeats until it
 /// cancels nothing
-async fn settle(state: &AppState, retries: &mut HashMap<TaskId, Retry>) -> Result<Pace, AppError> {
+async fn settle(state: &AppState, retries: &mut Backoffs<TaskId>) -> Result<Pace, AppError> {
     let unstarted = call(&state.store, |reply| StoreMsg::UnstartedDependentTasks {
         reply,
     })
@@ -597,7 +643,7 @@ async fn settle(state: &AppState, retries: &mut HashMap<TaskId, Retry>) -> Resul
     }
     loop {
         let routes = call(&state.store, |reply| StoreMsg::HeldRoutes { reply }).await?;
-        retries.retain(|task, _| {
+        retries.retain(|task| {
             unstarted.contains(task) || routes.iter().any(|held| held.route.task == *task)
         });
         let mut cancelled = false;
@@ -661,7 +707,7 @@ async fn settle(state: &AppState, retries: &mut HashMap<TaskId, Retry>) -> Resul
 /// backing off after a failed launch keeps its place and its room
 async fn release_by_memory(
     state: &AppState,
-    retries: &mut HashMap<TaskId, Retry>,
+    retries: &mut Backoffs<TaskId>,
     unreachable: &mut HashSet<MachineId>,
     mut ready: Vec<(OriginRoute, MemPeak, Priority)>,
 ) -> Result<(), AppError> {
@@ -693,7 +739,7 @@ async fn release_by_memory(
         .map(|(route, peak, _)| TaskCandidate {
             task: route.task,
             peak: *peak,
-            backing_off: backing_off(retries, route.task),
+            backing_off: retries.holds(route.task),
         })
         .collect();
     let admitted = call(&state.memory, |reply| MemoryMsg::AdmitTasks {
@@ -733,14 +779,14 @@ enum Release {
 /// earlier in this pass waits for the next pass
 async fn retry_release(
     state: &AppState,
-    retries: &mut HashMap<TaskId, Retry>,
+    retries: &mut Backoffs<TaskId>,
     unreachable: &mut HashSet<MachineId>,
     route: OriginRoute,
     waits_for_machine: bool,
 ) -> Release {
     let task = route.task;
     let machine = route.execution_machine;
-    if backing_off(retries, task) || unreachable.contains(&machine) {
+    if retries.holds(task) || unreachable.contains(&machine) {
         return Release::Settled;
     }
     let released = if route.origin_machine == machine {
@@ -756,15 +802,15 @@ async fn retry_release(
     } else {
         Release::Settled
     };
-    record_attempt(retries, task, released, "held task launch deferred");
+    retries.record(task, released, "held task launch deferred");
     outcome
 }
 
 /// Start the worker of a released local task unless its last attempt failed too recently
 ///
 /// The supervisor leaves a task whose worker already started alone
-async fn retry_resume(state: &AppState, retries: &mut HashMap<TaskId, Retry>, task: TaskId) {
-    if backing_off(retries, task) {
+async fn retry_resume(state: &AppState, retries: &mut Backoffs<TaskId>, task: TaskId) {
+    if retries.holds(task) {
         return;
     }
     let resumed = call(&state.supervisor, |reply| SupervisorMsg::ResumeLocal {
@@ -772,39 +818,7 @@ async fn retry_resume(state: &AppState, retries: &mut HashMap<TaskId, Retry>, ta
         reply,
     })
     .await;
-    record_attempt(
-        retries,
-        task,
-        resumed.map(|_| ()),
-        "released task launch deferred",
-    );
-}
-
-fn backing_off<K: Eq + Hash>(retries: &HashMap<K, Retry>, task: K) -> bool {
-    retries
-        .get(&task)
-        .is_some_and(|retry| !retry.ready(Instant::now()))
-}
-
-/// Forget a task's backoff after a successful attempt, or extend it after a failure
-fn record_attempt<K: Eq + Hash + Copy + fmt::Display>(
-    retries: &mut HashMap<K, Retry>,
-    task: K,
-    result: Result<(), AppError>,
-    deferred: &str,
-) {
-    let Err(error) = result else {
-        retries.remove(&task);
-        return;
-    };
-    // a held remote task may wait days for a sleeping machine
-    if matches!(error, AppError::MachineUnavailable { .. }) {
-        debug!(%task, "{deferred}: {error}");
-    } else {
-        warn!(%task, "{deferred}: {error}");
-    }
-    let retry = Retry::after_failure(retries.get(&task).copied(), Instant::now());
-    retries.insert(task, retry);
+    retries.record(task, resumed.map(|_| ()), "released task launch deferred");
 }
 
 /// Cancel a waiting held route and deliver its terminal event
@@ -829,40 +843,47 @@ async fn cancel_held(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::time::Duration;
 
     use tokio::time::Instant;
 
-    use super::{POLL_INTERVAL, Pace, wake_at};
-    use crate::daemon::event_sender::Retry;
+    use super::{Backoffs, POLL_INTERVAL, Pace, Retry, wake_at};
     use crate::domain::TaskId;
-    use crate::queue::JobId;
+    use crate::error::AppError;
 
     #[test]
-    fn a_passed_backoff_never_wakes_the_release_loop_at_once() {
-        let now = Instant::now();
-        let task = TaskId::new();
-        let job = JobId::new();
-        // a CI job that failed a send long ago and now waits for a free slot
-        // keeps its passed backoff
-        let passed = Retry::after_failure(None, now - Duration::from_secs(10));
-        let jobs = HashMap::from([(job, passed)]);
-        let mut tasks = HashMap::new();
-        assert_eq!(wake_at(Pace::Commit, &tasks, &jobs, now), None);
-        assert_eq!(
-            wake_at(Pace::Poll, &tasks, &jobs, now),
-            Some(now + POLL_INTERVAL)
+    fn only_a_backoff_that_held_back_an_attempt_wakes_the_release_loop() {
+        let start = Instant::now();
+        let waiting = TaskId::new();
+        let idle = TaskId::new();
+        let mut backoffs = Backoffs::default();
+        // a route that failed long ago and now waits on something else, such
+        // as a CI slot, keeps its passed backoff
+        backoffs.retries.insert(
+            idle,
+            Retry::after_failure(None, start - Duration::from_secs(60)),
         );
+        backoffs.record(waiting, Err(AppError::DaemonBusy), "test");
+        let until = backoffs.retries[&waiting].waiting_until(start).unwrap();
 
-        let ahead = Retry::after_failure(Some(passed), now);
-        tasks.insert(task, ahead);
-        let until = ahead.waiting_until(now).unwrap();
-        assert!(until > now);
-        assert_eq!(wake_at(Pace::Commit, &tasks, &jobs, now), Some(until));
+        assert!(!backoffs.holds(idle));
+        assert!(backoffs.holds(waiting));
+        let held = backoffs.take_held();
+        assert_eq!(held, Some(until));
+        assert_eq!(backoffs.take_held(), None);
+
+        // a pass that outlasts the backoff it was held back by passes again at once
+        let after = until + Duration::from_millis(1);
+        assert_eq!(wake_at(Pace::Commit, held, after), Some(until));
+        assert!(wake_at(Pace::Commit, held, after).unwrap() < after);
+        assert_eq!(wake_at(Pace::Commit, None, after), None);
         assert_eq!(
-            wake_at(Pace::Poll, &tasks, &jobs, now),
-            Some(until.min(now + POLL_INTERVAL))
+            wake_at(Pace::Poll, None, after),
+            Some(after + POLL_INTERVAL)
+        );
+        assert_eq!(
+            wake_at(Pace::Poll, held, start),
+            Some(until.min(start + POLL_INTERVAL))
         );
     }
 }
