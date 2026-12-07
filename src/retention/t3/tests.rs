@@ -1,17 +1,21 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tungstenite::Message;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio_websockets::{Message, ServerBuilder};
 use uuid::Uuid;
 
 use super::session::{DeleteError, command_id};
@@ -285,7 +289,7 @@ struct MockT3 {
     origin: String,
     seen: Arc<Mutex<Seen>>,
     refuse: Arc<Mutex<HashSet<String>>>,
-    stop: Arc<AtomicBool>,
+    stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -304,35 +308,49 @@ struct Server {
 
 impl MockT3 {
     fn start(state: PathBuf, refuse: &[&str], version: Option<&str>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", std_listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let stop = Arc::new(AtomicBool::new(false));
         let refuse = Arc::new(Mutex::new(
             refuse.iter().map(|id| (*id).to_owned()).collect(),
         ));
-        let server = Server {
+        let server = Arc::new(Server {
             state,
             refuse: Arc::clone(&refuse),
             receipts: Mutex::new(HashMap::new()),
             seen: Arc::clone(&seen),
             version: version.map(str::to_owned),
-        };
-        let stopped = Arc::clone(&stop);
+        });
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let worker = thread::spawn(move || {
-            while !stopped.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => serve(stream, &server),
-                    Err(_) => thread::sleep(Duration::from_millis(5)),
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = TcpListener::from_std(std_listener).unwrap();
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else {
+                                break;
+                            };
+                            let server = Arc::clone(&server);
+                            tokio::spawn(async move {
+                                serve(stream, server).await;
+                            });
+                        }
+                    }
                 }
-            }
+            });
         });
         Self {
             origin,
             seen,
             refuse,
-            stop,
+            stop: Some(stop_tx),
             worker: Some(worker),
         }
     }
@@ -357,27 +375,31 @@ impl MockT3 {
 
 impl Drop for MockT3 {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
-fn serve(mut stream: TcpStream, server: &Server) {
-    let seen = &server.seen;
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if stream.read_exact(&mut byte).is_err() {
-            return;
-        }
+        stream.read_exact(&mut byte).await?;
         head.push(byte[0]);
     }
+    Ok(head)
+}
+
+async fn serve(mut stream: TcpStream, server: Arc<Server>) {
+    let seen = &server.seen;
+    let Ok(Ok(head)) = tokio::time::timeout(Duration::from_secs(5), read_head(&mut stream)).await
+    else {
+        return;
+    };
     let text = String::from_utf8_lossy(&head).into_owned();
     let path = text
         .split_whitespace()
@@ -395,32 +417,36 @@ fn serve(mut stream: TcpStream, server: &Server) {
         if let Some(version) = &server.version {
             descriptor["serverVersion"] = json!(version);
         }
-        respond(&mut stream, &descriptor);
+        respond(&mut stream, &descriptor).await;
     } else if path.starts_with("/api/auth/websocket-ticket") {
         let length = header("content-length").map_or(0, |value| value.parse().unwrap());
         let mut body = vec![0; length];
-        let _ = stream.read_exact(&mut body);
+        let _ = stream.read_exact(&mut body).await;
         let bearer = header("authorization").unwrap_or_default();
         seen.lock().unwrap().tickets.push(bearer);
-        respond(&mut stream, &json!({ "ticket": "fake ticket/+" }));
+        respond(&mut stream, &json!({ "ticket": "fake ticket/+" })).await;
     } else if path.starts_with("/ws?") {
         assert!(path.contains("wsTicket=fake%20ticket%2F%2B"), "{path}");
         assert!(path.contains("orchestrationProtocol=2"), "{path}");
         seen.lock().unwrap().sockets += 1;
         let replay = Replay {
-            head: Cursor::new(head),
+            head,
+            offset: 0,
             stream,
         };
-        let Ok(mut socket) = tungstenite::accept(replay) else {
+        let Ok((_, mut socket)) = ServerBuilder::new().accept(replay).await else {
             return;
         };
         let db = Connection::open(&server.state).unwrap();
         let mut sequence = 0;
-        while let Ok(message) = socket.read() {
-            let Message::Text(text) = message else {
+        while let Some(Ok(message)) = socket.next().await {
+            if message.is_close() {
+                break;
+            }
+            let Some(text) = message.as_text() else {
                 continue;
             };
-            let request: Value = serde_json::from_str(text.as_str()).unwrap();
+            let request: Value = serde_json::from_str(text).unwrap();
             if request["_tag"] != "Request" {
                 continue;
             }
@@ -430,25 +456,28 @@ fn serve(mut stream: TcpStream, server: &Server) {
             let command = payload["commandId"].as_str().unwrap().to_owned();
             seen.lock().unwrap().deletes.push(payload);
             // a ping before each reply, which the client must answer
-            let _ = socket.send(Message::text(json!({ "_tag": "Ping" }).to_string()));
-            let mut receipts = server.receipts.lock().unwrap();
-            let accepted = match receipts.get(&command) {
-                Some(&accepted) => accepted,
-                None => {
-                    let accepted = !server.refuse.lock().unwrap().contains(&thread);
-                    if accepted {
-                        db.execute(
-                            "UPDATE orchestration_v2_projection_threads SET deleted_at = ?2
-                             WHERE thread_id = ?1",
-                            params![thread, stamp(Utc::now())],
-                        )
-                        .unwrap();
+            let _ = socket
+                .send(Message::text(json!({ "_tag": "Ping" }).to_string()))
+                .await;
+            let accepted = {
+                let mut receipts = server.receipts.lock().unwrap();
+                match receipts.get(&command) {
+                    Some(&accepted) => accepted,
+                    None => {
+                        let accepted = !server.refuse.lock().unwrap().contains(&thread);
+                        if accepted {
+                            db.execute(
+                                "UPDATE orchestration_v2_projection_threads SET deleted_at = ?2
+                                 WHERE thread_id = ?1",
+                                params![thread, stamp(Utc::now())],
+                            )
+                            .unwrap();
+                        }
+                        receipts.insert(command, accepted);
+                        accepted
                     }
-                    receipts.insert(command, accepted);
-                    accepted
                 }
             };
-            drop(receipts);
             let exit = if accepted {
                 sequence += 1;
                 json!({ "_tag": "Success", "value": { "sequence": sequence } })
@@ -458,43 +487,60 @@ fn serve(mut stream: TcpStream, server: &Server) {
                 }}]})
             };
             let reply = json!({ "_tag": "Exit", "requestId": request["id"], "exit": exit });
-            let _ = socket.send(Message::text(reply.to_string()));
+            let _ = socket.send(Message::text(reply.to_string())).await;
         }
     }
 }
 
-fn respond(stream: &mut TcpStream, body: &Value) {
+async fn respond(stream: &mut TcpStream, body: &Value) {
     let body = body.to_string();
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
 }
 
 /// A stream that first replays the header bytes routing already read
 struct Replay {
-    head: Cursor<Vec<u8>>,
+    head: Vec<u8>,
+    offset: usize,
     stream: TcpStream,
 }
 
-impl Read for Replay {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self.head.read(buf)? {
-            0 => self.stream.read(buf),
-            read => Ok(read),
+impl AsyncRead for Replay {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.head.len() {
+            let remaining = &self.head[self.offset..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            self.offset += take;
+            return Poll::Ready(Ok(()));
         }
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
-impl Write for Replay {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.stream.write(buf)
+impl AsyncWrite for Replay {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stream.flush()
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 

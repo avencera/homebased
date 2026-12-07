@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use flate2::read::MultiGzDecoder;
+use sha2::{Digest, Sha256};
 use tar::{Archive, EntryType};
 
 use crate::error::AppError;
@@ -15,6 +16,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: u64 = 4096;
 const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default GitHub repository that hosts release assets
@@ -35,6 +37,8 @@ pub struct UpdatePlan {
     pub dest: PathBuf,
     /// Archive URL
     pub url: String,
+    /// SHA-256 checksum asset URL
+    pub checksum_url: String,
 }
 
 /// Inputs that resolve an [`UpdatePlan`]
@@ -82,20 +86,26 @@ pub fn plan(request: &UpdateRequest) -> Result<UpdatePlan, AppError> {
     };
     let dest = dest_dir.join(CRATE_NAME);
     let url = asset_url(base, &tag, &target);
+    let checksum_url = checksum_url(base, &tag, &target);
     Ok(UpdatePlan {
         tag,
         target,
         dest_dir,
         dest,
         url,
+        checksum_url,
     })
 }
 
-/// Download the planned archive and replace the destination binary
+/// Download the planned archive, verify its SHA-256 checksum, and replace the destination binary
 pub fn install(plan: &UpdatePlan) -> Result<(), AppError> {
     let td = TempDir::create()?;
     let archive = td.0.join("homebased.tar.gz");
-    download(&plan.url, &archive)?;
+    let checksum = td.0.join("homebased.sha256");
+    download(&plan.url, &archive, MAX_ARCHIVE_BYTES)?;
+    download(&plan.checksum_url, &checksum, MAX_CHECKSUM_BYTES)?;
+    let expected_name = archive_filename(&plan.tag, &plan.target);
+    verify_sha256(&archive, &checksum, &expected_name)?;
     extract_archive(&archive, &td.0)?;
     let src = find_executable(&td.0)?;
     replace_binary(&src, &plan.dest)?;
@@ -154,8 +164,20 @@ pub fn tag_from_latest_url(url: &str) -> Result<String, AppError> {
     }
 }
 
+fn archive_filename(tag: &str, target: &str) -> String {
+    format!("{CRATE_NAME}-{tag}-{target}.tar.gz")
+}
+
 fn asset_url(base: &str, tag: &str, target: &str) -> String {
-    format!("{base}/releases/download/{tag}/{CRATE_NAME}-{tag}-{target}.tar.gz")
+    format!(
+        "{base}/releases/download/{tag}/{}",
+        archive_filename(tag, target)
+    )
+}
+
+fn checksum_url(base: &str, tag: &str, target: &str) -> String {
+    // release workflow names the checksum after the target without the `.tar.gz` suffix
+    format!("{base}/releases/download/{tag}/{CRATE_NAME}-{tag}-{target}.sha256")
 }
 
 fn resolve_latest_tag(base: &str) -> Result<String, AppError> {
@@ -165,17 +187,96 @@ fn resolve_latest_tag(base: &str) -> Result<String, AppError> {
     tag_from_latest_url(&url)
 }
 
-fn download(url: &str, dest: &Path) -> Result<(), AppError> {
+fn download(url: &str, dest: &Path, max_bytes: u64) -> Result<(), AppError> {
     eprintln!("downloading {url}");
     http::download_to_file(
         url,
         dest,
-        MAX_ARCHIVE_BYTES,
+        max_bytes,
         DOWNLOAD_HEAD_TIMEOUT,
         DOWNLOAD_CHUNK_TIMEOUT,
     )
     .map(drop)
     .map_err(|error| map_download_error(url, error))
+}
+
+/// Parse a `sha256sum`-format or bare-digest checksum file and check its filename if present
+fn parse_sha256(text: &str, expected_filename: &str) -> Result<String, AppError> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(line) = lines.next() else {
+        return Err(AppError::Internal {
+            message: "release checksum file is empty".into(),
+        });
+    };
+    if lines.next().is_some() {
+        return Err(AppError::Internal {
+            message: "release checksum file contains multiple entries".into(),
+        });
+    }
+    let (digest_raw, rest) = match line.split_once(char::is_whitespace) {
+        Some((digest, rest)) => (digest, Some(rest.trim())),
+        None => (line, None),
+    };
+    let digest = digest_raw.to_ascii_lowercase();
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AppError::Internal {
+            message: "release checksum file does not contain a valid 64-hex SHA-256 digest".into(),
+        });
+    }
+    if let Some(filename) = rest.filter(|name| !name.is_empty()) {
+        let filename = filename.strip_prefix('*').unwrap_or(filename);
+        let filename = filename.strip_prefix("./").unwrap_or(filename);
+        if filename != expected_filename {
+            return Err(AppError::Internal {
+                message: format!(
+                    "release checksum file targets `{filename}`, expected `{expected_filename}`"
+                ),
+            });
+        }
+    }
+    Ok(digest)
+}
+
+/// Compute lowercase hex SHA-256 of a file using bounded streaming reads
+fn sha256_file(path: &Path) -> Result<String, AppError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Verify that `archive` matches the expected SHA-256 recorded in `checksum_file`
+fn verify_sha256(
+    archive: &Path,
+    checksum_file: &Path,
+    expected_filename: &str,
+) -> Result<(), AppError> {
+    let text = std::fs::read_to_string(checksum_file).map_err(|error| AppError::Internal {
+        message: format!("could not read release checksum file: {error}"),
+    })?;
+    let expected = parse_sha256(&text, expected_filename)?;
+    let actual = sha256_file(archive)?;
+    if actual != expected {
+        return Err(AppError::Internal {
+            message: format!(
+                "release archive SHA-256 mismatch for {expected_filename}: expected {expected}, got {actual}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn map_download_error(url: &str, error: DownloadError) -> AppError {
@@ -445,9 +546,9 @@ mod tests {
         assert!(find_executable(dir.path()).is_err());
     }
     use super::{
-        DEFAULT_GIT, TempDir, UpdatePlan, UpdateRequest, asset_url, expand_dest, extract_archive,
-        find_executable, home_dir, is_cargo_build_path, plan, replace_binary, tag_from_latest_url,
-        target_triple,
+        DEFAULT_GIT, TempDir, UpdatePlan, UpdateRequest, asset_url, checksum_url, expand_dest,
+        extract_archive, find_executable, home_dir, is_cargo_build_path, parse_sha256, plan,
+        replace_binary, sha256_file, tag_from_latest_url, target_triple, verify_sha256,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -595,6 +696,7 @@ mod tests {
             dest_dir: dest_dir.clone(),
             dest: dest_dir.join("homebased"),
             url: "unused".into(),
+            checksum_url: "unused".into(),
         };
         let td = TempDir::create().unwrap();
         extract_archive(&archive, &td.0).unwrap();
@@ -766,14 +868,19 @@ mod tests {
         let archive_bytes = fs::read(&archive).unwrap();
         let target = target_triple().unwrap();
         let expected_asset = format!("/releases/download/v1.2.3/homebased-v1.2.3-{target}.tar.gz");
+        let expected_checksum =
+            format!("/releases/download/v1.2.3/homebased-v1.2.3-{target}.sha256");
+        let digest = sha256_file(&archive).unwrap();
+        let checksum_body = format!("{digest}  homebased-v1.2.3-{target}.tar.gz\n");
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
         let server_base = base.clone();
 
+        let expected_checksum_server = expected_checksum.clone();
         let server = thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 2048];
                 let n = stream.read(&mut buf).unwrap();
@@ -802,6 +909,13 @@ mod tests {
                     );
                     stream.write_all(header.as_bytes()).unwrap();
                     stream.write_all(&archive_bytes).unwrap();
+                } else if path == expected_checksum_server {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        checksum_body.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(checksum_body.as_bytes()).unwrap();
                 } else {
                     panic!("unexpected request path: {path}");
                 }
@@ -817,6 +931,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(resolved.tag, "v1.2.3");
+        assert!(resolved.checksum_url.ends_with(&expected_checksum));
 
         super::install(&resolved).unwrap();
         server.join().unwrap();
@@ -824,6 +939,111 @@ mod tests {
         assert_eq!(fs::read(&resolved.dest).unwrap(), b"#!/bin/sh\necho v1\n");
         let mode = fs::metadata(&resolved.dest).unwrap().permissions().mode();
         assert_eq!(mode & 0o111, 0o111);
+    }
+
+    #[test]
+    fn checksum_url_and_sha256_verification_reject_tampered_or_missing_digests() {
+        assert_eq!(
+            checksum_url(
+                "https://github.com/avencera/homebased",
+                "v0.42.0",
+                "x86_64-unknown-linux-musl"
+            ),
+            "https://github.com/avencera/homebased/releases/download/v0.42.0/homebased-v0.42.0-x86_64-unknown-linux-musl.sha256"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("homebased.tar.gz");
+        write_tar_gz(&archive, &[("homebased", b"#!/bin/sh\necho ok\n", 0o755)]);
+        let digest = sha256_file(&archive).unwrap();
+        let expected_name = "homebased-v1.0.0-x86_64-unknown-linux-musl.tar.gz";
+
+        // valid checksum (including uppercase hex and binary `*` prefix) passes
+        let checksum = dir.path().join("valid.sha256");
+        fs::write(
+            &checksum,
+            format!("{}  *{expected_name}\n", digest.to_uppercase()),
+        )
+        .unwrap();
+        verify_sha256(&archive, &checksum, expected_name).unwrap();
+
+        // bare digest without filename also parses cleanly
+        assert_eq!(
+            parse_sha256(&format!("{digest}\n"), expected_name).unwrap(),
+            digest
+        );
+
+        // wrong filename is rejected
+        let wrong_name = parse_sha256(&format!("{digest}  other.tar.gz\n"), expected_name);
+        assert!(wrong_name.is_err());
+
+        // empty, truncated, or multi-line checksum files are rejected
+        for bad in [
+            "",
+            "   \n",
+            "not-a-digest  homebased-v1.0.0-x86_64-unknown-linux-musl.tar.gz",
+            &format!("{digest}\n{digest}\n"),
+        ] {
+            assert!(parse_sha256(bad, expected_name).is_err(), "{bad:?}");
+        }
+
+        // tampered archive fails verification cleanly
+        let tampered = dir.path().join("tampered.tar.gz");
+        let mut bytes = fs::read(&archive).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&tampered, &bytes).unwrap();
+        let err = verify_sha256(&tampered, &checksum, expected_name).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+
+        // end-to-end install refuses a missing `.sha256` asset before extracting or replacing
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let target = target_triple().unwrap();
+        let asset_path = format!("/releases/download/v2.0.0/homebased-v2.0.0-{target}.tar.gz");
+        let checksum_path = format!("/releases/download/v2.0.0/homebased-v2.0.0-{target}.sha256");
+        let archive_bytes = fs::read(&archive).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("");
+                if path == asset_path {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        archive_bytes.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(&archive_bytes).unwrap();
+                } else if path == checksum_path {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                }
+            }
+        });
+
+        let dest_dir = dir.path().join("missing-checksum-bin");
+        let resolved = plan(&UpdateRequest {
+            git: DEFAULT_GIT.into(),
+            tag: Some("v2.0.0".into()),
+            dest_dir: Some(dest_dir.clone()),
+            base_url: Some(base),
+        })
+        .unwrap();
+        let err = super::install(&resolved).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.code(), "file_not_found", "{err}");
+        assert!(!resolved.dest.exists());
     }
 
     fn write_tar_gz(dest: &Path, files: &[(&str, &[u8], u32)]) {

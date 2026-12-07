@@ -1,19 +1,24 @@
 //! Fake T3 server and state databases for tests
 
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{Cursor, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tungstenite::Message;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio_websockets::{Message, ServerBuilder};
 
 use super::T3Env;
 
@@ -54,7 +59,7 @@ pub(crate) struct FakeT3Server {
     /// `http://127.0.0.1:<port>`
     pub(crate) origin: String,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
-    stop: Arc<AtomicBool>,
+    stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -62,27 +67,43 @@ impl FakeT3Server {
     /// Serve `responses` in order to a server reporting `protocol`; `None`
     /// omits the field as T3 `0.0.42` and earlier do
     pub(crate) fn start(protocol: Option<u32>, responses: Vec<FakeResponse>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = std_listener.local_addr().unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
         let recorded = Arc::clone(&requests);
-        let stopped = Arc::clone(&stop);
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
         let worker = thread::spawn(move || {
-            let mut responses = responses.into_iter();
-            while !stopped.load(Ordering::Relaxed) {
-                let Ok((stream, _)) = listener.accept() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                serve(stream, protocol, &mut responses, &recorded);
-            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = TcpListener::from_std(std_listener).unwrap();
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else {
+                                break;
+                            };
+                            let queue = Arc::clone(&queue);
+                            let recorded = Arc::clone(&recorded);
+                            tokio::spawn(async move {
+                                serve(stream, protocol, queue, recorded).await;
+                            });
+                        }
+                    }
+                }
+            });
         });
         Self {
             origin: format!("http://{address}"),
             requests,
-            stop,
+            stop: Some(stop_tx),
             worker: Some(worker),
         }
     }
@@ -94,26 +115,23 @@ impl FakeT3Server {
 
 impl Drop for FakeT3Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
-fn serve(
+async fn serve(
     mut stream: TcpStream,
     protocol: Option<u32>,
-    responses: &mut impl Iterator<Item = FakeResponse>,
-    recorded: &Mutex<Vec<RecordedRequest>>,
+    responses: Arc<Mutex<VecDeque<FakeResponse>>>,
+    recorded: Arc<Mutex<Vec<RecordedRequest>>>,
 ) {
-    // BSD sockets inherit the listener's non-blocking flag
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    // route on the whole header, since a client may send it in pieces
-    let Ok(head) = read_head(&mut stream) else {
+    let Ok(Ok(head)) = tokio::time::timeout(Duration::from_secs(5), read_head(&mut stream)).await
+    else {
         return;
     };
     let text = String::from_utf8_lossy(&head).into_owned();
@@ -130,23 +148,25 @@ fn serve(
             || json!({ "serverVersion": "0.0.42" }),
             |protocol| json!({ "orchestrationProtocolVersion": protocol }),
         );
-        let _ = respond(&mut stream, 200, &body.to_string());
+        let _ = respond(&mut stream, 200, &body.to_string()).await;
         return;
     }
 
-    let (status, body) = match responses.next() {
+    let next = responses.lock().unwrap().pop_front();
+    let (status, body) = match next {
         Some(FakeResponse::WebSocket(frames)) => {
             let replay = Replay {
-                head: Cursor::new(head),
+                head,
+                offset: 0,
                 stream,
             };
-            serve_websocket(replay, path, &frames, recorded);
+            serve_websocket(replay, path, frames, responses, recorded).await;
             return;
         }
         Some(FakeResponse::Http { status, body }) => (status, body),
         None => (500, "{}".to_string()),
     };
-    let Ok(request_body) = read_body(&mut stream, &headers) else {
+    let Ok(request_body) = read_body(&mut stream, &headers).await else {
         return;
     };
     recorded.lock().unwrap().push(RecordedRequest {
@@ -155,91 +175,161 @@ fn serve(
         headers,
         body: request_body,
     });
-    let _ = respond(&mut stream, status, &body);
+    let _ = respond(&mut stream, status, &body).await;
 }
 
 /// Request bytes through the blank line that ends the header
-fn read_head(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        stream.read_exact(&mut byte)?;
+        stream.read_exact(&mut byte).await?;
         head.push(byte[0]);
     }
     Ok(head)
 }
 
-fn read_body(stream: &mut TcpStream, headers: &str) -> std::io::Result<String> {
+async fn read_body(stream: &mut TcpStream, headers: &str) -> io::Result<String> {
     let length = headers
         .split("\r\n")
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
         .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
     let mut body = vec![0; length];
-    stream.read_exact(&mut body)?;
+    stream.read_exact(&mut body).await?;
     Ok(String::from_utf8(body).unwrap())
 }
 
-fn respond(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+async fn respond(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
     let response = format!(
         "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(response.as_bytes())?;
-    stream.flush()
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await
 }
 
 /// A stream that first replays the header bytes routing already read
 struct Replay {
-    head: Cursor<Vec<u8>>,
+    head: Vec<u8>,
+    offset: usize,
     stream: TcpStream,
 }
 
-impl Read for Replay {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self.head.read(buf)? {
-            0 => self.stream.read(buf),
-            read => Ok(read),
+impl AsyncRead for Replay {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.head.len() {
+            let remaining = &self.head[self.offset..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            self.offset += take;
+            return Poll::Ready(Ok(()));
         }
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
-impl Write for Replay {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.stream.write(buf)
+impl AsyncWrite for Replay {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stream.flush()
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
-fn serve_websocket(
+fn pop_next_ws_frames(responses: &Mutex<VecDeque<FakeResponse>>) -> Option<Vec<Value>> {
+    let mut queue = responses.lock().unwrap();
+    match queue.front() {
+        Some(FakeResponse::WebSocket(_)) => match queue.pop_front() {
+            Some(FakeResponse::WebSocket(frames)) => Some(frames),
+            _ => None,
+        },
+        // legacy tests queued `[ticket(), ws1, ticket(), ws2]` when each RPC
+        // opened a new socket; skip the unused ticket so persistent WS reuses
+        // the next WebSocket frame list
+        Some(FakeResponse::Http { status: 200, body })
+            if body.contains("\"ticket\"")
+                && matches!(queue.get(1), Some(FakeResponse::WebSocket(_))) =>
+        {
+            let _ = queue.pop_front();
+            match queue.pop_front() {
+                Some(FakeResponse::WebSocket(frames)) => Some(frames),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn serve_websocket(
     stream: Replay,
     path: String,
-    frames: &[Value],
-    recorded: &Mutex<Vec<RecordedRequest>>,
+    initial_frames: Vec<Value>,
+    responses: Arc<Mutex<VecDeque<FakeResponse>>>,
+    recorded: Arc<Mutex<Vec<RecordedRequest>>>,
 ) {
-    let Ok(mut socket) = tungstenite::accept(stream) else {
+    let Ok((_, mut socket)) = ServerBuilder::new().accept(stream).await else {
         return;
     };
-    let Ok(Message::Text(text)) = socket.read() else {
-        return;
-    };
-    recorded.lock().unwrap().push(RecordedRequest {
-        method: "WS".into(),
-        path,
-        headers: String::new(),
-        body: text.as_str().to_owned(),
-    });
-    for frame in frames {
-        let _ = socket.send(Message::text(frame.to_string()));
+    let mut next_frames = Some(initial_frames);
+    while let Some(Ok(message)) = socket.next().await {
+        if message.is_close() {
+            break;
+        }
+        let Some(text) = message.as_text() else {
+            continue;
+        };
+        let parsed = serde_json::from_str::<Value>(text).ok();
+        if matches!(
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("_tag"))
+                .and_then(Value::as_str),
+            Some("Pong" | "Interrupt")
+        ) {
+            continue;
+        }
+        recorded.lock().unwrap().push(RecordedRequest {
+            method: "WS".into(),
+            path: path.clone(),
+            headers: String::new(),
+            body: text.to_owned(),
+        });
+        let frames = next_frames
+            .take()
+            .or_else(|| pop_next_ws_frames(&responses))
+            .unwrap_or_default();
+        if frames.is_empty() {
+            let _ = socket.close().await;
+            break;
+        }
+        let req_id = parsed.as_ref().and_then(|value| value.get("id")).cloned();
+        for mut frame in frames {
+            if frame.get("_tag").and_then(Value::as_str) == Some("Exit")
+                && frame.get("requestId").and_then(Value::as_str) == Some("1")
+                && let Some(id) = &req_id
+            {
+                frame["requestId"] = id.clone();
+            }
+            if socket.send(Message::text(frame.to_string())).await.is_err() {
+                return;
+            }
+        }
     }
-    if frames.is_empty() {
-        let _ = socket.close(None);
-    }
-    // wait for the client to close
-    while socket.read().is_ok() {}
 }
 
 /// `Exit` frame for request `1`

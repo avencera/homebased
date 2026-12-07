@@ -513,3 +513,78 @@ fn fleet_offline_origin_suppresses_an_ended_blocked_notice() {
     assert_eq!(received[0]["seq"], 2);
     assert_eq!(store(&executor).job_events(head).unwrap().len(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cluster_write_routes_reject_browser_origins_and_text_plain_over_tcp() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let daemon = Daemon::start("cluster-guard", true);
+    super::wait_for_probe(&daemon.address()).await;
+    let host = daemon
+        .address()
+        .to_string()
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+
+    let send = |path: &str, headers: &str, body: &str| {
+        let mut stream = TcpStream::connect(&host).unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+
+    for path in [
+        "/v1/cluster/queue",
+        "/v1/cluster/job-events",
+        "/v1/cluster/executions",
+        "/v1/cluster/threads/compact",
+    ] {
+        // CORS text/plain simple POST must be rejected
+        let text_plain = send(path, "Content-Type: text/plain\r\n", "{}");
+        assert!(
+            text_plain.starts_with("HTTP/1.1 403"),
+            "{path} text/plain: {text_plain}"
+        );
+
+        // cross-site Origin header must be rejected
+        let cross_origin = send(
+            path,
+            "Origin: http://evil.example\r\nContent-Type: application/json\r\n",
+            "{}",
+        );
+        assert!(
+            cross_origin.starts_with("HTTP/1.1 403"),
+            "{path} cross-origin: {cross_origin}"
+        );
+
+        // Sec-Fetch-Site must be rejected
+        let fetch_site = send(
+            path,
+            "Sec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n",
+            "{}",
+        );
+        assert!(
+            fetch_site.starts_with("HTTP/1.1 403"),
+            "{path} sec-fetch-site: {fetch_site}"
+        );
+
+        // same-origin browser Origin must also be rejected on cluster write routes
+        let same_origin = send(
+            path,
+            &format!("Origin: http://{host}\r\nContent-Type: application/json\r\n"),
+            "{}",
+        );
+        assert!(
+            same_origin.starts_with("HTTP/1.1 403"),
+            "{path} same-origin: {same_origin}"
+        );
+    }
+}

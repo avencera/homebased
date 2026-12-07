@@ -1394,3 +1394,232 @@ fn pruning_drops_only_receipts_settled_before_the_cutoff() {
     // the requester's record stays, since a repeated cancel returns it
     assert_eq!(ids("SELECT task_id FROM cancellation_requests"), ["old"]);
 }
+
+#[test]
+fn store_open_sets_pragmas_and_takes_no_write_lock_on_migrated_db() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite");
+
+    // fresh open creates the schema in incremental auto-vacuum WAL mode
+    let worker = Store::open(&path).unwrap();
+    let pragma_i64 = |store: &Store, name: &str| -> i64 {
+        store
+            .conn
+            .pragma_query_value(None, name, |row| row.get(0))
+            .unwrap()
+    };
+    let pragma_str = |store: &Store, name: &str| -> String {
+        store
+            .conn
+            .pragma_query_value(None, name, |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(pragma_str(&worker, "journal_mode").to_lowercase(), "wal");
+    assert_eq!(pragma_i64(&worker, "foreign_keys"), 1);
+    // FULL = 2
+    assert_eq!(pragma_i64(&worker, "synchronous"), 2);
+    // MEMORY = 2
+    assert_eq!(pragma_i64(&worker, "temp_store"), 2);
+    // INCREMENTAL = 2
+    assert_eq!(pragma_i64(&worker, "auto_vacuum"), 2);
+    assert!(worker.auto_vacuum_incremental().unwrap());
+    assert_eq!(pragma_i64(&worker, "cache_size"), -4 * 1024);
+
+    let daemon = Store::open_daemon(&path).unwrap();
+    assert_eq!(pragma_i64(&daemon, "cache_size"), -64 * 1024);
+    assert_eq!(pragma_i64(&daemon, "synchronous"), 2);
+    assert_eq!(pragma_i64(&daemon, "temp_store"), 2);
+
+    // hold an exclusive write lock on a separate connection; opening an already-migrated
+    // DB must succeed immediately without acquiring BEGIN IMMEDIATE
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let opened_under_lock =
+        Store::open_with_busy_timeout(&path, std::time::Duration::from_millis(20)).unwrap();
+    assert!(opened_under_lock.auto_vacuum_incremental().unwrap());
+    let daemon_under_lock = Store::open_daemon(&path).unwrap();
+    assert_eq!(pragma_i64(&daemon_under_lock, "cache_size"), -64 * 1024);
+    writer.execute_batch("COMMIT").unwrap();
+
+    // maintenance helpers work cleanly
+    let cp = worker.wal_checkpoint_passive().unwrap();
+    assert!(!cp.busy);
+    worker.optimize().unwrap();
+}
+
+#[test]
+fn auto_vacuum_incremental_upgrades_legacy_db_on_vacuum_and_reclaims_freed_pages() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("legacy.sqlite");
+
+    // build a legacy database with auto_vacuum = NONE (0) at the current schema
+    {
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "auto_vacuum", "NONE").unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        crate::store::schema::migrate(&tx).unwrap();
+        tx.commit().unwrap();
+        let mode: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 0);
+    }
+
+    let store = Store::open(&path).unwrap();
+    assert!(!store.auto_vacuum_incremental().unwrap());
+    // incremental_vacuum is a safe no-op while auto_vacuum is NONE
+    assert_eq!(store.incremental_vacuum(64).unwrap(), 0);
+
+    // vacuum() upgrades the legacy DB to auto_vacuum = INCREMENTAL
+    store.vacuum().unwrap();
+    assert!(store.auto_vacuum_incremental().unwrap());
+
+    // insert enough payload to allocate many pages, then delete it to create free pages
+    let big = "x".repeat(4096);
+    store
+        .immediate(|| {
+            let mut stmt = store.conn.prepare(
+                "INSERT INTO resource_operations
+                     (id, machine, kind, content_digest, result_json, created_at)
+                 VALUES (?1, 'm', 'cancel', 'd', ?2, '2026-01-01T00:00:00.000Z')",
+            )?;
+            for i in 0..80 {
+                stmt.execute(rusqlite::params![format!("op-{i}"), big])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (bytes_full, _) = store.database_usage().unwrap();
+    store
+        .conn
+        .execute("DELETE FROM resource_operations", [])
+        .unwrap();
+    let (bytes_before_inc, free_before) = store.database_usage().unwrap();
+    let page_size: u64 = store
+        .conn
+        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(
+        free_before >= 40 * page_size,
+        "expected at least 40 free pages, got {free_before} bytes"
+    );
+
+    // requesting 32 pages must reclaim 32 pages in a single call, not just 1
+    let reclaimed_batch = store.incremental_vacuum(32).unwrap();
+    assert_eq!(reclaimed_batch, 32 * page_size);
+
+    let reclaimed_rest = store.incremental_vacuum(1024).unwrap();
+    let (bytes_after_inc, free_after) = store.database_usage().unwrap();
+    assert!(
+        reclaimed_rest > 0,
+        "remaining free pages should be reclaimed"
+    );
+    assert!(bytes_after_inc < bytes_before_inc);
+    assert!(bytes_after_inc < bytes_full);
+    assert!(free_after < free_before);
+}
+
+#[test]
+fn non_migrating_open_refuses_older_schema_while_open_migrating_upgrades_it() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("older.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        super::schema::migrate(&conn).unwrap();
+        conn.pragma_update(None, "user_version", super::schema::SCHEMA_VERSION - 1)
+            .unwrap();
+    }
+
+    let err = Store::open(&path)
+        .err()
+        .expect("Store::open must refuse older schema");
+    assert!(
+        err.to_string().contains("older than this build requires"),
+        "{err}"
+    );
+    let err_timeout = Store::open_with_busy_timeout(&path, Duration::from_secs(1))
+        .err()
+        .expect("Store::open_with_busy_timeout must refuse older schema");
+    assert!(
+        err_timeout
+            .to_string()
+            .contains("older than this build requires"),
+        "{err_timeout}"
+    );
+
+    // database remains untouched at the older version
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, super::schema::SCHEMA_VERSION - 1);
+    }
+
+    // explicit migrating open upgrades to SCHEMA_VERSION
+    drop(Store::open_migrating(&path).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, super::schema::SCHEMA_VERSION);
+    }
+
+    // non-migrating open succeeds once the daemon upgraded the schema
+    drop(Store::open(&path).unwrap());
+}
+
+#[test]
+fn non_migrating_open_refuses_populated_unversioned_database() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("foreign.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE foreign_table (id INTEGER PRIMARY KEY);")
+            .unwrap();
+    }
+
+    assert!(Store::open(&path).is_err());
+}
+
+#[test]
+fn exit_json_ignores_unknown_fields_for_forward_compatibility() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("exit.json");
+    let mut raw = serde_json::to_value(super::ExitJson {
+        reason: ExitReason::Exit { code: 0 },
+        process_group_exit_evidence: ProcessGroupExitEvidence::ConfirmedExited,
+        container_exit_evidence: ContainerExitEvidence::Unconfirmed,
+    })
+    .unwrap();
+    raw["future_worker_field"] = json!({ "nested": 42 });
+    std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+    let parsed = read_exit_json(&path).unwrap().unwrap();
+    assert_eq!(parsed.reason, ExitReason::Exit { code: 0 });
+    assert_eq!(
+        parsed.process_group_exit_evidence,
+        ProcessGroupExitEvidence::ConfirmedExited
+    );
+    assert_eq!(
+        parsed.container_exit_evidence,
+        ContainerExitEvidence::Unconfirmed
+    );
+
+    // write_exit_json replaces atomically without leaving a temp file behind
+    write_exit_json(
+        &path,
+        &ExitReason::Exit { code: 7 },
+        ProcessGroupExitEvidence::ConfirmedExited,
+    )
+    .unwrap();
+    assert!(!path.with_extension("json.tmp").exists());
+    let reread = read_exit_json(&path).unwrap().unwrap();
+    assert_eq!(reread.reason, ExitReason::Exit { code: 7 });
+}

@@ -131,3 +131,175 @@ async fn another_connections_commit_wakes_subscribers() {
     store.stop(None);
     handle.await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn store_actor_runs_on_hb_store_thread_without_blocking_tokio_runtime() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (store, handle) = Actor::spawn(None, StoreActor, path.clone().into())
+        .await
+        .unwrap();
+
+    let worker_name = match store
+        .call(
+            |reply| StoreMsg::WorkerThreadName { reply },
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap()
+    {
+        ractor::rpc::CallResult::Success(name) => name,
+        other => panic!("unexpected call result: {other:?}"),
+    };
+    assert_eq!(worker_name.as_deref(), Some("hb-store"));
+
+    // hold a SQLite write lock from an external connection so a write StoreMsg
+    // blocks inside rusqlite's busy_timeout on hb-store
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let store_clone = store.clone();
+    let write_task = tokio::spawn(async move {
+        call(&store_clone, |reply| StoreMsg::ScheduleMessage {
+            request: reminder(),
+            now: Utc::now(),
+            reply,
+        })
+        .await
+    });
+
+    // on a current_thread Tokio runtime, this sleep and spawned task can only
+    // make progress if StoreActor is NOT blocking the Tokio thread
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let ping = tokio::spawn(async { 42_u32 }).await.unwrap();
+    assert_eq!(ping, 42);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "Tokio runtime stalled while SQLite waited on lock: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !write_task.is_finished(),
+        "write must still be waiting on external SQLite write lock"
+    );
+
+    // releasing the write lock lets hb-store commit immediately
+    writer.execute_batch("COMMIT").unwrap();
+    let saved = timeout(Duration::from_secs(2), write_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.request.body, "check");
+
+    // PRAGMA optimize also runs cleanly through the actor
+    call(&store, |reply| StoreMsg::Optimize { reply })
+        .await
+        .unwrap();
+
+    store.stop(None);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn store_actor_skips_dropped_read_queries_but_still_commits_dropped_writes() {
+    use super::{Look, StoreWorker};
+    use crate::store::{CommitWatch, Store};
+    use ractor::RpcReplyPort;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+
+    // verify classification: dropped read -> true, live read -> false, dropped write -> false
+    let (dropped_read_tx, dropped_read_rx) = tokio::sync::oneshot::channel();
+    drop(dropped_read_rx);
+    let dropped_read = StoreMsg::InFlightCount {
+        reply: RpcReplyPort::from(dropped_read_tx),
+    };
+    assert!(dropped_read.is_dropped_read());
+
+    let (live_read_tx, _live_read_rx) = tokio::sync::oneshot::channel();
+    let live_read = StoreMsg::InFlightCount {
+        reply: RpcReplyPort::from(live_read_tx),
+    };
+    assert!(!live_read.is_dropped_read());
+
+    let (dropped_reserve_tx, dropped_reserve_rx) = tokio::sync::oneshot::channel();
+    drop(dropped_reserve_rx);
+    let dropped_reserve = StoreMsg::ReserveInboxAttempt {
+        id: crate::domain::TaskId::new(),
+        seq: std::num::NonZeroU64::new(1).unwrap(),
+        reply: RpcReplyPort::from(dropped_reserve_tx),
+    };
+    assert!(dropped_reserve.is_dropped_read());
+
+    let (dropped_write_tx, dropped_write_rx) = tokio::sync::oneshot::channel();
+    drop(dropped_write_rx);
+    let dropped_write = StoreMsg::ScheduleMessage {
+        request: reminder(),
+        now: Utc::now(),
+        reply: RpcReplyPort::from(dropped_write_tx),
+    };
+    assert!(!dropped_write.is_dropped_read());
+
+    // verify StoreWorker::handle skips executing a dropped read (dropped Subscribe adds no entry)
+    {
+        let store = Store::open_daemon(&path).unwrap();
+        let commits = CommitWatch::new(&store);
+        let mut worker = StoreWorker {
+            store,
+            queue: None,
+            subscribers: Vec::new(),
+            commits,
+        };
+        let (sub_tx, sub_rx) = tokio::sync::oneshot::channel();
+        drop(sub_rx);
+        worker.handle(
+            StoreMsg::Subscribe {
+                reply: RpcReplyPort::from(sub_tx),
+            },
+            Look::WalChange,
+        );
+        assert!(
+            worker.subscribers.is_empty(),
+            "dropped read-only Subscribe must be skipped before adding a subscriber"
+        );
+    }
+
+    // verify through the live actor that a dropped write still commits while
+    // dropped reads queued behind a write lock do not block or break later reads
+    let (store, handle) = Actor::spawn(None, StoreActor, path.clone().into())
+        .await
+        .unwrap();
+    let (write_tx, write_rx) = tokio::sync::oneshot::channel();
+    drop(write_rx);
+    store
+        .cast(StoreMsg::ScheduleMessage {
+            request: reminder(),
+            now: Utc::now(),
+            reply: RpcReplyPort::from(write_tx),
+        })
+        .unwrap();
+    for _ in 0..16 {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        store
+            .cast(StoreMsg::ScheduledMessages {
+                include_closed: true,
+                reply: RpcReplyPort::from(tx),
+            })
+            .unwrap();
+    }
+    let messages = call(&store, |reply| StoreMsg::ScheduledMessages {
+        include_closed: true,
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].request.body, "check");
+
+    store.stop(None);
+    handle.await.unwrap();
+}

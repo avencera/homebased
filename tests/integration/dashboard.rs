@@ -253,6 +253,12 @@ fn dashboard_file_browser_and_content_origin() {
     assert!(
         text_resp
             .head
+            .contains("content-security-policy: sandbox; default-src 'none'"),
+        "{text_resp:?}"
+    );
+    assert!(
+        text_resp
+            .head
             .contains("cross-origin-resource-policy: same-origin"),
         "{text_resp:?}"
     );
@@ -276,6 +282,43 @@ fn dashboard_file_browser_and_content_origin() {
         html_resp.head.contains("content-disposition: inline"),
         "{html_resp:?}"
     );
+    assert!(
+        html_resp
+            .head
+            .contains("content-security-policy: sandbox; default-src 'none'"),
+        "{html_resp:?}"
+    );
+
+    // signed token round-trip via /v1/files/resolve -> /by-token/{token}
+    let resolved_file = http_post_json(
+        &addr,
+        "/v1/files/resolve",
+        &json!({ "path": text.to_string_lossy() }),
+    );
+    assert_eq!(resolved_file.status, 200, "{resolved_file:?}");
+    let file_token = serde_json::from_str::<Value>(&resolved_file.body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let by_token = http_get(&content_addr, &format!("/by-token/{file_token}"));
+    assert_eq!(by_token.status, 200, "{by_token:?}");
+    assert_eq!(by_token.body, "hello files");
+    assert!(
+        by_token
+            .head
+            .contains("content-security-policy: sandbox; default-src 'none'"),
+        "{by_token:?}"
+    );
+
+    // forged plain-base64 tokens are rejected by both /by-token and /v1/files
+    let forged = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        text.to_string_lossy().as_bytes(),
+    );
+    let forged_content = http_get(&content_addr, &format!("/by-token/{forged}"));
+    assert_eq!(forged_content.status, 400, "{forged_content:?}");
+    let forged_dir = http_get(&addr, &format!("/v1/files/{forged}"));
+    assert_eq!(forged_dir.status, 400, "{forged_dir:?}");
 
     let bin_resp = http_get(&content_addr, &format!("/raw{}", bin.to_string_lossy()));
     assert_eq!(bin_resp.status, 200, "{bin_resp:?}");

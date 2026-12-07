@@ -4,9 +4,12 @@ The daemon prunes the output that finished work leaves in its state
 directory: task directories (`tasks/<id>`, which hold `output.log` and the
 `evidence` of task events), queue job directories (`jobs/<id>`, which hold the
 checkpoint state all runs of a job share), ended service runs (their row and
-`services/<id>`, which holds the service's `output.log`), and idle CI slot
-clones. It runs a
-pass 10 minutes after it starts and then every `retention.interval`.
+`services/<id>`, which holds the service's `output.log`), direct-message
+delivery directories (`messages/<id>`, which hold `queue.log` and
+`delivery.lock`), and idle CI slot clones. It also rotates oversized
+append-only logs (`compactions.jsonl` and `callback-fallback.log`), prunes old
+terminal database history, and reclaims free database pages incrementally. It
+runs a pass 10 minutes after it starts and then every `retention.interval`.
 
 A pass prunes only output whose task or job has ended and whose events are
 delivered and settled. A task's age counts from the later of its end and its
@@ -37,26 +40,63 @@ another machine is kept until its events are delivered there, but a task or
 parked worker on that machine that waits on it does not protect it, so keep
 `max_age` longer than such waits.
 
-A pruned task keeps its row, events, and reports. `task show` adds
-`output_pruned_at`, and `task log` fails with `output_pruned`, which says when
-the output went.
+A task whose output was pruned keeps its row, events, and reports until
+database history retention removes it after `retention.history_max_age` (default
+90 days). While the row remains, `task show` adds `output_pruned_at`, and
+`task log` fails with `output_pruned`, which says when the output went.
 
-Separately from these passes, every 6 hours the daemon deletes the
-cancellation receipts it kept as an executor once they settled more than 30
-days ago. A requester still retrying such a cancellation is answered again
-from the task's state. The cancellations it requested are kept, since a
-repeated `task cancel` returns the saved answer.
+Direct-message delivery directories (`messages/<id>`) are pruned once they are
+older than `retention.messages.max_age` (default 14 days), no process holds
+their `delivery.lock`, no `t3-pending` marker remains from an uncertain T3
+send, and no scheduled message for that id is waiting or sending. Oversized
+append-only logs (`compactions.jsonl` and `callback-fallback.log`) rotate
+atomically to a single `<name>.1` backup at 10 MiB (`compactions.jsonl` also
+rotates on write), and rotated `.1` backups older than
+`retention.history_max_age` are removed.
+
+## Database history and hygiene
+
+Each pass prunes terminal, settled, unreferenced historical rows older than
+`retention.history_max_age` (default 90 days; set `"off"` to keep rows
+indefinitely) in bounded batches across `tasks` and their dependent tables,
+`resource_jobs` and their dependent tables, `resource_job_routes`,
+`resource_operations`, `origin_routes`, `executor_identities`, event receipts,
+`cancellation_requests`, `executor_cancellations`, `scheduled_messages`,
+`message_attempts`/`message_receipts`/`outbound_message_bindings`, ended
+`thread_watches`, ended/detached `thread_lineage` (and superseded intermediate
+`thread_reports`, keeping `seq = 0` and the latest report while attached),
+closed `task_chains`, and orphaned `pruned_outputs`. Active, queued, running,
+held, or unsettled rows (including unreceipted `message_attempts`), accepted
+job routes still owing a final event, rows needed by open `after` dependencies
+(including accepted remote jobs that may rerun), waiting reports, open chains,
+sleep holds, task or job rows whose output directory (even if unreadable) or CI
+clone is still kept on disk, and attached child-thread links whose child thread
+is not confirmed deleted from an existing local T3 database are never pruned.
+
+Newly created `homebased_v1.sqlite` databases start with
+`auto_vacuum = INCREMENTAL`. Each applied pass runs a bounded
+`PRAGMA incremental_vacuum` (up to 1024 pages), `PRAGMA wal_checkpoint(PASSIVE)`,
+and `PRAGMA optimize` (including on the daemon's long-lived store connection).
+Running `homebased gc --vacuum` once on a legacy database created without
+incremental auto-vacuum switches it to `auto_vacuum = INCREMENTAL` as part of
+the rebuild so future passes reclaim freed pages automatically.
+
+Separately from these passes, every 6 hours the daemon compacts settled event
+payloads older than 30 days into digest receipts and deletes executor
+cancellation receipts that settled more than 30 days ago. A requester still
+retrying such a cancellation is answered again from the task's state.
 
 ```toml
 [retention]
-enabled = true       # false: prune only with `homebased gc`
+enabled = true          # false: prune only with `homebased gc`
 interval = "6h"
-min_age = "3d"       # nothing younger is pruned, not even over a size limit
+min_age = "3d"          # nothing younger is pruned, not even over a size limit
+history_max_age = "90d" # terminal SQLite history TTL; "off" keeps rows indefinitely
 
 [retention.tasks]
 max_age = "14d"
-keep_last = 3        # newest ended tasks of each thread, always kept
-# max_size_gib = 20  # no ceiling by default
+keep_last = 3           # newest ended tasks of each thread, always kept
+# max_size_gib = 20     # no ceiling by default
 
 [retention.jobs]
 max_age = "14d"
@@ -64,23 +104,27 @@ keep_last = 1
 
 [retention.services]
 max_age = "14d"
-keep_last = 3        # newest ended runs of each owner thread, always kept
+keep_last = 3           # newest ended runs of each owner thread, always kept
+
+[retention.messages]
+max_age = "14d"         # direct-message delivery dirs (`messages/<id>`)
 
 [retention.ci]
-max_age = "7d"       # slot clones; the next CI job on the slot clones again
+max_age = "7d"          # slot clones; the next CI job on the slot clones again
 
 [retention.t3]
-enabled = true       # false: never delete T3 threads, not even with `homebased gc`
-max_age = "7d"       # idle at least this long; at least min_age
-keep_last = 0        # newest top-level threads of each T3 project, always kept
-batch_limit = 100    # most threads one pass deletes
+enabled = true          # false: never delete T3 threads, not even with `homebased gc`
+max_age = "7d"          # idle at least this long; at least min_age
+keep_last = 0           # newest top-level threads of each T3 project, always kept
+batch_limit = 100       # most threads one pass deletes
 ```
 
 Each `max_size_gib` is a ceiling on that kind's total size on disk. While a
 kind is over it, its oldest ended output at least `min_age` old is pruned too;
 a service row with no directory frees nothing, so a size limit never prunes it.
-An unset `retention.services.max_age` is raised to `min_age` when `min_age` is
-longer than its 14-day default.
+Unset `retention.services.max_age`, `retention.messages.max_age`,
+`retention.t3.max_age`, and `retention.history_max_age` follow a raised
+`min_age` up so existing configs stay valid.
 `min_age` must be at least 3 days, the longest an event waits for its thread,
 so a late final event never names output that is gone, and every `max_age` must
 be at least `min_age`.

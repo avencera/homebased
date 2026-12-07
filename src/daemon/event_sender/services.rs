@@ -7,17 +7,15 @@
 //! woken: its event settles as suppressed. No `homebased wait` takes a
 //! service id, so no connected wait prints it
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use chrono::{DateTime, Utc};
-use futures_util::FutureExt;
-use tokio::task::JoinSet;
 use tracing::warn;
 
-use super::{Retry, earliest};
+use super::{ActiveWorkers, Retry, earliest};
 use crate::daemon::AppState;
 use crate::daemon::actors::callback::{deliver_service_event, resumption};
 use crate::daemon::actors::store::StoreChanges;
@@ -32,6 +30,7 @@ const MAX_SENDERS: usize = 8;
 const MAX_ATTEMPTS: u32 = 3;
 
 /// How an attempt that did not settle its event ended
+#[derive(Debug)]
 enum Unsettled {
     /// A failure that spends one of the event's attempts
     Retryable(String),
@@ -56,22 +55,26 @@ struct Pending {
 
 /// Send due service events for as long as the daemon runs
 pub(crate) async fn run(state: AppState) {
-    let mut active: HashSet<ServiceId> = HashSet::new();
     let mut pending: HashMap<ServiceId, Pending> = HashMap::new();
-    let mut workers: JoinSet<(ServiceId, Result<(), Unsettled>)> = JoinSet::new();
+    let mut workers: ActiveWorkers<ServiceId, Result<(), Unsettled>> = ActiveWorkers::default();
     let changes = StoreChanges::subscribe(&state.store).await;
     let mut next_retry = None;
     loop {
         tokio::select! {
             () = changes.changed_or(next_retry) => {}
             result = workers.join_next(), if !workers.is_empty() => {
-                if let Some(Ok((id, result))) = result {
-                    active.remove(&id);
-                    record_attempt(&mut pending, id, result);
+                if let Some((id, joined)) = result {
+                    let outcome = match joined {
+                        Ok(outcome) => outcome,
+                        Err(error) => Err(Unsettled::Later(format!(
+                            "service delivery worker exited abnormally: {error}"
+                        ))),
+                    };
+                    record_attempt(&mut pending, id, outcome);
                 }
             }
         }
-        next_retry = match schedule(&state, &mut active, &pending, &mut workers).await {
+        next_retry = match schedule(&state, &pending, &mut workers).await {
             Ok(next) => next,
             Err(error) => {
                 warn!("service event scan: {error}");
@@ -110,9 +113,8 @@ fn record_attempt(
 /// backing-off one may be tried again
 async fn schedule(
     state: &AppState,
-    active: &mut HashSet<ServiceId>,
     pending: &HashMap<ServiceId, Pending>,
-    workers: &mut JoinSet<(ServiceId, Result<(), Unsettled>)>,
+    workers: &mut ActiveWorkers<ServiceId, Result<(), Unsettled>>,
 ) -> Result<Option<Instant>, AppError> {
     let due = call(&state.store, |reply| StoreMsg::PendingServiceEvents {
         reply,
@@ -120,12 +122,12 @@ async fn schedule(
     .await?;
     let mut next_retry = None;
     for record in due {
-        if active.len() >= MAX_SENDERS {
+        if workers.len() >= MAX_SENDERS {
             break;
         }
         let id = record.service.id;
         let memory = pending.get(&id);
-        if active.contains(&id) {
+        if workers.contains(&id) {
             continue;
         }
         if let Some(until) = memory
@@ -135,7 +137,6 @@ async fn schedule(
             next_retry = earliest(next_retry, Some(until));
             continue;
         }
-        active.insert(id);
         let last = memory.map_or(0, |memory| memory.attempts) + 1 >= MAX_ATTEMPTS;
         // an owner that never comes back would keep the event forever, so a
         // wait ends at the limit task callbacks have
@@ -143,14 +144,8 @@ async fn schedule(
             .and_then(|memory| memory.deferred_since)
             .is_some_and(|since| Utc::now() - since >= THREAD_WAIT_LIMIT);
         let state = state.clone();
-        workers.spawn(async move {
-            let result = std::panic::AssertUnwindSafe(deliver(&state, &record, last, waited_out))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    Err(Unsettled::Later("service delivery worker panicked".into()))
-                });
-            (id, result)
+        workers.spawn(id, async move {
+            deliver(&state, &record, last, waited_out).await
         });
     }
     Ok(next_retry)
@@ -237,4 +232,25 @@ async fn owner_put_away(owner_t3: Option<String>) -> Result<bool, AppError> {
         message: format!("T3 owner lookup join: {error}"),
     })?;
     Ok(put_away == Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ActiveWorkers;
+    use super::Unsettled;
+    use crate::service::ServiceId;
+
+    #[tokio::test]
+    async fn panicked_service_worker_clears_active_and_returns_id() {
+        let id = ServiceId::new();
+        let mut workers: ActiveWorkers<ServiceId, Result<(), Unsettled>> = ActiveWorkers::default();
+        assert!(workers.spawn(id, async { panic!("service delivery panic") }));
+        assert!(workers.contains(&id));
+
+        let (returned, joined) = workers.join_next().await.unwrap();
+        assert_eq!(returned, id);
+        assert!(joined.unwrap_err().is_panic());
+        assert!(!workers.contains(&id));
+        assert_eq!(workers.len(), 0);
+    }
 }

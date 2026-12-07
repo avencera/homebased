@@ -6,18 +6,75 @@
 //! transcript's `compact_boundary` line, or the Codex rollout's `token_count`
 //! after its `compacted` line, so analysis joins the two by session
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
+use nix::fcntl::{Flock, FlockArg};
 use serde::Serialize;
 use tracing::warn;
 
 use crate::callback::stale_context::ContextUse;
 use crate::domain::ThreadId;
 use crate::t3::{ProviderThread, WakeOutcome};
+
+/// Maximum size of an append-only log file before rotating it to `<file>.1`
+pub(crate) const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Path of the single rotated backup kept beside `path` (`<name>.1`)
+#[must_use]
+pub(crate) fn rotated_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+/// Rotate `path` to `<path>.1` when it is a regular file of at least `max_bytes`
+///
+/// Takes an advisory exclusive `flock` on the file inode and re-checks the path's
+/// `(dev, ino)` before renaming, so concurrent writers or CLI `gc` passes never
+/// double-rotate a newly created log. POSIX rename is atomic, so an `O_APPEND`
+/// writer that already opened `path` finishes writing into the rotated file and
+/// the next open starts fresh
+pub(crate) fn rotate_if_oversized(path: &Path, max_bytes: u64) -> io::Result<bool> {
+    let initial = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !initial.is_file() || initial.len() < max_bytes {
+        return Ok(false);
+    }
+    let file = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.dev() != initial.dev() || opened.ino() != initial.ino() {
+        return Ok(false);
+    }
+    let locked = Flock::lock(file, FlockArg::LockExclusive)
+        .map_err(|(_, errno)| io::Error::from_raw_os_error(errno as i32))?;
+    let current = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !current.is_file()
+        || current.dev() != opened.dev()
+        || current.ino() != opened.ino()
+        || current.len() < max_bytes
+    {
+        return Ok(false);
+    }
+    fs::rename(path, rotated_path(path))?;
+    drop(locked);
+    Ok(true)
+}
 
 /// What asked for a compaction
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -117,10 +174,15 @@ pub fn record(
         behind_run,
     };
 
-    let written = serde_json::to_string(&line)
-        .map_err(std::io::Error::other)
+    append_record(path, &line, MAX_LOG_BYTES);
+}
+
+fn append_record(path: &Path, line: &Record<'_>, max_bytes: u64) {
+    let written = serde_json::to_string(line)
+        .map_err(io::Error::other)
         .and_then(|mut json| {
             json.push('\n');
+            let _ = rotate_if_oversized(path, max_bytes);
             // one append-mode write per line, so the scan and the dashboard never interleave
             OpenOptions::new()
                 .create(true)
@@ -130,5 +192,58 @@ pub fn record(
         });
     if let Err(error) = written {
         warn!("compaction log {}: {error}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use tempfile::tempdir;
+    use uuid::Uuid;
+
+    use super::{Record, Trigger, append_record, rotated_path};
+    use crate::domain::ThreadId;
+
+    #[test]
+    fn compaction_log_rotates_on_write_and_bounds_total_size() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("compactions.jsonl");
+        let backup = rotated_path(&path);
+        let now = Utc::now();
+        let line = Record {
+            at: now,
+            trigger: Trigger::Idle,
+            provider: "claude",
+            session: ThreadId(Uuid::now_v7()),
+            t3_thread: None,
+            tokens: 100_000,
+            last_active: now,
+            idle_secs: 0,
+            cache_warm: true,
+            outcome: "not_t3_thread",
+            detail: None,
+            behind_run: None,
+        };
+
+        // cap small enough that a few lines trigger multiple rotations
+        let limit = 400;
+        for _ in 0..10 {
+            append_record(&path, &line, limit);
+        }
+
+        assert!(path.exists());
+        assert!(backup.exists());
+        let active_text = std::fs::read_to_string(&path).unwrap();
+        let backup_text = std::fs::read_to_string(&backup).unwrap();
+        assert!(!active_text.is_empty());
+        assert!(!backup_text.is_empty());
+        // every line in both active and rotated files must be valid JSON
+        for raw in active_text.lines().chain(backup_text.lines()) {
+            let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed["trigger"], "idle");
+        }
+        // bounded to at most 2 * limit (plus at most one line written right before crossing)
+        assert!(active_text.len() as u64 <= limit + 300);
+        assert!(backup_text.len() as u64 <= limit + 300);
     }
 }

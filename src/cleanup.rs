@@ -121,6 +121,12 @@ pub fn process_identity(pid: Pid) -> io::Result<ProcessIdentity> {
     }
 }
 
+/// Executable path of a live process, or `None` when the read fails
+#[must_use]
+pub(crate) fn executable_path(pid: Pid) -> Option<std::path::PathBuf> {
+    os::executable_path(pid)
+}
+
 /// Whether `pid` is a `task-run` worker started for `id`
 #[must_use]
 pub(crate) fn is_task_worker(pid: Pid, id: TaskId) -> bool {

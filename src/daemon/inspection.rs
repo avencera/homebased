@@ -1,16 +1,20 @@
 //! Fleet task inspection through the caller's local daemon
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::cancellation::{CancellationOwner, CancellationRoute};
 use crate::daemon::AppState;
 use crate::daemon::actors::{StoreMsg, call};
 use crate::daemon::api::views::TaskSummary;
+use crate::daemon::api::{LogPage, LogReadMode};
 use crate::daemon::cluster::{
     CallbackFailureSummary, ExecutionBody, ExecutionView, IdentitySummary, IdentitySummaryBody,
     OriginBody, OriginSummary,
@@ -20,14 +24,14 @@ use crate::error::{AppError, WorkerMessageBlocker};
 use crate::events::EventPayload;
 use crate::events::WaitingInboxEvent;
 use crate::fleet::address::MachineAddress;
-use crate::fleet::http::ClusterClient;
+use crate::fleet::http::{ClusterClient, DEFAULT_MAX_BODY, LOG_MAX_BODY, TransportError};
 use crate::fleet::probe::{VerifiedDestination, check_probed, probe};
 use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
 use crate::fleet::runtime::FleetHandle;
 use crate::machine::MachineId;
 use crate::submission::{ExecutorIdentity, HeldPhase, SubmissionState};
 
-/// Strict read query for a peer log, with an optional line limit
+/// Strict read query for a peer log, with an optional line limit or byte cursor
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClusterLogQuery {
@@ -36,7 +40,17 @@ pub(super) struct ClusterLogQuery {
     /// Intended receiver
     pub destination_machine: MachineId,
     /// Last number of lines
+    #[serde(default)]
     pub tail: Option<usize>,
+    /// Starting byte offset for paged log reads
+    #[serde(default)]
+    pub offset: Option<u64>,
+    /// Maximum byte count for a single paged log read
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Explicit marker for bounded-prefix reads so older peers reject before loading full logs
+    #[serde(default)]
+    pub bounded: bool,
 }
 
 #[derive(Default)]
@@ -295,48 +309,309 @@ async fn unlaunched_detail(state: &AppState, id: TaskId) -> Result<Option<Value>
     Ok(Some(value))
 }
 
+const LOG_OWNER_CACHE_TTL: Duration = Duration::from_secs(60);
+const LOG_OWNER_CACHE_MAX: usize = 256;
+
+#[derive(Clone)]
+struct CachedLogOwner {
+    origin: MachineId,
+    execution: MachineId,
+    /// Origin-supplied address when the executor is not in this daemon's Fleet directory
+    origin_hint: Option<MachineAddress>,
+    cached_at: Instant,
+}
+
+enum LogOwnerCacheMsg {
+    Get {
+        key: (MachineId, TaskId),
+        reply: oneshot::Sender<Option<CachedLogOwner>>,
+    },
+    Remember {
+        key: (MachineId, TaskId),
+        owner: CachedLogOwner,
+    },
+    Evict {
+        key: (MachineId, TaskId),
+    },
+}
+
+fn log_owner_cache() -> &'static mpsc::UnboundedSender<LogOwnerCacheMsg> {
+    static CACHE: OnceLock<mpsc::UnboundedSender<LogOwnerCacheMsg>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<LogOwnerCacheMsg>();
+        let _ = std::thread::Builder::new()
+            .name("log-owner-cache".into())
+            .spawn(move || {
+                let mut cache: HashMap<(MachineId, TaskId), CachedLogOwner> = HashMap::new();
+                while let Some(msg) = rx.blocking_recv() {
+                    match msg {
+                        LogOwnerCacheMsg::Get { key, reply } => {
+                            let found = cache.get(&key).and_then(|entry| {
+                                (entry.cached_at.elapsed() < LOG_OWNER_CACHE_TTL)
+                                    .then(|| entry.clone())
+                            });
+                            if found.is_none() {
+                                cache.remove(&key);
+                            }
+                            let _ = reply.send(found);
+                        }
+                        LogOwnerCacheMsg::Remember { key, owner } => {
+                            let now = Instant::now();
+                            cache.retain(|_, entry| {
+                                now.saturating_duration_since(entry.cached_at) < LOG_OWNER_CACHE_TTL
+                            });
+                            if cache.len() >= LOG_OWNER_CACHE_MAX
+                                && !cache.contains_key(&key)
+                                && let Some(oldest) = cache
+                                    .iter()
+                                    .min_by_key(|(_, entry)| entry.cached_at)
+                                    .map(|(oldest_key, _)| *oldest_key)
+                            {
+                                cache.remove(&oldest);
+                            }
+                            cache.insert(key, owner);
+                        }
+                        LogOwnerCacheMsg::Evict { key } => {
+                            cache.remove(&key);
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+async fn cached_log_owner(local: MachineId, id: TaskId) -> Option<CachedLogOwner> {
+    let (reply, rx) = oneshot::channel();
+    log_owner_cache()
+        .send(LogOwnerCacheMsg::Get {
+            key: (local, id),
+            reply,
+        })
+        .ok()?;
+    rx.await.ok().flatten()
+}
+
+fn remember_log_owner(local: MachineId, id: TaskId, owner: CachedLogOwner) {
+    let _ = log_owner_cache().send(LogOwnerCacheMsg::Remember {
+        key: (local, id),
+        owner,
+    });
+}
+
+fn evict_log_owner(local: MachineId, id: TaskId) {
+    let _ = log_owner_cache().send(LogOwnerCacheMsg::Evict { key: (local, id) });
+}
+
 /// Read a task log through the local socket and its execution owner
 pub(super) async fn log(
     state: &AppState,
     id: TaskId,
-    tail: Option<usize>,
+    mode: LogReadMode,
 ) -> Result<Value, AppError> {
+    let local = state.machine.identity.machine;
     if call(&state.store, |reply| StoreMsg::GetTask { id, reply })
         .await?
         .is_some()
     {
         let mut value =
-            serde_json::to_value(crate::daemon::api::local_log(state, id, tail).await?)?;
-        let machine = state.machine.identity.machine;
-        let origin = local_identity_origin(state, id).await?.unwrap_or(machine);
-        annotate(&mut value, origin, machine, machine, "available");
+            serde_json::to_value(crate::daemon::api::local_log_page(state, id, mode).await?)?;
+        let origin = local_identity_origin(state, id).await?.unwrap_or(local);
+        annotate(&mut value, origin, local, local, "available");
         return Ok(value);
+    }
+    // continuation pages (offset > 0) reuse the verified (origin, executor) cached
+    // by page 0 and resolve the destination through the current Fleet directory so
+    // routing updates and duplicate-identity rejections still apply without repeating
+    // a Fleet-wide task lookup
+    if matches!(mode, LogReadMode::Chunk { offset, .. } if offset > 0)
+        && let Some(cached) = cached_log_owner(local, id).await
+        && let Some(fleet) = state.fleet.handle()
+    {
+        let resolved = match fleet.connect(cached.execution).await {
+            Ok(destination) => Some(destination),
+            Err(error @ AppError::DuplicateMachineIdentity { .. }) => {
+                evict_log_owner(local, id);
+                return Err(error);
+            }
+            // if page 0 reached an executor outside this daemon's peer directory via an
+            // origin-supplied hint, re-probe that hint to verify identity without a full lookup
+            Err(AppError::MachineNotFound { .. }) => match cached.origin_hint.as_ref() {
+                Some(hint) => probe_hint(hint, cached.execution).await,
+                None => None,
+            },
+            Err(_) => None,
+        };
+        match resolved {
+            Some(destination) => {
+                match remote_log_read(&destination, cached.execution, id, mode).await {
+                    Ok(page) => {
+                        let mut value = serde_json::to_value(page)?;
+                        annotate(
+                            &mut value,
+                            cached.origin,
+                            cached.execution,
+                            cached.execution,
+                            "available",
+                        );
+                        return Ok(value);
+                    }
+                    Err(
+                        error @ (AppError::OutputPruned { .. }
+                        | AppError::Usage { .. }
+                        | AppError::Permission { .. }
+                        | AppError::Internal { .. }),
+                    ) => return Err(error),
+                    // vanished task or stale identity: evict and fall through to full lookup
+                    Err(_) => evict_log_owner(local, id),
+                }
+            }
+            // peer forgotten or hint unreachable: evict and re-run full lookup
+            None => evict_log_owner(local, id),
+        }
     }
     let records = lookup(state, id).await?;
     if let Some((machine, _)) = records.executions.first_key_value() {
-        let mut path = format!("/v1/cluster/tasks/{id}/log");
-        if let Some(tail) = tail {
-            path.push_str(&format!("?tail={tail}"));
-        }
-        let mut value = remote_read(state, &records, *machine, &path, id)
+        let fleet = state.fleet.handle().ok_or(AppError::TaskUnavailable {
+            task: id,
+            machine: *machine,
+        })?;
+        let hints = records
+            .addresses
+            .get(machine)
+            .map_or(&[][..], std::slice::from_ref);
+        let (destination, used_origin_hint) = match fleet.connect(*machine).await {
+            Ok(destination) => (destination, false),
+            Err(error @ AppError::DuplicateMachineIdentity { .. }) => return Err(error),
+            Err(_) => {
+                let destination = probe_hints(*machine, hints)
+                    .await
+                    .map_err(|error| preserve_remote_log_error(error, id, *machine))?;
+                (destination, true)
+            }
+        };
+        let page = remote_log_read(&destination, *machine, id, mode)
             .await
-            .map_err(|error| match error {
-                AppError::OutputPruned { .. } => error,
-                _ => AppError::TaskUnavailable {
-                    task: id,
-                    machine: *machine,
+            .map_err(|error| preserve_remote_log_error(error, id, *machine))?;
+        let origin = origin_for(&records, *machine);
+        if matches!(mode, LogReadMode::Chunk { .. }) {
+            remember_log_owner(
+                local,
+                id,
+                CachedLogOwner {
+                    origin,
+                    execution: *machine,
+                    origin_hint: used_origin_hint.then(|| destination.address.clone()),
+                    cached_at: Instant::now(),
                 },
-            })?;
-        annotate(
-            &mut value,
-            origin_for(&records, *machine),
-            *machine,
-            *machine,
-            "available",
-        );
+            );
+        }
+        let mut value = serde_json::to_value(page)?;
+        annotate(&mut value, origin, *machine, *machine, "available");
         return Ok(value);
     }
     execution_missing(id, &records)
+}
+
+async fn probe_hint(address: &MachineAddress, machine: MachineId) -> Option<VerifiedDestination> {
+    let client = ClusterClient::default();
+    let probed = probe(&client, address, SUPPORTED_PROTOCOLS).await.ok()?;
+    check_probed(address, machine, probed).ok()
+}
+
+async fn probe_hints(
+    machine: MachineId,
+    hints: &[MachineAddress],
+) -> Result<VerifiedDestination, AppError> {
+    let client = ClusterClient::default();
+    for address in hints {
+        if let Ok(probed) = probe(&client, address, SUPPORTED_PROTOCOLS).await
+            && let Ok(destination) = check_probed(address, machine, probed)
+        {
+            return Ok(destination);
+        }
+    }
+    Err(AppError::MachineUnavailable {
+        machine,
+        message: "no verified executor address".into(),
+    })
+}
+
+async fn remote_log_read(
+    destination: &VerifiedDestination,
+    machine: MachineId,
+    id: TaskId,
+    mode: LogReadMode,
+) -> Result<LogPage, AppError> {
+    let mut path = format!("/v1/cluster/tasks/{id}/log");
+    if let Some(query) = mode.query_fragment() {
+        path.push('?');
+        path.push_str(&query);
+    }
+    match remote_get_destination(destination, machine, &path, id, LOG_MAX_BODY).await {
+        Ok(value) => parse_remote_log_page(value, machine, mode),
+        Err(RemoteReadError::UnsupportedLogPaging) => Err(AppError::Usage {
+            message: format!(
+                "remote machine {machine} is on an older homebased release that does not support paged log reads; update that machine or use --tail"
+            ),
+        }),
+        Err(error) => Err(error.into_app_error()),
+    }
+}
+
+/// Parse a typed log page at the Fleet boundary and enforce paging cursor invariants so a
+/// malformed or stalled peer response cannot silently truncate a streamed log
+fn parse_remote_log_page(
+    value: Value,
+    machine: MachineId,
+    mode: LogReadMode,
+) -> Result<LogPage, AppError> {
+    let page: LogPage = serde_json::from_value(value).map_err(|error| AppError::Internal {
+        message: format!("remote machine {machine} returned an invalid log page: {error}"),
+    })?;
+    if let LogReadMode::Chunk {
+        offset: expected_offset,
+        limit: effective_limit,
+    } = mode
+    {
+        match (
+            page.offset,
+            page.next_offset,
+            page.total_bytes,
+            page.has_more,
+        ) {
+            (Some(got_offset), Some(next), Some(total), Some(more))
+                if crate::home::log_chunk_cursor_valid(
+                    expected_offset,
+                    effective_limit,
+                    got_offset,
+                    next,
+                    total,
+                    more,
+                    page.log.len(),
+                ) => {}
+            _ => {
+                return Err(AppError::Internal {
+                    message: format!(
+                        "remote machine {machine} returned an invalid log page cursor"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(page)
+}
+
+/// Preserve real peer or payload-limit failures instead of misreporting them as `TaskUnavailable`
+fn preserve_remote_log_error(error: AppError, task: TaskId, machine: MachineId) -> AppError {
+    match error {
+        AppError::OutputPruned { .. }
+        | AppError::Usage { .. }
+        | AppError::Permission { .. }
+        | AppError::MachineIdentityMismatch { .. }
+        | AppError::Internal { .. } => error,
+        _ => AppError::TaskUnavailable { task, machine },
+    }
 }
 
 /// Error for a task whose execution record no checked machine returned
@@ -789,18 +1064,7 @@ async fn connect_or_hints(
     if let Ok(destination) = fleet.connect(machine).await {
         return Ok(destination);
     }
-    let client = ClusterClient::default();
-    for address in hints {
-        if let Ok(probed) = probe(&client, address, SUPPORTED_PROTOCOLS).await
-            && let Ok(destination) = check_probed(address, machine, probed)
-        {
-            return Ok(destination);
-        }
-    }
-    Err(AppError::MachineUnavailable {
-        machine,
-        message: "no verified executor address".into(),
-    })
+    probe_hints(machine, hints).await
 }
 
 async fn origin_address_hints(
@@ -841,6 +1105,23 @@ async fn origin_address_hints(
         })
 }
 
+enum RemoteReadError {
+    /// Older peer rejected `offset`/`limit` query parameters on `/v1/cluster/tasks/{id}/log`
+    UnsupportedLogPaging,
+    App(AppError),
+}
+
+impl RemoteReadError {
+    fn into_app_error(self) -> AppError {
+        match self {
+            Self::UnsupportedLogPaging => AppError::Usage {
+                message: "remote peer does not support paged log query parameters".into(),
+            },
+            Self::App(error) => error,
+        }
+    }
+}
+
 async fn remote_read(
     state: &AppState,
     records: &Records,
@@ -857,31 +1138,106 @@ async fn remote_read(
         .get(&machine)
         .map_or(&[][..], std::slice::from_ref);
     let destination = connect_or_hints(fleet, machine, hints).await?;
+    remote_get_destination(&destination, machine, path, id, DEFAULT_MAX_BODY)
+        .await
+        .map_err(RemoteReadError::into_app_error)
+}
+
+async fn remote_get_destination(
+    destination: &VerifiedDestination,
+    machine: MachineId,
+    path: &str,
+    id: TaskId,
+    max_body: usize,
+) -> Result<Value, RemoteReadError> {
     let separator = if path.contains('?') { '&' } else { '?' };
     let path = format!("{path}{separator}api_version={API_VERSION}&destination_machine={machine}");
     let response = ClusterClient::default()
+        .with_max_body(max_body)
         .get(&destination.address, &path)
         .await
-        .map_err(|err| AppError::MachineUnavailable {
-            machine,
-            message: err.to_string(),
-        })?;
-    if response.status == StatusCode::GONE {
-        // the executor pruned the output; retrying it will not bring it back
-        let error = crate::client::map_error(response.status, &response.body);
-        if matches!(error, AppError::OutputPruned { .. }) {
-            return Err(error);
-        }
-    }
+        .map_err(|err| RemoteReadError::App(map_remote_transport_error(machine, err)))?;
     if response.status != StatusCode::OK {
-        return Err(AppError::TaskUnavailable { task: id, machine });
+        if is_unsupported_log_paging_rejection(response.status, &response.body) {
+            return Err(RemoteReadError::UnsupportedLogPaging);
+        }
+        return Err(RemoteReadError::App(map_remote_status_error(
+            response.status,
+            &response.body,
+            id,
+            machine,
+        )));
     }
-    let value: Value = serde_json::from_slice(&response.body)?;
+    let value: Value = serde_json::from_slice(&response.body)
+        .map_err(|err| RemoteReadError::App(AppError::from(err)))?;
     if value.get("id") != Some(&json!(id)) || value.get("api_version") != Some(&json!(API_VERSION))
     {
-        return Err(AppError::TaskUnavailable { task: id, machine });
+        return Err(RemoteReadError::App(AppError::TaskUnavailable {
+            task: id,
+            machine,
+        }));
     }
     Ok(value)
+}
+
+/// Detect an older peer's Axum `Query` rejection of unknown `offset`/`limit`/`bounded` fields
+fn is_unsupported_log_paging_rejection(status: StatusCode, body: &[u8]) -> bool {
+    if status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    // structured Homebased JSON errors come from a handler that parsed the query
+    if serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("error").cloned())
+        .is_some()
+    {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body);
+    text.contains("unknown field `offset`")
+        || text.contains("unknown field `limit`")
+        || text.contains("unknown field `bounded`")
+}
+
+fn map_remote_transport_error(machine: MachineId, err: TransportError) -> AppError {
+    match err {
+        TransportError::BodyTooLarge { address, limit } => AppError::Internal {
+            message: format!(
+                "response from machine {machine} ({address}) exceeded {limit}-byte body limit"
+            ),
+        },
+        other => AppError::MachineUnavailable {
+            machine,
+            message: other.to_string(),
+        },
+    }
+}
+
+fn map_remote_status_error(
+    status: StatusCode,
+    body: &[u8],
+    task: TaskId,
+    machine: MachineId,
+) -> AppError {
+    if status == StatusCode::NOT_FOUND {
+        return AppError::TaskUnavailable { task, machine };
+    }
+    let has_structured_error = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("error").cloned())
+        .is_some();
+    if !has_structured_error {
+        return AppError::TaskUnavailable { task, machine };
+    }
+    let error = crate::client::map_error(status, body);
+    match error {
+        AppError::OutputPruned { .. }
+        | AppError::Usage { .. }
+        | AppError::Permission { .. }
+        | AppError::MachineIdentityMismatch { .. }
+        | AppError::Internal { .. } => error,
+        _ => AppError::TaskUnavailable { task, machine },
+    }
 }
 
 fn origin_for(records: &Records, executor: MachineId) -> MachineId {
@@ -1220,5 +1576,221 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn remote_log_errors_preserve_body_limit_and_usage_instead_of_task_unavailable() {
+        use super::{
+            map_remote_status_error, map_remote_transport_error, preserve_remote_log_error,
+        };
+        use crate::fleet::address::MachineAddress;
+        use crate::fleet::http::TransportError;
+        use axum::http::StatusCode;
+        use std::net::SocketAddr;
+
+        let task = TaskId::new();
+        let machine = MachineId::new();
+        let address = MachineAddress::from_socket(SocketAddr::from(([127, 0, 0, 1], 7677)));
+
+        let oversized = preserve_remote_log_error(
+            map_remote_transport_error(
+                machine,
+                TransportError::BodyTooLarge {
+                    address: address.clone(),
+                    limit: 1024,
+                },
+            ),
+            task,
+            machine,
+        );
+        assert!(
+            matches!(oversized, AppError::Internal { ref message } if message.contains("1024-byte body limit")),
+            "expected preserved body-limit error, got {oversized:?}"
+        );
+
+        let usage_body = serde_json::to_vec(
+            &AppError::Usage {
+                message: "bad offset".into(),
+            }
+            .to_json(),
+        )
+        .unwrap();
+        let usage = preserve_remote_log_error(
+            map_remote_status_error(StatusCode::BAD_REQUEST, &usage_body, task, machine),
+            task,
+            machine,
+        );
+        assert!(matches!(usage, AppError::Usage { .. }), "{usage:?}");
+
+        let refused = preserve_remote_log_error(
+            map_remote_transport_error(machine, TransportError::Refused { address }),
+            task,
+            machine,
+        );
+        assert!(
+            matches!(refused, AppError::TaskUnavailable { task: t, machine: m } if t == task && m == machine),
+            "{refused:?}"
+        );
+
+        // structured executor disk/internal errors are preserved rather than turned into task_unavailable
+        let disk_body = serde_json::to_vec(
+            &AppError::Internal {
+                message: "disk I/O error reading output.log".into(),
+            }
+            .to_json(),
+        )
+        .unwrap();
+        let disk_err = preserve_remote_log_error(
+            map_remote_status_error(StatusCode::INTERNAL_SERVER_ERROR, &disk_body, task, machine),
+            task,
+            machine,
+        );
+        assert!(
+            matches!(disk_err, AppError::Internal { ref message } if message.contains("disk I/O error")),
+            "{disk_err:?}"
+        );
+
+        // old peer query rejections for offset/limit/bounded are classified distinctly
+        assert!(super::is_unsupported_log_paging_rejection(
+            StatusCode::BAD_REQUEST,
+            b"Failed to deserialize query string: unknown field `offset`, expected `api_version` or `destination_machine` or `tail`"
+        ));
+        assert!(super::is_unsupported_log_paging_rejection(
+            StatusCode::BAD_REQUEST,
+            b"Failed to deserialize query string: unknown field `bounded`, expected `api_version` or `destination_machine` or `tail`"
+        ));
+        assert!(!super::is_unsupported_log_paging_rejection(
+            StatusCode::BAD_REQUEST,
+            &usage_body
+        ));
+    }
+
+    #[test]
+    fn parse_remote_log_page_enforces_typed_cursor_invariants() {
+        use serde_json::json;
+
+        use super::LogReadMode;
+        use crate::domain::API_VERSION;
+
+        let machine = MachineId::new();
+        let task = TaskId::new();
+        let mode = LogReadMode::Chunk {
+            offset: 64,
+            limit: 64,
+        };
+
+        let valid = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "chunk",
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 69,
+                "total_bytes": 256,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        )
+        .expect("valid paged response");
+        assert_eq!(valid.offset, Some(64));
+        assert_eq!(valid.next_offset, Some(69));
+        assert_eq!(valid.total_bytes, Some(256));
+        assert_eq!(valid.has_more, Some(true));
+
+        let stalled = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "",
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 64,
+                "total_bytes": 256,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(stalled, Err(AppError::Internal { .. })));
+
+        let skipped = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "",
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 128,
+                "total_bytes": 256,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(skipped, Err(AppError::Internal { .. })));
+
+        let over_limit = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "a".repeat(80),
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 144,
+                "total_bytes": 256,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(over_limit, Err(AppError::Internal { .. })));
+
+        let missing_total = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "chunk",
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 69,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(missing_total, Err(AppError::Internal { .. })));
+
+        let mismatched = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "chunk",
+                "truncated": true,
+                "offset": 0,
+                "next_offset": 5,
+                "total_bytes": 256,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(mismatched, Err(AppError::Internal { .. })));
+
+        let bad_shape = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "truncated": false,
+                "offset": 64,
+                "next_offset": 64,
+                "total_bytes": 64,
+                "has_more": false
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(bad_shape, Err(AppError::Internal { .. })));
     }
 }

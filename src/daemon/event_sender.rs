@@ -12,10 +12,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use axum::http::StatusCode;
-use futures_util::FutureExt;
 use ractor::ActorRef;
 use serde::Deserialize;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tracing::{info, warn};
 
 use crate::daemon::actors::store::StoreChanges;
@@ -83,6 +82,72 @@ pub(super) fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant
     }
 }
 
+/// In-flight delivery tasks keyed by `K` alongside their `JoinSet`, ensuring
+/// both normal completion and `JoinError` (panic or abort) always clear `K`
+/// from `active`
+pub(super) struct ActiveWorkers<K, O> {
+    active: HashSet<K>,
+    by_task: HashMap<tokio::task::Id, K>,
+    workers: JoinSet<O>,
+}
+
+impl<K, O> Default for ActiveWorkers<K, O> {
+    fn default() -> Self {
+        Self {
+            active: HashSet::new(),
+            by_task: HashMap::new(),
+            workers: JoinSet::new(),
+        }
+    }
+}
+
+impl<K, O> ActiveWorkers<K, O>
+where
+    K: Eq + std::hash::Hash + Copy,
+    O: Send + 'static,
+{
+    pub(super) fn len(&self) -> usize {
+        self.active.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.workers.is_empty()
+    }
+
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.active.contains(key)
+    }
+
+    pub(super) fn spawn(
+        &mut self,
+        key: K,
+        future: impl std::future::Future<Output = O> + Send + 'static,
+    ) -> bool {
+        if !self.active.insert(key) {
+            return false;
+        }
+        let handle = self.workers.spawn(future);
+        self.by_task.insert(handle.id(), key);
+        true
+    }
+
+    pub(super) async fn join_next(&mut self) -> Option<(K, Result<O, JoinError>)> {
+        let joined = self.workers.join_next_with_id().await?;
+        match joined {
+            Ok((id, output)) => {
+                let key = self.by_task.remove(&id)?;
+                self.active.remove(&key);
+                Some((key, Ok(output)))
+            }
+            Err(error) => {
+                let key = self.by_task.remove(&error.id())?;
+                self.active.remove(&key);
+                Some((key, Err(error)))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 enum DeliveryResult {
     Progress,
@@ -116,9 +181,8 @@ pub(crate) async fn run(
         fleet,
     };
     let changes = StoreChanges::subscribe(&sender.store).await;
-    let mut active = HashSet::new();
     let mut retries: HashMap<TaskId, Retry> = HashMap::new();
-    let mut jobs = JoinSet::new();
+    let mut jobs: ActiveWorkers<TaskId, DeliveryResult> = ActiveWorkers::default();
     let mut next_retry = None;
     let mut cleanup_failures = 0;
     let mut cleanup_at = Instant::now();
@@ -135,8 +199,13 @@ pub(crate) async fn run(
                 continue;
             }
             result = jobs.join_next(), if !jobs.is_empty() => {
-                if let Some(Ok((task, outcome))) = result {
-                    active.remove(&task);
+                if let Some((task, joined)) = result {
+                    let outcome = match joined {
+                        Ok(outcome) => outcome,
+                        Err(error) => DeliveryResult::Retry(format!(
+                            "delivery worker exited abnormally: {error}"
+                        )),
+                    };
                     match outcome {
                         DeliveryResult::Progress | DeliveryResult::Orphaned => {
                             retries.remove(&task);
@@ -152,7 +221,7 @@ pub(crate) async fn run(
                 // a commit the delivery made was read while it was still active
             }
         }
-        next_retry = schedule(&sender, &mut active, &mut retries, &mut jobs).await;
+        next_retry = schedule(&sender, &mut retries, &mut jobs).await;
     }
 }
 
@@ -200,9 +269,8 @@ fn backoff(failures: u32) -> Duration {
 /// off, and return the earliest time a backing-off task may be tried again
 async fn schedule(
     sender: &Sender,
-    active: &mut HashSet<TaskId>,
     retries: &mut HashMap<TaskId, Retry>,
-    jobs: &mut JoinSet<(TaskId, DeliveryResult)>,
+    jobs: &mut ActiveWorkers<TaskId, DeliveryResult>,
 ) -> Option<Instant> {
     let tasks = match call(&sender.store, |reply| StoreMsg::PendingOutboundTasks {
         reply,
@@ -219,10 +287,10 @@ async fn schedule(
     retries.retain(|task, _| pending.contains(task));
     let mut next_retry = None;
     for task in tasks {
-        if active.len() >= MAX_TASKS {
+        if jobs.len() >= MAX_TASKS {
             break;
         }
-        if active.contains(&task) {
+        if jobs.contains(&task) {
             continue;
         }
         if let Some(until) = retries
@@ -232,25 +300,10 @@ async fn schedule(
             next_retry = earliest(next_retry, Some(until));
             continue;
         }
-        active.insert(task);
         let sender = sender.clone();
-        jobs.spawn(delivery_worker(
-            task,
-            async move { sender.deliver(task).await },
-        ));
+        jobs.spawn(task, async move { sender.deliver(task).await });
     }
     next_retry
-}
-
-async fn delivery_worker(
-    task: TaskId,
-    delivery: impl std::future::Future<Output = DeliveryResult>,
-) -> (TaskId, DeliveryResult) {
-    let outcome = std::panic::AssertUnwindSafe(delivery)
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|_| DeliveryResult::Retry("delivery worker panicked".into()));
-    (task, outcome)
 }
 
 impl Sender {
@@ -481,15 +534,24 @@ mod tests {
     use tokio::time::Instant;
 
     #[tokio::test]
-    async fn panicked_task_worker_returns_its_key_for_retry() {
+    async fn panicked_task_worker_clears_active_and_returns_key_for_retry() {
         let task = crate::domain::TaskId::new();
-        let mut workers = tokio::task::JoinSet::new();
-        workers.spawn(super::delivery_worker(task, async {
-            panic!("delivery panic")
-        }));
-        let (returned, outcome) = workers.join_next().await.unwrap().unwrap();
+        let mut workers: super::ActiveWorkers<_, super::DeliveryResult> =
+            super::ActiveWorkers::default();
+        assert!(workers.spawn(task, async { panic!("delivery panic") }));
+        assert!(workers.contains(&task));
+        assert_eq!(workers.len(), 1);
+
+        let (returned, outcome) = workers.join_next().await.unwrap();
         assert_eq!(returned, task);
-        assert!(matches!(outcome, super::DeliveryResult::Retry(_)));
+        assert!(outcome.unwrap_err().is_panic());
+        assert!(!workers.contains(&task));
+        assert_eq!(workers.len(), 0);
+        // the task can be rescheduled immediately once its slot is freed
+        assert!(workers.spawn(task, async { super::DeliveryResult::Progress }));
+        let (returned, outcome) = workers.join_next().await.unwrap();
+        assert_eq!(returned, task);
+        assert!(matches!(outcome.unwrap(), super::DeliveryResult::Progress));
     }
 
     #[test]

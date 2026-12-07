@@ -47,9 +47,11 @@ pub mod usage_api;
 mod wait_api;
 pub mod web;
 
-use std::collections::BTreeMap;
-use std::fs::File;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -57,7 +59,8 @@ use ractor::{Actor, ActorRef};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tokio::task::JoinSet;
+use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::daemon::actors::{
@@ -173,11 +176,152 @@ fn commit_origin(temporary: bool) -> Result<crate::queue::ci::CommitOrigin, AppE
     })
 }
 
+/// Target soft `RLIMIT_NOFILE` so bursts of sockets, pipes, and QUIC forwarders
+/// do not exhaust low OS defaults such as macOS's 256
+#[cfg(unix)]
+const TARGET_NOFILE: libc::rlim_t = 65_536;
+
+/// Fallback `RLIMIT_NOFILE` matching macOS's traditional `OPEN_MAX` ceiling
+/// when `setrlimit` rejects higher soft limits despite `rlim_max == RLIM_INFINITY`
+#[cfg(target_os = "macos")]
+const MACOS_NOFILE_FALLBACK: libc::rlim_t = 10_240;
+
+/// Size above which the daemon's stderr log file is rotated on daemon start
+const MAX_DAEMON_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Whether a supervised background loop may return cleanly on its own
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopPolicy {
+    /// Must run for the daemon's entire lifetime; any exit or panic is fatal
+    Required,
+    /// May finish cleanly once it has no work left; only a panic or abort is fatal
+    MayFinish,
+    /// May finish cleanly only after daemon shutdown has started
+    UntilShutdown,
+}
+
+/// Completion tag returned by a supervised background loop
+struct LoopExit {
+    name: &'static str,
+    policy: LoopPolicy,
+}
+
+/// Supervises background daemon loops in one `JoinSet`, mapping task ids back to
+/// loop names even when a loop panics
+#[derive(Default)]
+struct BackgroundLoops {
+    set: JoinSet<LoopExit>,
+    names: HashMap<tokio::task::Id, &'static str>,
+}
+
+impl BackgroundLoops {
+    fn spawn_with_policy(
+        &mut self,
+        name: &'static str,
+        policy: LoopPolicy,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let handle = self.set.spawn(async move {
+            future.await;
+            LoopExit { name, policy }
+        });
+        self.names.insert(handle.id(), name);
+    }
+
+    fn spawn_required(
+        &mut self,
+        name: &'static str,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.spawn_with_policy(name, LoopPolicy::Required, future);
+    }
+
+    fn spawn_may_finish(
+        &mut self,
+        name: &'static str,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.spawn_with_policy(name, LoopPolicy::MayFinish, future);
+    }
+
+    fn spawn_until_shutdown(
+        &mut self,
+        name: &'static str,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.spawn_with_policy(name, LoopPolicy::UntilShutdown, future);
+    }
+
+    /// Wait until any supervised loop panics or exits unexpectedly, ignoring
+    /// clean exits allowed by each loop's [`LoopPolicy`]
+    async fn next_failure(&mut self, shutdown: &watch::Receiver<bool>) -> String {
+        loop {
+            let Some(joined) = self.set.join_next_with_id().await else {
+                // all remaining optional loops exited cleanly; keep serving until shutdown
+                std::future::pending::<()>().await;
+                unreachable!()
+            };
+            match joined {
+                Ok((id, exit)) => {
+                    self.names.remove(&id);
+                    match exit.policy {
+                        LoopPolicy::MayFinish => {
+                            debug!(loop_name = exit.name, "background loop finished cleanly");
+                        }
+                        LoopPolicy::UntilShutdown if *shutdown.borrow() => {
+                            debug!(
+                                loop_name = exit.name,
+                                "background loop stopped for shutdown"
+                            );
+                        }
+                        LoopPolicy::Required | LoopPolicy::UntilShutdown => {
+                            let reason = format!(
+                                "daemon background loop '{}' exited unexpectedly",
+                                exit.name
+                            );
+                            error!(loop_name = exit.name, "{reason}");
+                            return reason;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let name = self.names.remove(&err.id()).unwrap_or("unknown");
+                    let kind = if err.is_panic() {
+                        "panicked"
+                    } else {
+                        "was cancelled"
+                    };
+                    let reason = format!("daemon background loop '{name}' {kind}: {err}");
+                    error!(loop_name = name, "{reason}");
+                    return reason;
+                }
+            }
+        }
+    }
+
+    fn abort_all(&mut self) {
+        self.set.abort_all();
+    }
+}
+
+/// How the main daemon serving loop terminated
+enum ServeExit {
+    Shutdown,
+    SupervisorDied,
+    LoopFailed(String),
+}
+
 /// Hold `daemon.lock`, bind the socket and optional dashboard port, start
 /// actors, start fleet discovery when enabled, serve until SIGTERM
 pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<(), AppError> {
+    #[cfg(unix)]
+    raise_nofile_limit();
     home.ensure()?;
     let _daemon_lock = acquire_daemon_lock(&home)?;
+    rotate_daemon_log_if_oversized(
+        &crate::install::launchd::daemon_log_path(&home),
+        MAX_DAEMON_LOG_BYTES,
+    );
     // held until serve returns, so the host stays awake exactly while this
     // daemon runs
     let _awake = config.sleep.apply();
@@ -250,6 +394,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     compaction_log::set_default(home.compaction_log_path());
     // listeners and open `homebased wait` streams share one shutdown
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown_tx = Arc::new(shutdown_tx);
     let state = AppState {
         home: home.clone(),
         store,
@@ -276,48 +421,74 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
         standing: standing::StandingServices::new(&config.services),
         _t3_state: crate::t3::T3State::install(&crate::t3::T3Env::from_env().userdata()),
     };
-    let sender = tokio::spawn(event_sender::run(
-        state.store.clone(),
-        state.supervisor.clone(),
-        state.machine.identity.machine,
-        state.fleet.clone(),
-    ));
-    let job_events = tokio::spawn(event_sender::jobs::run(state.clone()));
-    let watch_events = tokio::spawn(event_sender::watches::run(state.clone()));
-    let service_events = tokio::spawn(event_sender::services::run(state.clone()));
-    let service_liveness = tokio::spawn(service_api::run(state.clone()));
-    let standing_services = tokio::spawn(standing::run(state.clone(), notifier.clone()));
-    let recovery = tokio::spawn(origin_submit::run(state.clone()));
-    let dependency_release = tokio::spawn(dependencies::run(state.clone()));
-    let cancellation = tokio::spawn(cancel_delivery::run(state.clone()));
-    let lease_guard = tokio::spawn(lease_guard::run(
-        state.store.clone(),
-        state.machine.identity.machine,
-        config.resource.lease_guard.clone(),
-        notifier.clone(),
-    ));
-    let t3_watcher = tokio::spawn(t3_watch::run(notifier, state.machine.name.to_string()));
-    let idle_compactor = tokio::spawn(idle_compaction::run(state.clone()));
-    let gpu_idle_watcher = tokio::spawn(gpu_idle::run(
-        state.store.clone(),
-        home.clone(),
-        state.machine.identity.machine,
-        config.resource.gpu_idle.clone(),
-    ));
-    let hold_sweep = tokio::spawn(end_leftover_holds());
-    let retention_timer = tokio::spawn(retention::run(state.clone(), retention_requests));
-    let pool_reconciler = tokio::spawn(pools::run(state.clone()));
-    let scheduled_messages = tokio::spawn(scheduled_messages::run(state.clone()));
-    let link_server = link
-        .clone()
-        .map(|link| tokio::spawn(fleet_link::serve(state.clone(), link)));
+    let mut loops = BackgroundLoops::default();
+    loops.spawn_required(
+        "event_sender",
+        event_sender::run(
+            state.store.clone(),
+            state.supervisor.clone(),
+            state.machine.identity.machine,
+            state.fleet.clone(),
+        ),
+    );
+    loops.spawn_required("job_events", event_sender::jobs::run(state.clone()));
+    loops.spawn_required("watch_events", event_sender::watches::run(state.clone()));
+    loops.spawn_required("service_events", event_sender::services::run(state.clone()));
+    loops.spawn_required("service_liveness", service_api::run(state.clone()));
+    loops.spawn_may_finish(
+        "standing_services",
+        standing::run(state.clone(), notifier.clone()),
+    );
+    loops.spawn_required("origin_submit", origin_submit::run(state.clone()));
+    loops.spawn_required("dependencies", dependencies::run(state.clone()));
+    loops.spawn_required("cancel_delivery", cancel_delivery::run(state.clone()));
+    if config.resource.lease_guard.enabled && cfg!(target_os = "linux") {
+        loops.spawn_required(
+            "lease_guard",
+            lease_guard::run(
+                state.store.clone(),
+                state.machine.identity.machine,
+                config.resource.lease_guard.clone(),
+                notifier.clone(),
+            ),
+        );
+    }
+    loops.spawn_required(
+        "t3_watch",
+        t3_watch::run(notifier, state.machine.name.to_string()),
+    );
+    loops.spawn_required("idle_compaction", idle_compaction::run(state.clone()));
+    if config.resource.gpu_idle.source != crate::queue::gpu_idle::SourceChoice::Off
+        && cfg!(target_os = "linux")
+    {
+        loops.spawn_required(
+            "gpu_idle",
+            gpu_idle::run(
+                state.store.clone(),
+                home.clone(),
+                state.machine.identity.machine,
+                config.resource.gpu_idle.clone(),
+            ),
+        );
+    }
+    loops.spawn_may_finish("end_leftover_holds", end_leftover_holds());
+    loops.spawn_required(
+        "retention",
+        retention::run(state.clone(), retention_requests),
+    );
+    if state.pools.is_some() {
+        loops.spawn_required("pools", pools::run(state.clone()));
+    }
+    loops.spawn_required("scheduled_messages", scheduled_messages::run(state.clone()));
+    if let Some(link) = link.clone() {
+        loops.spawn_until_shutdown("fleet_link", fleet_link::serve(state.clone(), link));
+    }
     if let (Some(link), Some(settings)) = (&link, config.fleet_settings()) {
         link.dial_fleet(&state, settings);
     }
-    let temporary_member = config
-        .temporary
-        .clone()
-        .map(|temporary| tokio::spawn(temporary::run(state.clone(), temporary)));
+    if let Some(temporary) = config.temporary.clone() {
+        loops.spawn_may_finish("temporary", temporary::run(state.clone(), temporary));
+    }
     // a blocking task cannot be aborted, so shutdown sets this flag instead
     let usage_backfill_stop = Arc::new(AtomicBool::new(false));
     tokio::task::spawn_blocking({
@@ -330,11 +501,13 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
         }
     });
     // the signal task flips the flag once
+    let signal_shutdown = Arc::clone(&shutdown_tx);
     tokio::spawn(async move {
         shutdown_signal().await;
         // a send error means both servers already stopped
-        let _ = shutdown_tx.send(true);
+        let _ = signal_shutdown.send(true);
     });
+    let loop_shutdown = shutdown_rx.clone();
     let socket_serve = axum::serve(listener, api::socket_router(state.clone()))
         .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
     let web_serve = serve_web(web_listener, state.clone(), shutdown_rx.clone());
@@ -347,9 +520,9 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
         "homebased listening"
     );
     let mut handle = handle;
-    // a supervisor that ends on its own lost the store or the callback actor;
-    // there is no recovery, so stop serving and exit non-zero (DEC-20)
-    let supervisor_died = tokio::select! {
+    // a supervisor or required background loop that ends on its own leaves the
+    // daemon degraded, so stop serving and exit non-zero for supervisor restart
+    let exit = tokio::select! {
         result = async {
             let (socket_result, (), ()) = tokio::join!(socket_serve, web_serve, content_serve);
             socket_result
@@ -357,41 +530,23 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
             result.map_err(|err| AppError::Internal {
                 message: format!("serve: {err}"),
             })?;
-            false
+            ServeExit::Shutdown
         }
-        _ = &mut handle => true,
+        _ = &mut handle => ServeExit::SupervisorDied,
+        reason = loops.next_failure(&loop_shutdown) => ServeExit::LoopFailed(reason),
     };
+    if !matches!(exit, ServeExit::Shutdown) {
+        let _ = shutdown_tx.send(true);
+    }
     if let Some(runtime) = fleet_runtime {
         runtime.shutdown().await;
     }
-    sender.abort();
-    job_events.abort();
-    watch_events.abort();
-    service_events.abort();
-    service_liveness.abort();
-    standing_services.abort();
-    recovery.abort();
-    dependency_release.abort();
-    cancellation.abort();
-    t3_watcher.abort();
-    idle_compactor.abort();
-    gpu_idle_watcher.abort();
-    lease_guard.abort();
-    hold_sweep.abort();
-    retention_timer.abort();
-    pool_reconciler.abort();
-    scheduled_messages.abort();
-    if let Some(server) = link_server {
-        server.abort();
-    }
+    loops.abort_all();
     if let Some(link) = &link {
         link.close().await;
     }
-    if let Some(member) = temporary_member {
-        member.abort();
-    }
     usage_backfill_stop.store(true, Ordering::Relaxed);
-    if !supervisor_died {
+    if !matches!(exit, ServeExit::SupervisorDied) {
         supervisor.stop(None);
         if let Err(err) = handle.await {
             warn!("supervisor shutdown: {err}");
@@ -402,13 +557,16 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     {
         warn!(sock = %sock.display(), "remove socket: {err}");
     }
-    if supervisor_died {
-        return Err(AppError::Internal {
+    match exit {
+        ServeExit::Shutdown => {
+            info!("serve stopped");
+            Ok(())
+        }
+        ServeExit::SupervisorDied => Err(AppError::Internal {
             message: "daemon supervisor stopped; see the logged actor failure".into(),
-        });
+        }),
+        ServeExit::LoopFailed(message) => Err(AppError::Internal { message }),
     }
-    info!("serve stopped");
-    Ok(())
 }
 
 /// Start fleet discovery in the background when the config enables it. A
@@ -456,7 +614,11 @@ fn start_fleet(
 ) -> Option<FleetRuntime> {
     let settings = config.fleet_settings()?;
     if listener.is_none() {
-        warn!("fleet is enabled but the TCP listener is off; peers cannot reach this machine");
+        if settings.iroh.is_some() {
+            info!("fleet HTTP listener is off; peers reach this machine over the iroh link only");
+        } else {
+            warn!("fleet is enabled but the TCP listener is off; peers cannot reach this machine");
+        }
     }
     crate::fleet::runtime::log_start(machine, listener);
     let start = FleetStart {
@@ -541,6 +703,115 @@ fn acquire_daemon_lock(home: &Home) -> Result<File, AppError> {
     })
 }
 
+/// Raise the soft `RLIMIT_NOFILE` toward [`TARGET_NOFILE`] (capped by the hard
+/// limit) so bursts of sockets, pipes, and forwarders do not hit low defaults
+#[cfg(unix)]
+fn raise_nofile_limit() {
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `current` is a valid writable `libc::rlimit` struct
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut current) } != 0 {
+        let error = std::io::Error::last_os_error();
+        warn!("read RLIMIT_NOFILE: {error}");
+        return;
+    }
+    let desired = target_nofile(current.rlim_cur, current.rlim_max);
+    if desired <= current.rlim_cur {
+        return;
+    }
+    let updated = libc::rlimit {
+        rlim_cur: desired,
+        rlim_max: current.rlim_max,
+    };
+    // SAFETY: `updated` is a valid initialized `libc::rlimit` struct
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const updated) } == 0 {
+        debug!(
+            from = current.rlim_cur,
+            to = desired,
+            "raised RLIMIT_NOFILE"
+        );
+        return;
+    }
+    let error = std::io::Error::last_os_error();
+    // macOS can reject values above its OPEN_MAX ceiling even when rlim_max is RLIM_INFINITY
+    #[cfg(target_os = "macos")]
+    {
+        let fallback = MACOS_NOFILE_FALLBACK.min(desired);
+        if fallback > current.rlim_cur && fallback < desired {
+            let macos_updated = libc::rlimit {
+                rlim_cur: fallback,
+                rlim_max: current.rlim_max,
+            };
+            // SAFETY: `macos_updated` is a valid initialized `libc::rlimit` struct
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const macos_updated) } == 0 {
+                debug!(
+                    from = current.rlim_cur,
+                    to = fallback,
+                    "raised RLIMIT_NOFILE"
+                );
+                return;
+            }
+        }
+    }
+    warn!(
+        from = current.rlim_cur,
+        to = desired,
+        "raise RLIMIT_NOFILE: {error}"
+    );
+}
+
+#[cfg(unix)]
+fn target_nofile(cur: libc::rlim_t, max: libc::rlim_t) -> libc::rlim_t {
+    if cur == libc::RLIM_INFINITY {
+        return cur;
+    }
+    let cap = if max == libc::RLIM_INFINITY {
+        TARGET_NOFILE
+    } else {
+        max.min(TARGET_NOFILE)
+    };
+    cur.max(cap)
+}
+
+/// Rotate an oversized daemon stderr log in place so a supervisor-opened file
+/// descriptor (`launchd` `StandardErrorPath`) keeps writing to the same inode
+fn rotate_daemon_log_if_oversized(path: &Path, max_bytes: u64) {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!(path = %path.display(), "stat daemon log: {err}");
+            return;
+        }
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let staging = path.with_extension("log.1.tmp");
+    let backup = path.with_extension("log.1");
+    if let Err(err) = std::fs::copy(path, &staging) {
+        warn!(path = %path.display(), "copy oversized daemon log: {err}");
+        // remove only the staging file so any prior valid backup stays intact
+        let _ = std::fs::remove_file(&staging);
+        return;
+    }
+    if let Err(err) = std::fs::rename(&staging, &backup) {
+        warn!(path = %path.display(), "replace daemon log backup: {err}");
+        let _ = std::fs::remove_file(&staging);
+        return;
+    }
+    match OpenOptions::new().write(true).open(path) {
+        Ok(file) => {
+            if let Err(err) = file.set_len(0) {
+                warn!(path = %path.display(), "truncate daemon log: {err}");
+            }
+        }
+        Err(err) => warn!(path = %path.display(), "open daemon log for truncate: {err}"),
+    }
+}
+
 async fn shutdown_signal() {
     let term = signal(SignalKind::terminate());
     match term {
@@ -557,5 +828,135 @@ async fn shutdown_signal() {
                 warn!("ctrl_c handler unavailable: {err}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+    use tokio::sync::watch;
+
+    use super::{BackgroundLoops, rotate_daemon_log_if_oversized};
+
+    #[tokio::test]
+    async fn background_loops_tolerate_clean_optional_exit_and_detect_panics_or_required_exits() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // optional loop returning cleanly does not trigger failure
+        let mut loops = BackgroundLoops::default();
+        loops.spawn_may_finish("standing_services", async {});
+        loops.spawn_required("steady", std::future::pending());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), loops.next_failure(&shutdown_rx))
+                .await
+                .is_err(),
+            "clean exit of an optional loop must not trigger daemon shutdown"
+        );
+
+        // required loop returning cleanly triggers fatal failure with its name
+        loops.spawn_required("event_sender", async {});
+        let reason = tokio::time::timeout(Duration::from_secs(1), loops.next_failure(&shutdown_rx))
+            .await
+            .expect("required loop exit should report failure");
+        assert!(reason.contains("event_sender"), "{reason}");
+        assert!(reason.contains("exited unexpectedly"), "{reason}");
+        loops.abort_all();
+
+        // panicking optional loop still triggers fatal failure with its name
+        let mut panic_loops = BackgroundLoops::default();
+        panic_loops.spawn_may_finish("standing_services", async {
+            panic!("boom");
+        });
+        let reason = tokio::time::timeout(
+            Duration::from_secs(1),
+            panic_loops.next_failure(&shutdown_rx),
+        )
+        .await
+        .expect("panicking loop should report failure");
+        assert!(reason.contains("standing_services"), "{reason}");
+        assert!(reason.contains("panicked"), "{reason}");
+
+        // UntilShutdown loop exiting before shutdown is fatal
+        let mut link_loops = BackgroundLoops::default();
+        link_loops.spawn_until_shutdown("fleet_link", async {});
+        let reason = tokio::time::timeout(
+            Duration::from_secs(1),
+            link_loops.next_failure(&shutdown_rx),
+        )
+        .await
+        .expect("UntilShutdown loop exiting before shutdown should report failure");
+        assert!(reason.contains("fleet_link"), "{reason}");
+
+        // UntilShutdown loop exiting after shutdown is tolerated
+        let _ = shutdown_tx.send(true);
+        let mut shutdown_loops = BackgroundLoops::default();
+        shutdown_loops.spawn_until_shutdown("fleet_link", async {});
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(60),
+                shutdown_loops.next_failure(&shutdown_rx),
+            )
+            .await
+            .is_err(),
+            "UntilShutdown exit after shutdown requested must be tolerated"
+        );
+    }
+
+    #[test]
+    fn rotate_daemon_log_truncates_in_place_and_keeps_backup() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("daemon.log");
+
+        // missing file is untouched and never created
+        rotate_daemon_log_if_oversized(&log, 16);
+        assert!(!log.exists());
+
+        // file within limit is kept as-is
+        std::fs::write(&log, b"small log").unwrap();
+        rotate_daemon_log_if_oversized(&log, 16);
+        assert_eq!(std::fs::read(&log).unwrap(), b"small log");
+        assert!(!log.with_extension("log.1").exists());
+
+        // oversized file is copied to daemon.log.1 and truncated in place
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::write(&log, b"0123456789abcdef0123456789").unwrap();
+            std::fs::metadata(&log).unwrap().ino()
+        };
+        #[cfg(not(unix))]
+        std::fs::write(&log, b"0123456789abcdef0123456789").unwrap();
+
+        rotate_daemon_log_if_oversized(&log, 16);
+        assert_eq!(std::fs::read(&log).unwrap(), b"");
+        assert_eq!(
+            std::fs::read(log.with_extension("log.1")).unwrap(),
+            b"0123456789abcdef0123456789"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&log).unwrap().ino(), inode_before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_nofile_raises_toward_target_without_lowering() {
+        use super::{TARGET_NOFILE, target_nofile};
+
+        assert_eq!(target_nofile(256, 1_048_576), TARGET_NOFILE);
+        assert_eq!(target_nofile(256, 4096), 4096);
+        assert_eq!(target_nofile(256, libc::RLIM_INFINITY), TARGET_NOFILE);
+        assert_eq!(
+            target_nofile(TARGET_NOFILE + 100, 1_048_576),
+            TARGET_NOFILE + 100
+        );
+        assert_eq!(
+            target_nofile(libc::RLIM_INFINITY, libc::RLIM_INFINITY),
+            libc::RLIM_INFINITY
+        );
     }
 }

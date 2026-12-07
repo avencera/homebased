@@ -1,6 +1,6 @@
 //! `homebased task` commands.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -163,8 +163,14 @@ pub enum TaskCommand {
         /// Full task UUID.
         id: TaskId,
         /// Last N lines.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["offset", "limit"])]
         tail: Option<usize>,
+        /// Starting byte offset for bounded paged log reads.
+        #[arg(long)]
+        offset: Option<u64>,
+        /// Maximum bytes to read for one paged log request.
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Token usage of finished Claude workers, which their own sessions do not keep.
     Usage {
@@ -314,7 +320,12 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> Result<ExitCode, AppError> 
         TaskCommand::Schema => schema(ctx),
         TaskCommand::List { status, thread } => list(ctx, status, thread).await,
         TaskCommand::Show { id } => show(ctx, id).await,
-        TaskCommand::Log { id, tail } => log_cmd(ctx, id, tail).await,
+        TaskCommand::Log {
+            id,
+            tail,
+            offset,
+            limit,
+        } => log_cmd(ctx, id, tail, offset, limit).await,
         TaskCommand::Usage { since, thread, by } => usage::usage(ctx, since, thread, by).await,
         TaskCommand::Cancel { id } => cancel(ctx, id).await,
         TaskCommand::Priority { id, level } => set_priority(ctx, id, level).await,
@@ -1132,12 +1143,137 @@ fn print_waiting_events(value: &Value) {
     }
 }
 
-async fn log_cmd(ctx: &Ctx, id: TaskId, tail: Option<usize>) -> Result<ExitCode, AppError> {
-    let path = match tail {
-        Some(tail) => format!("/v1/tasks/{id}/log?tail={tail}"),
-        None => format!("/v1/tasks/{id}/log"),
-    };
-    let value = Client::new(ctx.home.sock_path()).get(&path).await?;
+async fn log_cmd(
+    ctx: &Ctx,
+    id: TaskId,
+    tail: Option<usize>,
+    offset: Option<u64>,
+    limit: Option<usize>,
+) -> Result<ExitCode, AppError> {
+    let client = Client::new(ctx.home.sock_path());
+    if let Some(tail) = tail {
+        let value = client
+            .get(&format!("/v1/tasks/{id}/log?tail={tail}"))
+            .await?;
+        return print_single_log_page(ctx, value, true);
+    }
+    if offset.is_some() || limit.is_some() {
+        let requested_offset = offset.unwrap_or(0);
+        let effective_limit = limit
+            .unwrap_or(crate::home::MAX_LOG_CHUNK_BYTES)
+            .min(crate::home::MAX_LOG_CHUNK_BYTES);
+        let mut query = format!("/v1/tasks/{id}/log/page?offset={requested_offset}");
+        if let Some(limit) = limit {
+            query.push_str(&format!("&limit={limit}"));
+        }
+        let value = fetch_log_page(&client, &query).await?;
+        validate_log_page(&value, requested_offset, effective_limit)?;
+        // preserve exact byte slices when callers concatenate explicit pages
+        return print_single_log_page(ctx, value, false);
+    }
+    if ctx.output == super::OutputMode::Json {
+        let value = fetch_log_page(
+            &client,
+            &format!(
+                "/v1/tasks/{id}/log/page?offset=0&limit={}",
+                crate::home::MAX_LOG_CHUNK_BYTES
+            ),
+        )
+        .await?;
+        validate_log_page(&value, 0, crate::home::MAX_LOG_CHUNK_BYTES)?;
+        ctx.print_json(value)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    // stream full logs in bounded chunks so both daemon and CLI stay O(chunk_size)
+    let mut cursor = 0_u64;
+    let mut stdout = io::stdout().lock();
+    let mut ends_with_newline = false;
+    loop {
+        let path = format!(
+            "/v1/tasks/{id}/log/page?offset={cursor}&limit={}",
+            crate::home::MAX_LOG_CHUNK_BYTES
+        );
+        let value = fetch_log_page(&client, &path).await?;
+        let (next, has_more) = validate_log_page(&value, cursor, crate::home::MAX_LOG_CHUNK_BYTES)?;
+        let text = value
+            .get("log")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::Internal {
+                message: "daemon returned no task log".into(),
+            })?;
+        if !text.is_empty() {
+            stdout.write_all(text.as_bytes())?;
+            ends_with_newline = text.ends_with('\n');
+        }
+        if !has_more {
+            break;
+        }
+        cursor = next;
+    }
+    if !ends_with_newline {
+        stdout.write_all(b"\n")?;
+    }
+    stdout.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Request a paged log slice from the dedicated `/log/page` route; an older local daemon
+/// has no such route and returns 404 immediately without reading `output.log`
+async fn fetch_log_page(client: &Client, path: &str) -> Result<Value, AppError> {
+    client.get(path).await.map_err(|error| match error {
+        AppError::Internal { ref message } if message.starts_with("http 404 ") => AppError::Usage {
+            message: "local daemon is on an older release that does not support paged log reads; restart the daemon after updating, or use --tail".into(),
+        },
+        other => other,
+    })
+}
+
+/// Verify required paging metadata, cursor bounds, and text length before writing a page
+fn validate_log_page(
+    value: &Value,
+    expected_offset: u64,
+    effective_limit: usize,
+) -> Result<(u64, bool), AppError> {
+    let text = value
+        .get("log")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::Internal {
+            message: "daemon returned no task log".into(),
+        })?;
+    let offset = value.get("offset").and_then(Value::as_u64);
+    let next_offset = value.get("next_offset").and_then(Value::as_u64);
+    let total_bytes = value.get("total_bytes").and_then(Value::as_u64);
+    let has_more = value.get("has_more").and_then(Value::as_bool);
+    match (offset, next_offset, total_bytes, has_more) {
+        (Some(got), Some(next), Some(total), Some(more))
+            if crate::home::log_chunk_cursor_valid(
+                expected_offset,
+                effective_limit,
+                got,
+                next,
+                total,
+                more,
+                text.len(),
+            ) =>
+        {
+            Ok((next, more))
+        }
+        (Some(_), Some(_), Some(_), Some(_)) => Err(AppError::Internal {
+            message: format!(
+                "daemon returned an invalid log page cursor for offset {expected_offset}"
+            ),
+        }),
+        _ => Err(AppError::Usage {
+            message: "daemon response is missing log paging fields; restart the daemon after updating, or use --tail".into(),
+        }),
+    }
+}
+
+fn print_single_log_page(
+    ctx: &Ctx,
+    value: Value,
+    ensure_trailing_newline: bool,
+) -> Result<ExitCode, AppError> {
     let text = value
         .get("log")
         .and_then(Value::as_str)
@@ -1147,10 +1283,14 @@ async fn log_cmd(ctx: &Ctx, id: TaskId, tail: Option<usize>) -> Result<ExitCode,
         .to_string();
     match ctx.output {
         super::OutputMode::Json => ctx.print_json(value)?,
-        _ => print!("{text}"),
-    }
-    if !text.ends_with('\n') && ctx.output != super::OutputMode::Json {
-        println!();
+        _ => {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(text.as_bytes())?;
+            if ensure_trailing_newline && !text.ends_with('\n') {
+                stdout.write_all(b"\n")?;
+            }
+            stdout.flush()?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1426,5 +1566,79 @@ mod tests {
         assert!(!retries_local_submit(&AppError::Internal {
             message: "boom".into()
         }));
+    }
+
+    #[test]
+    fn validate_log_page_rejects_mismatched_offset_and_stalled_cursor() {
+        use super::validate_log_page;
+        use serde_json::json;
+
+        assert_eq!(
+            validate_log_page(
+                &json!({"log": "0123456789", "offset": 0, "next_offset": 10, "total_bytes": 20, "has_more": true}),
+                0,
+                64
+            )
+            .unwrap(),
+            (10, true)
+        );
+        assert_eq!(
+            validate_log_page(
+                &json!({"log": "", "offset": 10, "next_offset": 10, "total_bytes": 10, "has_more": false}),
+                10,
+                64
+            )
+            .unwrap(),
+            (10, false)
+        );
+        // UTF-8 lossy replacement can expand invalid bytes up to 3x
+        assert_eq!(
+            validate_log_page(
+                &json!({"log": "\u{fffd}\u{fffd}", "offset": 0, "next_offset": 2, "total_bytes": 2, "has_more": false}),
+                0,
+                64
+            )
+            .unwrap(),
+            (2, false)
+        );
+        // mismatched offset must fail
+        assert!(
+            validate_log_page(
+                &json!({"log": "0123456789", "offset": 0, "next_offset": 10, "total_bytes": 10, "has_more": false}),
+                10,
+                64
+            )
+            .is_err()
+        );
+        // has_more with non-advancing cursor must fail rather than silently truncating
+        assert!(
+            validate_log_page(
+                &json!({"log": "", "offset": 10, "next_offset": 10, "total_bytes": 20, "has_more": true}),
+                10,
+                64
+            )
+            .is_err()
+        );
+        // advancing cursor with empty text or beyond limit must fail rather than skipping bytes
+        assert!(
+            validate_log_page(
+                &json!({"log": "", "offset": 0, "next_offset": 10, "total_bytes": 20, "has_more": true}),
+                0,
+                64
+            )
+            .is_err()
+        );
+        assert!(
+            validate_log_page(
+                &json!({"log": "a".repeat(80), "offset": 0, "next_offset": 80, "total_bytes": 100, "has_more": true}),
+                0,
+                64
+            )
+            .is_err()
+        );
+        // missing paging fields from an older daemon returns usage error
+        let missing =
+            validate_log_page(&json!({"log": "hi", "truncated": false}), 0, 64).unwrap_err();
+        assert_eq!(missing.code(), "usage");
     }
 }
