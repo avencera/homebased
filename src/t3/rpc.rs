@@ -290,19 +290,19 @@ impl WsConnection {
             }
             Err(_) => {
                 cancel_guard.disarm();
-                if state
-                    .compare_exchange(
-                        REQUEST_QUEUED,
-                        REQUEST_CANCELLED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    return Err(CallError {
-                        failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
-                        sent: false,
-                    });
+                match state.compare_exchange(
+                    REQUEST_QUEUED,
+                    REQUEST_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) | Err(REQUEST_CANCELLED) => {
+                        return Err(CallError {
+                            failure: ApiFailure::Unavailable("T3 RPC timed out".into()),
+                            sent: false,
+                        });
+                    }
+                    Err(_) => {}
                 }
                 // write already started: send a request-scoped Interrupt and close if idle
                 let _ = self.cmd_tx.send(MuxCommand::Cancel {
@@ -359,15 +359,15 @@ impl CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if let Some(id) = self.id.take()
-            && self
-                .state
-                .compare_exchange(
+            && matches!(
+                self.state.compare_exchange(
                     REQUEST_QUEUED,
                     REQUEST_CANCELLED,
                     Ordering::AcqRel,
                     Ordering::Acquire,
-                )
-                .is_err()
+                ),
+                Err(REQUEST_WRITING)
+            )
         {
             let _ = self.cmd_tx.send(MuxCommand::Cancel {
                 id,
