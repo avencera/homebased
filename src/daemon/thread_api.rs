@@ -40,7 +40,7 @@ use crate::fleet::directory::Reachability;
 use crate::fleet::http::{ClusterClient, ClusterResponse, DEFAULT_MAX_BODY};
 use crate::machine::MachineId;
 use crate::submission::CallbackContext;
-use crate::t3::{MessageReadError, T3Env, environment_id, thread_messages};
+use crate::t3::{Freshness, MessageReadError, T3Env, environment_id, thread_messages};
 use crate::thread_read::{MessagePage, MessagesPage, ThreadReadRequest, ThreadReadResponse};
 use crate::thread_ref::{
     Caller, Provider, ThreadContext, ThreadContextRequest, ThreadContextResponse, ThreadHost,
@@ -205,8 +205,10 @@ async fn find_here(
     let sources = local_sources(state).await?;
     run_blocking(move || {
         let index =
-            LocalIndex::load(sources, Utc::now()).map_err(|message| AppError::T3Unavailable {
-                message: format!("T3's thread state cannot be read: {message}"),
+            LocalIndex::load(sources, Utc::now(), Freshness::Latest).map_err(|message| {
+                AppError::T3Unavailable {
+                    message: format!("T3's thread state cannot be read: {message}"),
+                }
             })?;
         let results = references
             .iter()
@@ -1252,8 +1254,10 @@ pub(in crate::daemon) async fn caller_t3_thread(
     let sources = local_sources(state).await?;
     run_blocking(move || {
         let index =
-            LocalIndex::load(sources, Utc::now()).map_err(|message| AppError::T3Unavailable {
-                message: format!("T3's thread state cannot be read: {message}"),
+            LocalIndex::load(sources, Utc::now(), Freshness::Latest).map_err(|message| {
+                AppError::T3Unavailable {
+                    message: format!("T3's thread state cannot be read: {message}"),
+                }
             })?;
         Ok(index.caller_t3_here(&caller).map(|t3| t3.id.clone()))
     })
@@ -1275,7 +1279,9 @@ pub(in crate::daemon) async fn caller_wake_owed(
         return false;
     };
     run_blocking(move || {
-        let index = LocalIndex::load(sources, Utc::now())?;
+        // whether a watch event is suppressed rests on this, so it reads
+        // T3's latest commit
+        let index = LocalIndex::load(sources, Utc::now(), Freshness::Latest)?;
         let t3 = caller_t3.or_else(|| {
             index.caller_t3(&Caller {
                 t3_thread: None,

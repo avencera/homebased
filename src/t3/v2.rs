@@ -69,21 +69,19 @@
 //!   `queue_after_active` and no intent waits behind that run and starts as a
 //!   compaction turn once it ends; checked against T3 Code `v0.1.9`
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{Value, json};
-use tracing::debug;
 use uuid::Uuid;
 
 use super::rpc::{self, Exit};
+use super::state::with_db;
 use super::{
-    ApiFailure, COMPACT_COMMAND, MessageReadError, OpenThreadRow, ProbeCheck, ProbeStatus,
-    ProviderThread, PullRequest, ThreadDetails, TurnStart, deterministic_id, failed,
-    open_thread_rows, passed, state_connection,
+    ApiFailure, COMPACT_COMMAND, MessageReadError, ProbeCheck, ProbeStatus, ProviderThread,
+    TurnStart, deterministic_id, failed, passed,
 };
 use crate::thread_read::{MessagePage, MessageRole, MessageWindow, MessagesPage, ThreadMessage};
 
@@ -116,27 +114,17 @@ const LEGACY_THREAD_SQL: &str = "
 // while it is of the instance the thread selects; a switch picks its thread
 // only when the next message is dispatched
 // a row from before instances keeps only `provider` and `default_provider`
-macro_rules! active_thread_sql {
-    ($filter:literal) => {
-        concat!(
-            "SELECT COALESCE(p.driver, p.provider),
-                    CASE WHEN json_valid(p.payload_json)
-                          AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
-                        THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END,
-                    COALESCE(p.provider_instance_id, p.provider)
-                        IS COALESCE(t.provider_instance_id, t.default_provider),
-                    t.thread_id
-             FROM orchestration_v2_projection_threads t
-             JOIN orchestration_v2_projection_provider_threads p
-               ON p.provider_thread_id = t.active_provider_thread_id
-             WHERE ",
-            $filter
-        )
-    };
-}
-const ACTIVE_THREAD_SQL: &str = active_thread_sql!("t.thread_id = ?1");
-// the same rule for every thread at once, for thread lookups
-const ACTIVE_THREADS_SQL: &str = active_thread_sql!("t.deleted_at IS NULL");
+const ACTIVE_THREAD_SQL: &str = "
+    SELECT COALESCE(p.driver, p.provider),
+           CASE WHEN json_valid(p.payload_json)
+                 AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
+               THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END,
+           COALESCE(p.provider_instance_id, p.provider)
+               IS COALESCE(t.provider_instance_id, t.default_provider)
+    FROM orchestration_v2_projection_threads t
+    JOIN orchestration_v2_projection_provider_threads p
+      ON p.provider_thread_id = t.active_provider_thread_id
+    WHERE t.thread_id = ?1";
 // T3's composer context records: `contextId` is the chip's `ref`, unique
 // only within the message that carried it
 macro_rules! chip_records_sql {
@@ -206,8 +194,10 @@ const COMPACTION_RUN_SQL: &str = "
     LIMIT 1";
 // what a child thread's deferred settle waits on: the thread row, the newest
 // run of any status, and whether a user message came after the report. T3
-// writes ISO 8601 times with a `Z` suffix, which `julianday` reads
-const SETTLE_CHECK_SQL: &str = "
+// writes ISO 8601 times with a `Z` suffix, which `julianday` reads. T3's
+// partial index of user messages serves the lookup and skips the far more
+// numerous assistant messages that a time bound on all messages would read
+pub(super) const SETTLE_CHECK_SQL: &str = "
     SELECT t.archived_at IS NOT NULL OR t.deleted_at IS NOT NULL,
            CASE WHEN json_valid(t.payload_json)
                THEN COALESCE(json_extract(t.payload_json, '$.settledOverride') = 'settled', 0)
@@ -227,263 +217,6 @@ const REQUIRED_STATE_SQL: &str = "
     FROM orchestration_v2_projection_provider_threads p
     JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
     LIMIT 0";
-
-// imported threads have no provider thread and resolve only through the copied
-// session table, as in `find_thread`
-// V2's settled state is unverified, so its threads all count as unsettled
-// a Codex thread that never started has no native id yet, and is left out
-const OPEN_THREADS_SQL: &str = "
-    SELECT COALESCE(p.driver, p.provider),
-           json_extract(p.payload_json, '$.nativeThreadRef.nativeId'), t.thread_id, t.title, 0
-    FROM orchestration_v2_projection_provider_threads p
-    JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
-    WHERE COALESCE(p.driver, p.provider) IN ('claudeAgent', 'codex', 'antigravity')
-      AND t.deleted_at IS NULL AND t.archived_at IS NULL
-      AND json_valid(p.payload_json)
-      AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
-    ORDER BY p.updated_at DESC";
-// the cursor paths are those of `ProviderThread::mapping`
-const OPEN_LEGACY_THREADS_SQL: &str = "
-    SELECT r.provider_name, json_extract(r.resume_cursor_json, c.path), t.thread_id, t.title, 0
-    FROM provider_session_runtime r
-    JOIN (SELECT 'claudeAgent' AS provider, '$.resume' AS path
-          UNION ALL SELECT 'codex', '$.threadId') c ON c.provider = r.provider_name
-    JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
-    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-      AND json_valid(r.resume_cursor_json)
-      AND json_type(r.resume_cursor_json, c.path) = 'text'
-    ORDER BY r.last_seen_at DESC";
-// effort is one entry of the model options list, and the last linked pull
-// request is the newest
-const THREAD_DETAILS_SELECT: &str = "
-    SELECT t.thread_id, pr.title,
-           COALESCE(json_extract(t.payload_json, '$.worktreePath'), pr.workspace_root),
-           json_extract(t.payload_json, '$.branch'),
-           json_extract(t.payload_json, '$.modelSelection.model'),
-           (SELECT json_extract(o.value, '$.value')
-            FROM json_each(t.payload_json, '$.modelSelection.options') o
-            WHERE json_extract(o.value, '$.id') = 'effort'),
-           parent.title,
-           json_extract(t.payload_json, '$.pullRequests[#-1].number'),
-           json_extract(t.payload_json, '$.pullRequests[#-1].url'),
-           json_extract(t.payload_json, '$.pullRequests[#-1].snapshot.state'),
-           t.created_at
-    FROM orchestration_v2_projection_threads t
-    LEFT JOIN projection_projects pr ON pr.project_id = t.project_id
-    LEFT JOIN orchestration_v2_projection_threads parent
-      ON parent.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
-    WHERE t.deleted_at IS NULL AND json_valid(t.payload_json)";
-const OPEN_THREAD_DETAILS_FILTER: &str = " AND t.archived_at IS NULL";
-// statuses of a run that has not finished, as T3's own run recovery index
-// lists them; any such run counts, so a newer follow-up that was cancelled
-// does not hide a turn still running. Settled is the sidebar state T3
-// records with `settledAt`
-const THREAD_ROWS_SQL: &str = "
-    SELECT t.thread_id, t.title, t.archived_at IS NOT NULL,
-           CASE WHEN json_valid(t.payload_json)
-               THEN COALESCE(json_extract(t.payload_json, '$.settledOverride') = 'settled', 0)
-               ELSE 0 END,
-           CASE WHEN json_valid(t.payload_json)
-               THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
-           CASE WHEN json_valid(t.payload_json)
-               THEN COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent')
-                             = 'subagent', 0)
-               ELSE 0 END,
-           EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
-                   WHERE r.thread_id = t.thread_id
-                     AND r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))
-    FROM orchestration_v2_projection_threads t
-    WHERE t.deleted_at IS NULL
-    ORDER BY t.created_at DESC";
-
-// T3 records each delegated task as a `subagent` node on the parent, and the
-// subagent row of the same id names the child; the node payload does not. A
-// message to a finished child starts a new node, so the newest one per child
-// counts. Node statuses T3 treats as ended, `rolled_back` included
-// a follow-up node can still wait to start, so its time falls back to the row's
-const TASK_STATES_SQL: &str = "
-    SELECT s.child_thread_id,
-           n.status IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')
-    FROM orchestration_v2_projection_subagents s
-    JOIN orchestration_v2_projection_nodes n ON n.node_id = s.subagent_id
-    WHERE n.kind = 'subagent' AND s.child_thread_id IS NOT NULL
-    ORDER BY COALESCE(n.started_at, s.started_at, s.updated_at), n.node_id";
-
-// a delegated task T3 will report to its parent: one T3 owns, set to wake the
-// parent whatever its state, whose report is not yet delivered, read, or
-// disposed, as when the parent's run was stopped. The run that owns the task
-// must still take reports, since T3 disposes of one that ends after its run's
-// cohort closed, as a follow-up to a finished child of a stopped parent can.
-// A follow-up paused when its child was stopped sits `idle` until its queue
-// resumes, so it reports nothing on its own. T3 before delivery states
-// records neither, so a task with no state counts only while it runs, and a
-// run with no cohort is open
-const COMPLETION_WAKES_DUE_SQL: &str = "
-    SELECT DISTINCT s.thread_id FROM orchestration_v2_projection_subagents s
-    JOIN orchestration_v2_projection_nodes n ON n.node_id = s.subagent_id
-    JOIN orchestration_v2_projection_runs r ON r.run_id = s.run_id
-    WHERE s.origin = 'app_owned' AND json_valid(s.payload_json)
-      AND json_valid(r.payload_json)
-      AND COALESCE(json_extract(r.payload_json, '$.delegatedCompletion.disposition'), 'open')
-          = 'open'
-      AND COALESCE(json_extract(s.payload_json, '$.completionWake'), 'always') = 'always'
-      AND n.status != 'idle'
-      AND (json_extract(s.payload_json, '$.completionDelivery.state') IN ('pending', 'claimed')
-           OR (json_extract(s.payload_json, '$.completionDelivery.state') IS NULL
-               AND n.status NOT IN
-                   ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')))";
-
-/// Every parent thread T3 is due to wake with a delegated task's report
-///
-/// # Errors
-///
-/// When the state cannot be read or lacks the delegated task tables
-pub(super) fn completion_wakes_due(path: &Path) -> Result<HashSet<String>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let mut statement = db
-        .prepare(COMPLETION_WAKES_DUE_SQL)
-        .map_err(|error| format!("T3 delegated task wake query failed: {error}"))?;
-    statement
-        .query_map([], |row| row.get(0))
-        .and_then(Iterator::collect)
-        .map_err(|error| format!("T3 delegated task wake query failed: {error}"))
-}
-
-/// One row of [`THREAD_ROWS_SQL`]
-pub(super) struct ThreadRow {
-    pub(super) id: String,
-    pub(super) title: String,
-    pub(super) archived: bool,
-    pub(super) settled: bool,
-    pub(super) parent: Option<String>,
-    pub(super) delegate: bool,
-    pub(super) running: bool,
-}
-
-/// Every thread that is not deleted, newest first
-pub(super) fn thread_rows(path: &Path) -> Result<Vec<ThreadRow>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let mut statement = db
-        .prepare(THREAD_ROWS_SQL)
-        .map_err(|error| format!("T3 thread query failed: {error}"))?;
-    statement
-        .query_map([], |row| {
-            Ok(ThreadRow {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                archived: row.get(2)?,
-                settled: row.get(3)?,
-                parent: row.get(4)?,
-                delegate: row.get(5)?,
-                running: row.get(6)?,
-            })
-        })
-        .and_then(Iterator::collect)
-        .map_err(|error| format!("T3 thread query failed: {error}"))
-}
-
-/// Child threads whose newest delegated task ended, as T3's subagent nodes
-/// record it
-///
-/// Empty when the query does not fit the schema, so an older T3 without the
-/// node tables, or with changed ones, reads every child by its run and
-/// settled state alone, the way [`check_schema`] tells a schema apart
-///
-/// # Errors
-///
-/// Any other failed read, such as a locked state, so the index read fails as
-/// a failed thread query does
-pub(super) fn finished_tasks(path: &Path) -> Result<HashSet<String>, String> {
-    let failed = |error: rusqlite::Error| format!("T3 delegated task query failed: {error}");
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let mut statement = match db.prepare(TASK_STATES_SQL) {
-        Ok(statement) => statement,
-        Err(rusqlite::Error::SqliteFailure(failure, _))
-            if matches!(
-                failure.code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            ) =>
-        {
-            return Err("statev2.sqlite is locked".into());
-        }
-        Err(error) => {
-            debug!(%error, "T3 has no delegated task tables homebased reads");
-            return Ok(HashSet::new());
-        }
-    };
-    let mut newest: HashMap<String, bool> = HashMap::new();
-    // oldest first, so each child keeps its newest node
-    let rows = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .map_err(failed)?;
-    for row in rows {
-        let (child, ended): (String, bool) = row.map_err(failed)?;
-        newest.insert(child, ended);
-    }
-    Ok(newest
-        .into_iter()
-        .filter_map(|(child, ended)| ended.then_some(child))
-        .collect())
-}
-
-/// Claude sessions and Codex threads whose thread is neither archived nor
-/// deleted, newest first
-pub(super) fn open_threads(path: &Path) -> Result<Vec<OpenThreadRow>, String> {
-    let mut rows = open_thread_rows(path, OPEN_THREADS_SQL)?;
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    if has_legacy_table(&db)? {
-        rows.extend(open_thread_rows(path, OPEN_LEGACY_THREADS_SQL)?);
-    }
-    Ok(rows)
-}
-
-/// Details of every open thread, by T3 thread id
-///
-/// Empty when the query fails, so a T3 change to these display-only fields
-/// hides them instead of breaking the thread list
-pub(super) fn thread_details(path: &Path) -> HashMap<String, ThreadDetails> {
-    details_where(path, OPEN_THREAD_DETAILS_FILTER)
-}
-
-/// Details of every thread that is not deleted, archived ones too
-pub(super) fn all_thread_details(path: &Path) -> HashMap<String, ThreadDetails> {
-    details_where(path, "")
-}
-
-fn details_where(path: &Path, filter: &str) -> HashMap<String, ThreadDetails> {
-    let read = || -> rusqlite::Result<HashMap<String, ThreadDetails>> {
-        let db = state_connection(path)?;
-        let mut statement = db.prepare(&format!("{THREAD_DETAILS_SELECT}{filter}"))?;
-        statement
-            .query_map([], |row| Ok((row.get(0)?, details_from_row(row)?)))?
-            .collect()
-    };
-    read().unwrap_or_else(|error| {
-        debug!(%error, "T3 thread details cannot be read");
-        HashMap::new()
-    })
-}
-
-fn details_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadDetails> {
-    let number: Option<i64> = row.get(7)?;
-    let url: Option<String> = row.get(8)?;
-    let pull_request = number.zip(url).map(|(number, url)| PullRequest {
-        number,
-        url,
-        state: row.get(9).ok().flatten(),
-    });
-
-    Ok(ThreadDetails {
-        project: row.get(1)?,
-        workspace: row.get(2)?,
-        branch: row.get(3)?,
-        model: row.get(4)?,
-        effort: row.get(5)?,
-        parent_title: row.get(6)?,
-        pull_request,
-        created_at: row.get(10)?,
-    })
-}
 
 const ANTIGRAVITY_SESSIONS_SQL: &str = "
     SELECT json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
@@ -554,49 +287,52 @@ pub(super) fn find_thread(
     path: &Path,
     provider_thread: ProviderThread,
 ) -> Result<Option<String>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let (provider, cursor, session) = provider_thread.mapping();
-    let session = session.to_string();
-    let native = db
-        .query_row(NATIVE_THREAD_SQL, [provider, &session], |row| row.get(0))
-        .optional()
-        .map_err(|_| "statev2.sqlite thread lookup failed".to_string())?;
-    if native.is_some() {
-        return Ok(native);
-    }
-    let Some(cursor) = cursor else {
-        return Ok(None);
-    };
-    if !has_legacy_table(&db)? {
-        return Ok(None);
-    }
+    with_db(path, |db| {
+        let (provider, cursor, session) = provider_thread.mapping();
+        let session = session.to_string();
+        let native = db
+            .query_row(NATIVE_THREAD_SQL, [provider, &session], |row| row.get(0))
+            .optional()
+            .map_err(|_| "statev2.sqlite thread lookup failed".to_string())?;
+        if native.is_some() {
+            return Ok(native);
+        }
+        let Some(cursor) = cursor else {
+            return Ok(None);
+        };
+        if !has_legacy_table(db)? {
+            return Ok(None);
+        }
 
-    db.query_row(
-        LEGACY_THREAD_SQL,
-        rusqlite::params![provider, cursor, session],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(|_| "statev2.sqlite legacy thread lookup failed".to_string())
+        db.query_row(
+            LEGACY_THREAD_SQL,
+            rusqlite::params![provider, cursor, session],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "statev2.sqlite legacy thread lookup failed".to_string())
+    })
 }
 
 /// Every non-deleted Antigravity conversation UUID recorded in T3's state
 pub(super) fn antigravity_session_ids(path: &Path) -> Result<Vec<crate::domain::ThreadId>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let mut statement = db
-        .prepare(ANTIGRAVITY_SESSIONS_SQL)
-        .map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
-    let mut ids = Vec::new();
-    for row in rows {
-        let raw = row.map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
-        if let Ok(id) = raw.parse() {
-            ids.push(id);
+    with_db(path, |db| {
+        let mut statement = db
+            .prepare(ANTIGRAVITY_SESSIONS_SQL)
+            .map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let raw =
+                row.map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
+            if let Ok(id) = raw.parse() {
+                ids.push(id);
+            }
         }
-    }
-    Ok(ids)
+        Ok(ids)
+    })
 }
 
 /// Workspace path of the non-deleted T3 thread owning `provider_thread`, if any
@@ -607,12 +343,13 @@ pub(super) fn session_workspace(
     path: &Path,
     provider_thread: ProviderThread,
 ) -> Result<Option<Option<String>>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let (driver, _, session) = provider_thread.mapping();
-    let session = session.to_string();
-    db.query_row(SESSION_WORKSPACE_SQL, [driver, &session], |row| row.get(0))
-        .optional()
-        .map_err(|_| "statev2.sqlite session workspace lookup failed".to_string())
+    with_db(path, |db| {
+        let (driver, _, session) = provider_thread.mapping();
+        let session = session.to_string();
+        db.query_row(SESSION_WORKSPACE_SQL, [driver, &session], |row| row.get(0))
+            .optional()
+            .map_err(|_| "statev2.sqlite session workspace lookup failed".to_string())
+    })
 }
 
 /// Whether `statev2.sqlite` has any provider-thread row for `provider_thread`,
@@ -621,13 +358,14 @@ pub(super) fn has_provider_session(
     path: &Path,
     provider_thread: ProviderThread,
 ) -> Result<bool, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let (driver, _, session) = provider_thread.mapping();
-    let session = session.to_string();
-    db.query_row(HAS_PROVIDER_SESSION_SQL, [driver, &session], |_| Ok(()))
-        .optional()
-        .map(|row| row.is_some())
-        .map_err(|_| "statev2.sqlite provider session lookup failed".to_string())
+    with_db(path, |db| {
+        let (driver, _, session) = provider_thread.mapping();
+        let session = session.to_string();
+        db.query_row(HAS_PROVIDER_SESSION_SQL, [driver, &session], |_| Ok(()))
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(|_| "statev2.sqlite provider session lookup failed".to_string())
+    })
 }
 
 /// Context usage T3 records on the provider thread row for `provider_thread`
@@ -636,56 +374,82 @@ pub(super) fn provider_context_usage(
     provider_thread: ProviderThread,
     with_compaction: bool,
 ) -> Result<Option<super::T3ContextUsage>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let (driver, _, session) = provider_thread.mapping();
-    let session = session.to_string();
-    let row = db
-        .query_row(PROVIDER_CONTEXT_SQL, [driver, &session], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, String>(4)?,
-            ))
+    with_db(path, |db| {
+        let (driver, _, session) = provider_thread.mapping();
+        let session = session.to_string();
+        let row = db
+            .query_row(PROVIDER_CONTEXT_SQL, [driver, &session], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .optional()
+            .map_err(|_| "statev2.sqlite context usage lookup failed".to_string())?;
+        let Some((t3_thread, provider_thread_id, used, max, updated_at)) = row else {
+            return Ok(None);
+        };
+        let Some(tokens) = used
+            .and_then(|value| u64::try_from(value).ok())
+            .filter(|&n| n > 0)
+        else {
+            return Ok(None);
+        };
+        let window = max
+            .and_then(|value| u64::try_from(value).ok())
+            .filter(|&n| n > 0);
+        let Ok(last_active) = DateTime::parse_from_rfc3339(&updated_at).map(|at| at.to_utc())
+        else {
+            return Ok(None);
+        };
+        let compacted_at = if with_compaction {
+            compaction_time(db, &t3_thread, &provider_thread_id)
+        } else {
+            None
+        };
+        Ok(Some(super::T3ContextUsage {
+            tokens,
+            window,
+            last_active,
+            compacted_at,
+        }))
+    })
+}
+
+/// When T3 last finished compacting provider thread `provider_thread` of T3
+/// thread `t3_thread`, if it did and the time reads
+pub(super) fn last_compaction(
+    path: &Path,
+    t3_thread: &str,
+    provider_thread: &str,
+) -> Option<DateTime<chrono::Utc>> {
+    with_db(path, |db| {
+        Ok::<_, String>(compaction_time(db, t3_thread, provider_thread))
+    })
+    .ok()
+    .flatten()
+}
+
+fn compaction_time(
+    db: &Connection,
+    t3_thread: &str,
+    provider_thread: &str,
+) -> Option<DateTime<chrono::Utc>> {
+    db.prepare_cached(LAST_COMPACTION_SQL)
+        .and_then(|mut statement| {
+            statement
+                .query_row([t3_thread, provider_thread], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .optional()
         })
-        .optional()
-        .map_err(|_| "statev2.sqlite context usage lookup failed".to_string())?;
-    let Some((t3_thread, provider_thread_id, used, max, updated_at)) = row else {
-        return Ok(None);
-    };
-    let Some(tokens) = used
-        .and_then(|value| u64::try_from(value).ok())
-        .filter(|&n| n > 0)
-    else {
-        return Ok(None);
-    };
-    let window = max
-        .and_then(|value| u64::try_from(value).ok())
-        .filter(|&n| n > 0);
-    let Ok(last_active) = DateTime::parse_from_rfc3339(&updated_at).map(|at| at.to_utc()) else {
-        return Ok(None);
-    };
-    let compacted_at = if with_compaction {
-        db.query_row(
-            LAST_COMPACTION_SQL,
-            [&t3_thread, &provider_thread_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()
         .ok()
         .flatten()
         .flatten()
         .and_then(|at| DateTime::parse_from_rfc3339(&at).ok().map(|at| at.to_utc()))
-    } else {
-        None
-    };
-    Ok(Some(super::T3ContextUsage {
-        tokens,
-        window,
-        last_active,
-        compacted_at,
-    }))
 }
 
 // whether one thread runs a task another delegated to it, as `delegate_task`
@@ -701,28 +465,31 @@ const DELEGATED_THREAD_SQL: &str = "
 /// Whether T3 thread `t3_thread` runs a delegated task; a missing or deleted
 /// thread runs none
 pub(super) fn is_delegated_thread(path: &Path, t3_thread: &str) -> Result<bool, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    db.query_row(DELEGATED_THREAD_SQL, [t3_thread], |row| row.get(0))
-        .optional()
-        .map(|delegated| delegated.unwrap_or(false))
-        .map_err(|_| "statev2.sqlite delegated thread lookup failed".to_string())
+    with_db(path, |db| {
+        db.query_row(DELEGATED_THREAD_SQL, [t3_thread], |row| row.get(0))
+            .optional()
+            .map(|delegated| delegated.unwrap_or(false))
+            .map_err(|_| "statev2.sqlite delegated thread lookup failed".to_string())
+    })
 }
 
 /// Active provider thread of T3 thread `t3_thread`: its driver, its native id
 /// once it has one, and whether it is of the instance the thread selects
 pub(super) fn active_thread(path: &Path, t3_thread: &str) -> Result<Option<ActiveThread>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    db.query_row(ACTIVE_THREAD_SQL, [t3_thread], ActiveThread::from_row)
-        .optional()
-        .map_err(|_| "statev2.sqlite active provider thread lookup failed".to_string())
+    with_db(path, |db| {
+        db.query_row(ACTIVE_THREAD_SQL, [t3_thread], ActiveThread::from_row)
+            .optional()
+            .map_err(|_| "statev2.sqlite active provider thread lookup failed".to_string())
+    })
 }
 
 /// Run of T3 thread `t3_thread` that holds its provider turn, if any
 pub(super) fn active_run(path: &Path, t3_thread: &str) -> Result<Option<String>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    db.query_row(ACTIVE_RUN_SQL, [t3_thread], |row| row.get(0))
-        .optional()
-        .map_err(|_| "statev2.sqlite active run lookup failed".to_string())
+    with_db(path, |db| {
+        db.query_row(ACTIVE_RUN_SQL, [t3_thread], |row| row.get(0))
+            .optional()
+            .map_err(|_| "statev2.sqlite active run lookup failed".to_string())
+    })
 }
 
 /// Whether T3 thread `t3_thread` runs a compaction now, a run whose message
@@ -732,11 +499,12 @@ pub(super) fn compaction_running(
     t3_thread: &str,
     command: &str,
 ) -> Result<bool, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    db.query_row(COMPACTION_RUN_SQL, [t3_thread, command], |_| Ok(()))
-        .optional()
-        .map(|run| run.is_some())
-        .map_err(|_| "statev2.sqlite compaction run lookup failed".to_string())
+    with_db(path, |db| {
+        db.query_row(COMPACTION_RUN_SQL, [t3_thread, command], |_| Ok(()))
+            .optional()
+            .map(|run| run.is_some())
+            .map_err(|_| "statev2.sqlite compaction run lookup failed".to_string())
+    })
 }
 
 /// What the deferred settle of `t3_thread` sees, for a report saved at `since`
@@ -747,44 +515,31 @@ pub(super) fn settle_state(
     t3_thread: &str,
     since: &str,
 ) -> Result<super::SettleState, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let row = db
-        .query_row(SETTLE_CHECK_SQL, [t3_thread, since], |row| {
-            Ok(super::SettleState {
-                put_away: row.get(0)?,
-                settled: row.get(1)?,
-                latest_run: row.get(2)?,
-                run_active: row.get(3)?,
-                later_message: row.get(4)?,
+    with_db(path, |db| {
+        let row = db
+            .query_row(SETTLE_CHECK_SQL, [t3_thread, since], |row| {
+                Ok(super::SettleState {
+                    put_away: row.get(0)?,
+                    settled: row.get(1)?,
+                    latest_run: row.get(2)?,
+                    run_active: row.get(3)?,
+                    later_message: row.get(4)?,
+                })
             })
-        })
-        .optional()
-        .map_err(|_| "statev2.sqlite settle lookup failed".to_string())?;
-    Ok(row.unwrap_or(super::SettleState {
-        put_away: true,
-        settled: false,
-        latest_run: None,
-        run_active: false,
-        later_message: false,
-    }))
-}
-
-/// Active provider thread of every thread that is not deleted, as in [`active_thread`]
-pub(super) fn active_threads(path: &Path) -> Result<Vec<ActiveThread>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let mut statement = db
-        .prepare(ACTIVE_THREADS_SQL)
-        .map_err(|_| "statev2.sqlite active provider thread query failed".to_string())?;
-    statement
-        .query_map([], ActiveThread::from_row)
-        .and_then(Iterator::collect)
-        .map_err(|_| "statev2.sqlite active provider thread query failed".to_string())
+            .optional()
+            .map_err(|_| "statev2.sqlite settle lookup failed".to_string())?;
+        Ok(row.unwrap_or(super::SettleState {
+            put_away: true,
+            settled: false,
+            latest_run: None,
+            run_active: false,
+            later_message: false,
+        }))
+    })
 }
 
 /// One row of [`ACTIVE_THREAD_SQL`]: the provider thread a T3 thread runs next
 pub(super) struct ActiveThread {
-    /// T3 thread id
-    pub(super) thread: String,
     /// Driver of the provider thread
     pub(super) driver: String,
     /// Its native id, once it has one
@@ -799,7 +554,6 @@ impl ActiveThread {
             driver: row.get(0)?,
             native: row.get(1)?,
             selected: row.get(2)?,
-            thread: row.get(3)?,
         })
     }
 }
@@ -826,28 +580,29 @@ pub(super) fn chip_targets(
     context: &str,
     carrier: Option<&str>,
 ) -> Result<Vec<super::ChipTarget>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let failed = |_| "statev2.sqlite chip lookup failed".to_string();
-    let target = |row: &Row<'_>| {
-        Ok(super::ChipTarget {
-            thread: row.get(0)?,
-            environment: row.get(1)?,
-            title: row.get(2)?,
-        })
-    };
-    if let Some(carrier) = carrier
-        && let Some(carried) = db
-            .query_row(CARRIED_CHIP_SQL, [context, carrier], target)
-            .optional()
-            .map_err(failed)?
-    {
-        return Ok(vec![carried]);
-    }
-    let mut statement = db.prepare(ANY_CHIP_SQL).map_err(failed)?;
-    statement
-        .query_map([context], target)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(failed)
+    with_db(path, |db| {
+        let failed = |_| "statev2.sqlite chip lookup failed".to_string();
+        let target = |row: &Row<'_>| {
+            Ok(super::ChipTarget {
+                thread: row.get(0)?,
+                environment: row.get(1)?,
+                title: row.get(2)?,
+            })
+        };
+        if let Some(carrier) = carrier
+            && let Some(carried) = db
+                .query_row(CARRIED_CHIP_SQL, [context, carrier], target)
+                .optional()
+                .map_err(failed)?
+        {
+            return Ok(vec![carried]);
+        }
+        let mut statement = db.prepare(ANY_CHIP_SQL).map_err(failed)?;
+        statement
+            .query_map([context], target)
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(failed)
+    })
 }
 
 /// Check that an existing state has the tables homebased reads
@@ -856,8 +611,12 @@ pub(super) fn chip_targets(
 /// schema is one homebased does not read, so a lookup that cannot read T3 is
 /// never taken for one that found no threads
 pub(super) fn check_schema(path: &Path) -> Result<(), String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    match db.prepare(REQUIRED_STATE_SQL) {
+    with_db(path, check_connection)
+}
+
+/// [`check_schema`] on an open connection
+pub(super) fn check_connection(db: &Connection) -> Result<(), String> {
+    match db.prepare_cached(REQUIRED_STATE_SQL) {
         Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(failure, _))
             if matches!(
@@ -872,10 +631,10 @@ pub(super) fn check_schema(path: &Path) -> Result<(), String> {
 }
 
 pub(super) fn schema_matches(path: &Path) -> bool {
-    let Ok(db) = state_connection(path) else {
-        return false;
-    };
-    db.prepare(REQUIRED_STATE_SQL).is_ok()
+    with_db(path, |db| {
+        Ok::<_, String>(db.prepare_cached(REQUIRED_STATE_SQL).is_ok())
+    })
+    .unwrap_or(false)
 }
 
 const THREAD_FORK_SQL: &str = "
@@ -1056,74 +815,75 @@ pub(super) fn thread_messages(
     t3_thread: &str,
     page: MessagePage,
 ) -> Result<MessagesPage, MessageReadError> {
-    let db = state_connection(path)
-        .map_err(|_| MessageReadError::Unreadable("statev2.sqlite cannot be read".into()))?;
-    let segments = view_segments(&db, t3_thread)?;
-    let entries = view_messages(&db, &segments)?;
+    with_db(path, |db| {
+        let segments = view_segments(db, t3_thread)?;
+        let entries = view_messages(db, &segments)?;
 
-    let limit = usize::from(page.limit.get());
-    let before = |position: i64| entries.partition_point(|entry| entry.position < position);
-    let after = |position: i64| entries.partition_point(|entry| entry.position <= position);
-    // `chosen` is a range of `entries`; `floor` and `ceiling` bound it in
-    // positions when it is empty, so the page still says what lies around it
-    let (chosen, floor, ceiling, offset) = match page.window {
-        MessageWindow::Newest => (entries.len().saturating_sub(limit)..entries.len(), 0, 0, 0),
-        MessageWindow::Oldest => (0..limit.min(entries.len()), 0, 0, 0),
-        MessageWindow::Before { position } => {
-            let end = before(position);
-            (end.saturating_sub(limit)..end, position, position - 1, 0)
-        }
-        MessageWindow::After { position } => {
-            let start = after(position);
-            (
-                start..(start + limit).min(entries.len()),
-                position + 1,
-                position,
-                0,
-            )
-        }
-        MessageWindow::Item { position, offset } => {
-            let start = before(position);
-            if entries
-                .get(start)
-                .is_none_or(|entry| entry.position != position)
-            {
-                return Err(MessageReadError::ItemMissing(position));
+        let limit = usize::from(page.limit.get());
+        let before = |position: i64| entries.partition_point(|entry| entry.position < position);
+        let after = |position: i64| entries.partition_point(|entry| entry.position <= position);
+        // `chosen` is a range of `entries`; `floor` and `ceiling` bound it in
+        // positions when it is empty, so the page still says what lies around it
+        let (chosen, floor, ceiling, offset) = match page.window {
+            MessageWindow::Newest => (entries.len().saturating_sub(limit)..entries.len(), 0, 0, 0),
+            MessageWindow::Oldest => (0..limit.min(entries.len()), 0, 0, 0),
+            MessageWindow::Before { position } => {
+                let end = before(position);
+                (end.saturating_sub(limit)..end, position, position - 1, 0)
             }
-            (start..start + 1, position, position, offset)
-        }
-    };
-    let window = &entries[chosen.clone()];
-    let floor = window.first().map_or(floor, |entry| entry.position);
-    let ceiling = window.last().map_or(ceiling, |entry| entry.position);
-    let earlier = entries
-        .first()
-        .filter(|entry| entry.position < floor)
-        .map(|_| floor);
-    let later = entries
-        .last()
-        .filter(|entry| entry.position > ceiling)
-        .map(|_| ceiling);
+            MessageWindow::After { position } => {
+                let start = after(position);
+                (
+                    start..(start + limit).min(entries.len()),
+                    position + 1,
+                    position,
+                    0,
+                )
+            }
+            MessageWindow::Item { position, offset } => {
+                let start = before(position);
+                if entries
+                    .get(start)
+                    .is_none_or(|entry| entry.position != position)
+                {
+                    return Err(MessageReadError::ItemMissing(position));
+                }
+                (start..start + 1, position, position, offset)
+            }
+        };
+        let window = &entries[chosen.clone()];
+        let floor = window.first().map_or(floor, |entry| entry.position);
+        let ceiling = window.last().map_or(ceiling, |entry| entry.position);
+        let earlier = entries
+            .first()
+            .filter(|entry| entry.position < floor)
+            .map(|_| floor);
+        let later = entries
+            .last()
+            .filter(|entry| entry.position > ceiling)
+            .map(|_| ceiling);
 
-    let mut statement = db.prepare(MESSAGE_SQL).map_err(message_query_failed)?;
-    let max_chars = page.max_chars.get();
-    let mut messages = Vec::with_capacity(window.len());
-    for entry in window {
-        let segment = &segments[entry.segment];
-        let inherited_from = (entry.segment + 1 < segments.len()).then(|| segment.thread.clone());
-        let message = statement
-            .query_row(rusqlite::params![segment.thread, entry.ordinal], |row| {
-                message_from_row(row, entry.position, offset, max_chars, inherited_from)
-            })
-            .optional()
-            .map_err(message_query_failed)?;
-        // an item whose payload is not JSON has no text to show
-        messages.extend(message);
-    }
-    Ok(MessagesPage {
-        messages,
-        earlier,
-        later,
+        let mut statement = db.prepare(MESSAGE_SQL).map_err(message_query_failed)?;
+        let max_chars = page.max_chars.get();
+        let mut messages = Vec::with_capacity(window.len());
+        for entry in window {
+            let segment = &segments[entry.segment];
+            let inherited_from =
+                (entry.segment + 1 < segments.len()).then(|| segment.thread.clone());
+            let message = statement
+                .query_row(rusqlite::params![segment.thread, entry.ordinal], |row| {
+                    message_from_row(row, entry.position, offset, max_chars, inherited_from)
+                })
+                .optional()
+                .map_err(message_query_failed)?;
+            // an item whose payload is not JSON has no text to show
+            messages.extend(message);
+        }
+        Ok(MessagesPage {
+            messages,
+            earlier,
+            later,
+        })
     })
 }
 
@@ -1304,37 +1064,38 @@ pub(super) fn respond(
 ///
 /// When the state cannot be read, or predates runtime requests
 pub(super) fn pending_requests(path: &Path) -> Result<Vec<super::PendingRequest>, String> {
-    let db = state_connection(path).map_err(|_| "statev2.sqlite cannot be read".to_string())?;
-    let mut statement = db
-        .prepare(PENDING_REQUESTS_SQL)
-        .map_err(|_| "statev2.sqlite has no runtime requests to read".to_string())?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        })
-        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-        .map_err(|_| "statev2.sqlite pending request query failed".to_string())?;
+    with_db(path, |db| {
+        let mut statement = db
+            .prepare(PENDING_REQUESTS_SQL)
+            .map_err(|_| "statev2.sqlite has no runtime requests to read".to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|_| "statev2.sqlite pending request query failed".to_string())?;
 
-    let mut requests: Vec<super::PendingRequest> = Vec::new();
-    for (id, thread, kind, created_at, card) in rows {
-        // a request shown by two cards is one request
-        if requests.iter().any(|request| request.id == id) {
-            continue;
+        let mut requests: Vec<super::PendingRequest> = Vec::new();
+        for (id, thread, kind, created_at, card) in rows {
+            // a request shown by two cards is one request
+            if requests.iter().any(|request| request.id == id) {
+                continue;
+            }
+            let card: Value = card
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null);
+            requests.push(super::PendingRequest::from_card(
+                id, thread, kind, created_at, &card,
+            ));
         }
-        let card: Value = card
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or(Value::Null);
-        requests.push(super::PendingRequest::from_card(
-            id, thread, kind, created_at, &card,
-        ));
-    }
-    Ok(requests)
+        Ok(requests)
+    })
 }
 
 pub(super) fn dispatch(
@@ -1364,24 +1125,29 @@ pub(super) fn dispatch(
 
 /// Whether `thread_id` is archived or deleted; a thread with no row counts as
 /// deleted
-pub(super) fn is_put_away(state: &Path, thread_id: &str) -> rusqlite::Result<bool> {
-    let db = state_connection(state)?;
-    let put_away = db
-        .query_row(PUT_AWAY_SQL, [thread_id], |row| row.get::<_, bool>(0))
-        .optional()?;
-    Ok(put_away.unwrap_or(true))
+pub(super) fn is_put_away(state: &Path, thread_id: &str) -> Result<bool, String> {
+    with_db(state, |db| {
+        let put_away = db
+            .prepare_cached(PUT_AWAY_SQL)
+            .and_then(|mut statement| {
+                statement
+                    .query_row([thread_id], |row| row.get::<_, bool>(0))
+                    .optional()
+            })
+            .map_err(|error| format!("T3 thread state cannot be read: {error}"))?;
+        Ok(put_away.unwrap_or(true))
+    })
 }
 
 pub(super) fn is_archived(state: &Path, thread_id: &str) -> bool {
-    state_connection(state)
-        .ok()
-        .and_then(|db| {
-            db.query_row(ARCHIVED_SQL, [thread_id], |row| row.get::<_, bool>(0))
-                .optional()
-                .ok()
-                .flatten()
-        })
-        .unwrap_or(false)
+    with_db(state, |db| {
+        db.query_row(ARCHIVED_SQL, [thread_id], |row| row.get::<_, bool>(0))
+            .optional()
+            .map_err(|error| error.to_string())
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(false)
 }
 
 /// Check the dispatch contract with an unknown thread, which starts no turn

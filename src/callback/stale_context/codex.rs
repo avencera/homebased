@@ -21,23 +21,23 @@
 //! instance sets `homePath`, which this does not follow
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use uuid::Uuid;
 
 use super::{ContextUse, contains, last_in_tail, look_back};
+use crate::callback::session_files::{Reading, codex_rollouts, read_cached};
 use crate::domain::ThreadId;
 
 /// Rollout files under one Codex sessions directory, by thread id
 ///
-/// Codex names the day directory by local time, so one walk of the whole tree
-/// finds a file without guessing its day. A few thousand files take under a
-/// millisecond
+/// Codex names the day directory by local time, so a walk of the whole tree
+/// finds a file without guessing its day; [`codex_rollouts`] lists again only
+/// the directories that changed since the last walk
 #[derive(Debug, Default)]
-pub(crate) struct CodexRollouts(HashMap<ThreadId, PathBuf>);
+pub(crate) struct CodexRollouts(Arc<HashMap<ThreadId, PathBuf>>);
 
 impl CodexRollouts {
     /// Index the rollouts of the Codex home under `home`
@@ -47,30 +47,7 @@ impl CodexRollouts {
 
     /// Index the rollouts under the Codex `sessions` directory
     pub(crate) fn in_sessions(sessions: &Path) -> Self {
-        let mut rollouts = HashMap::new();
-        let mut pending = vec![sessions.to_path_buf()];
-        while let Some(directory) = pending.pop() {
-            let entries = match fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    // a missing Codex home has no rollouts, which is not worth a line
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        tracing::debug!("read {}: {error}", directory.display());
-                    }
-                    continue;
-                }
-            };
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                // a symlinked day directory is followed
-                if path.is_dir() {
-                    pending.push(path);
-                } else if let Some(id) = rollout_id(&path) {
-                    rollouts.insert(ThreadId(id), path);
-                }
-            }
-        }
-        Self(rollouts)
+        Self(codex_rollouts(sessions))
     }
 
     /// Thread ids that have a rollout
@@ -87,24 +64,23 @@ impl CodexRollouts {
     ///
     /// `None` when it has no rollout or the rollout's tail has no request
     pub(crate) fn context(&self, thread: ThreadId) -> Option<ContextUse> {
-        last_in_tail(self.0.get(&thread)?, from_tail).map(|(found, _)| found)
+        read_cached(self.0.get(&thread)?, "codex context", |path| {
+            Reading::from(last_in_tail(path, from_tail).map(|found| found.map(|(found, _)| found)))
+        })
     }
 
     /// [`Self::context`], with the last compaction looked up as far back as
     /// the request scan reaches at most
     pub(crate) fn context_with_compaction(&self, thread: ThreadId) -> Option<ContextUse> {
-        let path = self.0.get(&thread)?;
-        let found = last_in_tail(path, from_tail)?;
-        Some(look_back(path, found, last_compaction))
+        read_cached(
+            self.0.get(&thread)?,
+            "codex context and compaction",
+            |path| match last_in_tail(path, from_tail) {
+                Ok(Some(found)) => look_back(path, found, last_compaction),
+                read => Reading::from(read.map(|_| None)),
+            },
+        )
     }
-}
-
-/// Thread id in a `rollout-<timestamp>-<thread id>.jsonl` file name
-fn rollout_id(path: &Path) -> Option<Uuid> {
-    let name = path.file_name()?.to_str()?;
-    let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-    let start = stem.len().checked_sub(36)?;
-    Uuid::parse_str(stem.get(start..)?).ok()
 }
 
 fn from_tail(tail: &[u8]) -> Option<ContextUse> {
@@ -248,6 +224,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use chrono::TimeDelta;
     use serde_json::{Value, json};
 

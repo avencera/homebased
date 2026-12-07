@@ -41,7 +41,12 @@ mod git;
 mod hold;
 mod launch;
 mod rpc;
+mod snapshot;
+mod state;
 mod v2;
+
+pub(crate) use snapshot::T3Snapshot;
+pub(crate) use state::{Freshness, T3State};
 
 pub use git::{CLONE_TIMEOUT, FETCH_TIMEOUT, RepoKey, names_repository};
 pub use launch::{
@@ -57,7 +62,7 @@ use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -401,6 +406,11 @@ fn resumed(active: &v2::ActiveThread) -> Option<ProviderThread> {
 /// `None` when no T3 thread owns it or T3's state cannot be read
 pub(crate) fn owning_thread(env: &T3Env, thread: ThreadId) -> Option<String> {
     let userdata = env.userdata();
+    if let Some(found) = shared_lookup(&userdata, |snapshot| {
+        snapshot.owning_thread(thread).map(str::to_owned)
+    }) {
+        return found.ok().flatten();
+    }
     [
         ProviderThread::Claude(thread),
         ProviderThread::Codex(thread),
@@ -428,6 +438,15 @@ pub(crate) struct T3ContextUsage {
 ///
 /// Empty when T3 is not installed or its state cannot be read
 pub(crate) fn antigravity_session_ids(userdata: &Path) -> Vec<ThreadId> {
+    if let Some(state) = T3State::installed(userdata) {
+        return state.view(Freshness::Recent).snapshot().map_or_else(
+            |detail| {
+                tracing::debug!(%detail, "T3 Antigravity sessions cannot be read");
+                Vec::new()
+            },
+            |snapshot| snapshot.antigravity_sessions(),
+        );
+    }
     let state = state_path(userdata);
     if !state.is_file() {
         return Vec::new();
@@ -447,12 +466,19 @@ pub(crate) fn antigravity_session_cwd(
     env: &T3Env,
     thread: ThreadId,
 ) -> Result<Option<PathBuf>, String> {
-    let state = state_path(&env.userdata());
-    if !state.is_file() {
-        return Ok(None);
-    }
-    let Some(workspace) = v2::session_workspace(&state, ProviderThread::Antigravity(thread))?
-    else {
+    let userdata = env.userdata();
+    let session = ProviderThread::Antigravity(thread);
+    let workspace = match shared_lookup(&userdata, |snapshot| snapshot.session_workspace(session)) {
+        Some(found) => found?,
+        None => {
+            let state = state_path(&userdata);
+            if !state.is_file() {
+                return Ok(None);
+            }
+            v2::session_workspace(&state, session)?
+        }
+    };
+    let Some(workspace) = workspace else {
         return Ok(None);
     };
     let cwd = workspace
@@ -471,14 +497,30 @@ pub(crate) fn provider_context_usage(
     provider_thread: ProviderThread,
     with_compaction: bool,
 ) -> Option<T3ContextUsage> {
-    let state = state_path(&home.join(".t3/userdata"));
-    if !state.is_file() {
-        return None;
-    }
-    v2::provider_context_usage(&state, provider_thread, with_compaction)
+    let userdata = home.join(".t3/userdata");
+    let state = state_path(&userdata);
+    let found = shared_lookup(&userdata, |snapshot| {
+        snapshot
+            .context_usage(provider_thread)
+            .map(|(usage, thread, provider)| (usage, thread.to_owned(), provider.to_owned()))
+    });
+    let Some(found) = found else {
+        if !state.is_file() {
+            return None;
+        }
+        return v2::provider_context_usage(&state, provider_thread, with_compaction)
+            .inspect_err(|detail| tracing::debug!(%detail, "T3 context usage cannot be read"))
+            .ok()
+            .flatten();
+    };
+    let (mut usage, t3_thread, provider) = found
         .inspect_err(|detail| tracing::debug!(%detail, "T3 context usage cannot be read"))
         .ok()
-        .flatten()
+        .flatten()?;
+    if with_compaction {
+        usage.compacted_at = v2::last_compaction(&state, &t3_thread, &provider);
+    }
+    Some(usage)
 }
 
 /// Whether T3 runs a compaction now in the T3 thread that owns `thread`
@@ -509,15 +551,23 @@ pub(crate) fn compaction_running(env: &T3Env, thread: ProviderThread) -> bool {
 /// read answers `true`: a bounded wait is safe for any thread, while a sleep
 /// would end a subagent's turn before its work
 pub(crate) fn runs_delegated_task(env: &T3Env, t3_thread: &str) -> bool {
-    let state = state_path(&env.userdata());
-    if !state.is_file() {
-        return false;
-    }
-    v2::thread_rows(&state)
+    let userdata = env.userdata();
+    let found = shared_lookup(&userdata, |snapshot| {
+        snapshot.thread(t3_thread).map(|thread| thread.delegate)
+    });
+    let delegated = match found {
+        Some(found) => found.map(|delegate| delegate.unwrap_or(false)),
+        None => {
+            let state = state_path(&userdata);
+            if !state.is_file() {
+                return false;
+            }
+            v2::is_delegated_thread(&state, t3_thread)
+        }
+    };
+    delegated
         .inspect_err(|detail| tracing::debug!(%detail, "T3 threads cannot be read"))
-        .map_or(true, |rows| {
-            rows.iter().any(|row| row.id == t3_thread && row.delegate)
-        })
+        .unwrap_or(true)
 }
 
 /// Whether `session` is the provider session of a T3 subagent, a thread that
@@ -534,6 +584,12 @@ pub(crate) fn runs_delegated_session(
     userdata: &Path,
     session: ProviderThread,
 ) -> Result<bool, String> {
+    if let Some(found) = shared_lookup(userdata, |snapshot| {
+        let thread = snapshot.find_thread(session)?;
+        snapshot.thread(thread).map(|thread| thread.delegate)
+    }) {
+        return found.map(|delegate| delegate.unwrap_or(false));
+    }
     let Some(t3_thread) = find_thread(userdata, session)? else {
         return Ok(false);
     };
@@ -556,7 +612,13 @@ pub(crate) fn maps_session(env: &T3Env, thread: ProviderThread) -> bool {
 /// for a Codex thread and sent to `codex queue`. Returns `Ok(false)` when T3
 /// is not installed, and `Err` when an existing state database cannot be read
 pub(crate) fn has_recorded_session(env: &T3Env, thread: ProviderThread) -> Result<bool, String> {
-    let state = state_path(&env.userdata());
+    let userdata = env.userdata();
+    if let Some(found) = shared_lookup(&userdata, |snapshot| {
+        snapshot.has_recorded_session(thread).then_some(())
+    }) {
+        return found.map(|recorded| recorded.is_some());
+    }
+    let state = state_path(&userdata);
     if !state.is_file() {
         return Ok(false);
     }
@@ -720,49 +782,15 @@ pub struct PullRequest {
     pub state: Option<String>,
 }
 
-/// Driver, native id, T3 thread id, title, and settled flag of one row in a
-/// state database
-type OpenThreadRow = (String, String, String, String, bool);
-
 /// Claude sessions and Codex threads whose T3 thread is neither archived nor
 /// deleted, newest first
 ///
 /// Reads the state database on disk, so the server need not run
 pub(crate) fn open_threads(env: &T3Env) -> Result<Vec<OpenThread>, String> {
-    let state = state_path(&env.userdata());
-    if !state.is_file() || !v2::schema_matches(&state) {
-        return Ok(Vec::new());
-    }
-    let rows = v2::open_threads(&state)?;
-    let details = v2::thread_details(&state);
-
-    let mut threads: Vec<OpenThread> = Vec::new();
-    for (driver, native, t3_thread, title, settled) in rows {
-        // a native id that is not a UUID is neither a Claude session nor a Codex thread
-        let Some(session) = native
-            .parse::<ThreadId>()
-            .ok()
-            .and_then(|native| ProviderThread::from_driver(&driver, native))
-        else {
-            continue;
-        };
-        // rows come newest first, and a T3 thread resumes only its newest
-        // session, so an older session of a listed thread is left out
-        let listed = threads
-            .iter()
-            .any(|thread| thread.session.id() == session.id() || thread.t3_thread == t3_thread);
-        if !listed {
-            let details = details.get(&t3_thread).cloned().unwrap_or_default();
-            threads.push(OpenThread {
-                session,
-                t3_thread,
-                title,
-                settled,
-                details,
-            });
-        }
-    }
-    Ok(threads)
+    Ok(state::view(&env.userdata(), Freshness::Latest)
+        .snapshot()?
+        .open_threads()
+        .to_vec())
 }
 
 /// One thread a T3 chip's context record names
@@ -1132,20 +1160,6 @@ pub(crate) fn answer_request(
     }
 }
 
-/// The T3 threads here that this machine's T3 is due to wake with the report
-/// of a delegated task they started
-///
-/// Empty when there is no T3 state or it cannot be read, which tells nothing
-pub(crate) fn completion_wakes_due(env: &T3Env) -> std::collections::HashSet<String> {
-    let state = state_path(&env.userdata());
-    if !state.is_file() {
-        return std::collections::HashSet::new();
-    }
-    v2::completion_wakes_due(&state)
-        .inspect_err(|error| tracing::debug!(%error, "T3 delegated task wakes cannot be read"))
-        .unwrap_or_default()
-}
-
 /// Why [`thread_messages`] returned no page
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MessageReadError {
@@ -1175,69 +1189,41 @@ pub(crate) fn thread_messages(
     v2::thread_messages(&state, t3_thread, page)
 }
 
-/// Every T3 thread that is not deleted, newest first
+/// The snapshot of every T3 thread that is not deleted, newest first, with
+/// what the scans read beside it
 ///
-/// Reads the state database on disk, so the server need not run. Empty only
-/// when T3 is not installed or a read succeeded and found no threads
+/// Reads the state database on disk, so the server need not run, through the
+/// snapshot this process shares for it. Empty only when T3 is not installed
+/// or a read succeeded and found no threads
 ///
 /// # Errors
 ///
 /// When the state exists but cannot be read, such as while it is locked or
 /// when its schema lacks what homebased reads, so a caller never takes a
 /// failed read for threads that are gone
-pub(crate) fn thread_index(env: &T3Env) -> Result<Vec<T3Thread>, String> {
-    let state = state_path(&env.userdata());
-    if !state.is_file() {
-        return Ok(Vec::new());
-    }
-    v2::check_schema(&state)?;
-    let rows = v2::thread_rows(&state)?;
-    // the session T3 runs the next turn in, by the rule of `next_session`, so a
-    // provider switch reads the new session, or none until it starts
-    let sessions: std::collections::HashMap<String, ProviderThread> = v2::active_threads(&state)?
-        .iter()
-        .filter_map(|active| Some((active.thread.clone(), resumed(active)?)))
-        .collect();
-    let details = v2::all_thread_details(&state);
-    let finished = v2::finished_tasks(&state)?;
-
-    Ok(rows
-        .into_iter()
-        .map(|row| T3Thread {
-            session: sessions.get(&row.id).copied(),
-            details: details.get(&row.id).cloned().unwrap_or_default(),
-            // the node can end while the child's own run still finishes up
-            task_finished: !row.running && finished.contains(&row.id),
-            id: row.id,
-            title: row.title,
-            archived: row.archived,
-            settled: row.settled,
-            parent: row.parent,
-            delegate: row.delegate,
-            running: row.running,
-        })
-        .collect())
+pub(crate) fn thread_index(env: &T3Env, freshness: Freshness) -> Result<Arc<T3Snapshot>, String> {
+    state::view(&env.userdata(), freshness).snapshot()
 }
 
-/// Every row of a query that selects a driver, native id, T3 thread id,
-/// title, and settled flag
-fn open_thread_rows(path: &Path, sql: &str) -> Result<Vec<OpenThreadRow>, String> {
-    let db = state_connection(path).map_err(|_| "T3 state cannot be read".to_string())?;
-    let mut statement = db
-        .prepare(sql)
-        .map_err(|_| "T3 thread list query failed".to_string())?;
-    statement
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        })
-        .and_then(Iterator::collect)
-        .map_err(|_| "T3 thread list query failed".to_string())
+/// Answer `lookup` from the snapshot this process shares for the T3 install
+/// at `userdata`, at T3's latest commit
+///
+/// Point lookups pick where a callback goes, and a recent snapshot can name
+/// a thread a session has since left. Checking for a new commit costs one
+/// pragma, so only a T3 that wrote since pays for a refresh
+///
+/// `None` when the process shares none, so the caller reads the file itself
+fn shared_lookup<T>(
+    userdata: &Path,
+    lookup: impl FnOnce(&T3Snapshot) -> Option<T>,
+) -> Option<Result<Option<T>, String>> {
+    let state = T3State::installed(userdata)?;
+    Some(
+        state
+            .view(Freshness::Latest)
+            .snapshot()
+            .map(|snapshot| lookup(&snapshot)),
+    )
 }
 
 /// Running T3 server, thread, and bearer token for one provider session
@@ -1392,6 +1378,11 @@ fn state_path(userdata: &Path) -> PathBuf {
 ///
 /// A missing database maps nothing
 fn find_thread(userdata: &Path, provider_thread: ProviderThread) -> Result<Option<String>, String> {
+    if let Some(found) = shared_lookup(userdata, |snapshot| {
+        snapshot.find_thread(provider_thread).map(str::to_owned)
+    }) {
+        return found;
+    }
     let state = state_path(userdata);
     if !state.is_file() {
         return Ok(None);

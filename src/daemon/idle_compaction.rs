@@ -29,13 +29,13 @@ use super::thread_api::local_sources;
 use super::thread_api::watch_scan::{self, WatchMemory};
 use crate::callback::stale_context::ContextUse;
 use crate::domain::ThreadId;
-use crate::t3::{WakeOutcome, compact_thread};
+use crate::t3::{Freshness, WakeOutcome, compact_thread};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Seconds between scans instead of [`SCAN_INTERVAL`], so integration tests
 /// see several watch scans without waiting minutes
-const SCAN_SECS_ENV: &str = "HOMEBASED_TEST_SCAN_SECS";
+pub(crate) const SCAN_SECS_ENV: &str = "HOMEBASED_TEST_SCAN_SECS";
 
 /// Seconds a finished thread must stay quiet instead of
 /// [`watch_scan::QUIET_FINISHED`], for the same tests
@@ -75,7 +75,9 @@ pub(super) async fn run(state: AppState) {
             Ok(sources) => {
                 let log = log.clone();
                 let scanned = tokio::task::spawn_blocking(move || {
-                    match LocalIndex::load(sources, Utc::now()) {
+                    // after the child scan, whose settles a compaction must
+                    // not undo by reopening a child
+                    match LocalIndex::load(sources, Utc::now(), Freshness::Latest) {
                         Ok(index) => scan(&index, attempts, &log),
                         Err(error) => {
                             warn!("idle compaction scan cannot read T3 threads: {error}");
@@ -91,7 +93,8 @@ pub(super) async fn run(state: AppState) {
             }
             Err(error) => warn!("idle compaction scan: {error}"),
         }
-        // after the idle compactions, so a watch reads a size they already changed
+        // after the idle compactions, so a watch reads a size they already
+        // changed, and from the T3 snapshot they just read
         watch_scan::scan(&state, &mut watches, Utc::now()).await;
         service_api::scan(&state, &mut owners).await;
     }

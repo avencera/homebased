@@ -609,7 +609,7 @@ fn idle_index(
         titles: None,
         links: Vec::new(),
     };
-    LocalIndex::load(sources, chrono::Utc::now()).unwrap()
+    LocalIndex::load(sources, chrono::Utc::now(), crate::t3::Freshness::Latest).unwrap()
 }
 
 /// Run the idle scan twice, as two daemon ticks, and return the T3 threads

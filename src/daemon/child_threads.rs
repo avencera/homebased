@@ -274,10 +274,11 @@ async fn read_reporter(state: &AppState, caller: Caller) -> Result<Reporter, App
     let mut owed = call(&state.store, |reply| StoreMsg::OwedTargets { reply }).await?;
     owed.extend(call(&state.store, |reply| StoreMsg::HoldTargets { reply }).await?);
     run_blocking(move || {
-        let index =
-            LocalIndex::load(sources, Utc::now()).map_err(|message| AppError::T3Unavailable {
+        let index = LocalIndex::load(sources, Utc::now(), crate::t3::Freshness::Latest).map_err(
+            |message| AppError::T3Unavailable {
                 message: format!("T3's thread state cannot be read: {message}"),
-            })?;
+            },
+        )?;
         let Some(t3) = index.caller_t3_here(&caller) else {
             let thread = caller.selector().map_or_else(
                 || "this session".to_owned(),

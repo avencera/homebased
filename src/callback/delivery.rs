@@ -22,6 +22,7 @@ use tracing::warn;
 
 use super::claude_inbox::{ClaudeInbox, ClaudeSession};
 use super::send_check::{SendFailure, SendGate};
+use super::session_files::Missing;
 use super::stale_context::{CodexRollouts, ContextUse, Resumption};
 use crate::daemon::compaction_log::{self, Trigger};
 use crate::domain::{ActiveTurn, TaskEnv, ThreadId};
@@ -693,7 +694,11 @@ fn turn_start(
             TurnStart::Auto
         });
     }
-    let Some(usage) = ContextUse::read(Path::new(&context.env.home), provider_thread) else {
+    let Some(usage) = ContextUse::read(
+        Path::new(&context.env.home),
+        provider_thread,
+        Missing::Recent,
+    ) else {
         return Ok(if running() {
             TurnStart::AfterActive
         } else {

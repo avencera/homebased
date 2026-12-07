@@ -5,15 +5,20 @@
 //! title, so its title wins; the agent's own title is the fallback. Every read is
 //! read-only and best effort: a missing or unreadable store gives no title
 
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use tracing::debug;
 
+use crate::callback::session_files::{Missing, claude_transcript};
 use crate::domain::ThreadId;
+use crate::t3::{Freshness, T3State};
 
 /// Time a read waits for a store that another process is writing
 const SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
@@ -92,7 +97,18 @@ impl TitleSources {
     /// Title of each thread, in input order. Blocking: reads SQLite and JSONL files
     #[must_use]
     pub fn titles(&self, threads: &[ThreadId]) -> Vec<Option<String>> {
-        let t3 = open_read_only(&self.t3_userdata.join("statev2.sqlite"));
+        // the daemon's shared snapshot, else one read of the file
+        let snapshot = T3State::installed(&self.t3_userdata).and_then(|state| {
+            state
+                .view(Freshness::Recent)
+                .snapshot()
+                .inspect_err(|error| debug!("T3 thread titles cannot be read: {error}"))
+                .ok()
+        });
+        let t3 = snapshot
+            .is_none()
+            .then(|| open_read_only(&self.t3_userdata.join("statev2.sqlite")))
+            .flatten();
         let codex = latest_codex_state(&self.codex_home)
             .as_deref()
             .and_then(open_read_only);
@@ -101,11 +117,14 @@ impl TitleSources {
             .iter()
             .map(|thread| {
                 let id = thread.to_string();
-                t3.as_ref()
-                    .and_then(|db| {
+                let t3_title = match &snapshot {
+                    Some(snapshot) => snapshot.title_of(&id).map(str::to_owned),
+                    None => t3.as_ref().and_then(|db| {
                         query_title(db, T3_TITLE_SQL, &id)
                             .or_else(|| query_title(db, T3_IMPORTED_TITLE_SQL, &id))
-                    })
+                    }),
+                };
+                t3_title
                     .or_else(|| {
                         codex
                             .as_ref()
@@ -179,37 +198,108 @@ enum ClaudeTitleLine {
 
 /// Latest user-set title of a Claude Code session, else its latest generated title
 fn claude_title(claude_home: &Path, session: &str) -> Option<String> {
-    let transcript = claude_transcript(claude_home, session)?;
-    let reader = BufReader::new(File::open(transcript).ok()?);
-    let mut custom = None;
-    let mut generated = None;
-    for line in reader.lines().map_while(Result::ok) {
-        // most lines are messages; parse only the small title lines
-        if !line.contains("-title\"") {
-            continue;
-        }
-
-        match serde_json::from_str(&line) {
-            Ok(ClaudeTitleLine::CustomTitle { custom_title }) => custom = Some(custom_title),
-            Ok(ClaudeTitleLine::AiTitle { ai_title }) => generated = Some(ai_title),
-            Err(_) => {}
-        }
-    }
-
+    let session: ThreadId = session.parse().ok()?;
+    let transcript = claude_transcript(&claude_home.join("projects"), session, Missing::Recent)?;
+    let (custom, generated) = claude_titles(&transcript)?;
     custom
         .and_then(non_empty)
         .or_else(|| generated.and_then(non_empty))
 }
 
-/// `<claude home>/projects/<project>/<session>.jsonl`
-fn claude_transcript(claude_home: &Path, session: &str) -> Option<PathBuf> {
-    let file_name = format!("{session}.jsonl");
-    fs::read_dir(claude_home.join("projects"))
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|project| project.path().join(&file_name))
-        .find(|path| path.is_file())
+/// How far a transcript was read for titles, and what that part held
+#[derive(Debug, Clone, Default)]
+struct TitleScan {
+    device: u64,
+    inode: u64,
+    /// End of the last whole line read
+    offset: u64,
+    custom: Option<String>,
+    generated: Option<String>,
 }
+
+impl TitleScan {
+    /// Note the title on `line`, if it holds one
+    fn read_line(&mut self, line: &[u8]) {
+        // most lines are messages; parse only the small title lines
+        if !line
+            .windows(TITLE_MARK.len())
+            .any(|window| window == TITLE_MARK)
+        {
+            return;
+        }
+        match serde_json::from_slice(line) {
+            Ok(ClaudeTitleLine::CustomTitle { custom_title }) => self.custom = Some(custom_title),
+            Ok(ClaudeTitleLine::AiTitle { ai_title }) => self.generated = Some(ai_title),
+            Err(_) => {}
+        }
+    }
+}
+
+/// What every title line of a transcript ends with in its type
+const TITLE_MARK: &[u8] = b"-title\"";
+
+/// The last user-set and generated titles of the transcript at `path`
+///
+/// Claude Code only appends to a transcript, so each read starts where the
+/// last whole line ended; a file that shrank or was replaced is read again
+/// from the start
+fn claude_titles(path: &Path) -> Option<(Option<String>, Option<String>)> {
+    static SCANS: OnceLock<Mutex<HashMap<PathBuf, TitleScan>>> = OnceLock::new();
+    let metadata = fs::metadata(path).ok()?;
+    let cached = SCANS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+        .cloned();
+    let mut scan = cached
+        .filter(|scan| {
+            scan.device == metadata.dev()
+                && scan.inode == metadata.ino()
+                && scan.offset <= metadata.len()
+        })
+        .unwrap_or_else(|| TitleScan {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            ..TitleScan::default()
+        });
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(scan.offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut partial = None;
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line).ok()?;
+        if read == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            // a line still being written counts now but is read again later
+            let mut now = scan.clone();
+            now.read_line(&line);
+            partial = Some(now);
+            break;
+        }
+        scan.offset += read as u64;
+        scan.read_line(&line);
+    }
+    let found = partial.as_ref().unwrap_or(&scan);
+    let titles = (found.custom.clone(), found.generated.clone());
+    let mut scans = SCANS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if scans.len() >= TITLE_SCAN_LIMIT {
+        scans.clear();
+    }
+    scans.insert(path.to_path_buf(), scan);
+    Some(titles)
+}
+
+/// Transcripts whose title scan is kept, far above the sessions one machine
+/// names
+const TITLE_SCAN_LIMIT: usize = 8192;
 
 fn non_empty(title: String) -> Option<String> {
     let trimmed = title.trim();
@@ -219,6 +309,7 @@ fn non_empty(title: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write;
     use std::str::FromStr;
 
     use rusqlite::Connection;
@@ -302,6 +393,56 @@ mod tests {
             title(&sources, CLAUDE_SESSION).as_deref(),
             Some("T3 claude")
         );
+    }
+
+    #[test]
+    fn the_daemons_shared_t3_state_titles_threads_the_same() {
+        let stores = Stores::new();
+        V2State::create(&stores.dir.path().join("t3/statev2.sqlite"))
+            .thread("t3-a", "T3 codex", false)
+            .native("codex", CODEX_THREAD, "t3-a")
+            .thread("t3-old", "Renamed in T3", false)
+            .legacy("claudeAgent", "resume", CLAUDE_SESSION, "t3-old");
+        let _state = crate::t3::T3State::install(&stores.dir.path().join("t3"));
+        let sources = stores.sources();
+
+        assert_eq!(title(&sources, CODEX_THREAD).as_deref(), Some("T3 codex"));
+        assert_eq!(
+            title(&sources, CLAUDE_SESSION).as_deref(),
+            Some("Renamed in T3")
+        );
+    }
+
+    #[test]
+    fn claude_titles_follow_appends_and_a_rewritten_transcript() {
+        let stores = Stores::new();
+        let path = stores
+            .dir
+            .path()
+            .join(format!("claude/projects/-work-app/{CLAUDE_SESSION}.jsonl"));
+        fs::write(
+            &path,
+            "{\"type\":\"ai-title\",\"aiTitle\":\"first guess\"}\n",
+        )
+        .unwrap();
+        let sources = stores.sources();
+        assert_eq!(
+            title(&sources, CLAUDE_SESSION).as_deref(),
+            Some("first guess")
+        );
+
+        // a line still being written counts, and again once it ends
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"type\":\"custom-title\",\"customTitle\":\"Renamed\"}")
+            .unwrap();
+        assert_eq!(title(&sources, CLAUDE_SESSION).as_deref(), Some("Renamed"));
+        file.write_all(b"\n{\"type\":\"ai-title\",\"aiTitle\":\"later guess\"}\n")
+            .unwrap();
+        assert_eq!(title(&sources, CLAUDE_SESSION).as_deref(), Some("Renamed"));
+
+        // a shorter transcript in its place is read from the start
+        fs::write(&path, "{\"type\":\"ai-title\",\"aiTitle\":\"fresh\"}\n").unwrap();
+        assert_eq!(title(&sources, CLAUDE_SESSION).as_deref(), Some("fresh"));
     }
 
     #[test]
