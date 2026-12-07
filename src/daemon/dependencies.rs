@@ -304,40 +304,40 @@ pub(super) async fn run(state: AppState) {
             });
         next = wake_at(
             tasks.or(jobs),
-            earliest(retries.take_held(), job_retries.take_held()),
+            earliest(retries.take_due(), job_retries.take_due()),
             Instant::now(),
         );
     }
 }
 
 /// When the release loop runs its next pass without a commit: when the
-/// earliest backoff that held back an attempt in this pass ends, at once if
+/// earliest backoff this pass started or was held back by ends, at once if
 /// it ended during the pass, and within [`POLL_INTERVAL`] while a route waits
 /// on something outside the store
-fn wake_at(pace: Pace, held: Option<Instant>, now: Instant) -> Option<Instant> {
+fn wake_at(pace: Pace, due: Option<Instant>, now: Instant) -> Option<Instant> {
     match pace {
-        Pace::Poll => earliest(held, Some(now + POLL_INTERVAL)),
-        Pace::Commit => held,
+        Pace::Poll => earliest(due, Some(now + POLL_INTERVAL)),
+        Pace::Commit => due,
     }
 }
 
 /// The backoffs of routes whose last attempt failed
 ///
 /// A backoff that already passed stays while its route makes no new attempt,
-/// such as a CI job with no free slot, so only one that held back an attempt
-/// wakes the loop
+/// such as a CI job with no free slot, so only one that a failure just started
+/// or that held back an attempt wakes the loop
 struct Backoffs<K> {
     retries: HashMap<K, Retry>,
-    /// The earliest end of a backoff that held back an attempt since the last
-    /// [`Backoffs::take_held`]
-    held: Option<Instant>,
+    /// The earliest end of a backoff started or holding back an attempt since
+    /// the last [`Backoffs::take_due`]
+    due: Option<Instant>,
 }
 
 impl<K> Default for Backoffs<K> {
     fn default() -> Self {
         Self {
             retries: HashMap::new(),
-            held: None,
+            due: None,
         }
     }
 }
@@ -352,7 +352,7 @@ impl<K: Eq + Hash + Copy + fmt::Display> Backoffs<K> {
         else {
             return false;
         };
-        self.held = earliest(self.held, Some(until));
+        self.due = earliest(self.due, Some(until));
         true
     }
 
@@ -368,7 +368,9 @@ impl<K: Eq + Hash + Copy + fmt::Display> Backoffs<K> {
         } else {
             warn!(%key, "{deferred}: {error}");
         }
-        let retry = Retry::after_failure(self.retries.get(&key).copied(), Instant::now());
+        let now = Instant::now();
+        let retry = Retry::after_failure(self.retries.get(&key).copied(), now);
+        self.due = earliest(self.due, retry.waiting_until(now));
         self.retries.insert(key, retry);
     }
 
@@ -377,9 +379,10 @@ impl<K: Eq + Hash + Copy + fmt::Display> Backoffs<K> {
         self.retries.retain(|key, _| keep(key));
     }
 
-    /// The earliest end of a backoff that held back an attempt since the last call
-    fn take_held(&mut self) -> Option<Instant> {
-        self.held.take()
+    /// The earliest end of a backoff started or holding back an attempt
+    /// since the last call
+    fn take_due(&mut self) -> Option<Instant> {
+        self.due.take()
     }
 }
 
@@ -852,7 +855,7 @@ mod tests {
     use crate::error::AppError;
 
     #[test]
-    fn only_a_backoff_that_held_back_an_attempt_wakes_the_release_loop() {
+    fn a_started_or_holding_backoff_wakes_the_release_loop_and_a_stale_one_never() {
         let start = Instant::now();
         let waiting = TaskId::new();
         let idle = TaskId::new();
@@ -863,27 +866,37 @@ mod tests {
             idle,
             Retry::after_failure(None, start - Duration::from_secs(60)),
         );
+        assert!(!backoffs.holds(idle));
+        assert_eq!(backoffs.take_due(), None);
+
+        // a failed attempt in a pass that writes nothing wakes the loop when
+        // its backoff ends
         backoffs.record(waiting, Err(AppError::DaemonBusy), "test");
         let until = backoffs.retries[&waiting].waiting_until(start).unwrap();
+        assert_eq!(backoffs.take_due(), Some(until));
+        assert_eq!(backoffs.take_due(), None);
 
-        assert!(!backoffs.holds(idle));
         assert!(backoffs.holds(waiting));
-        let held = backoffs.take_held();
-        assert_eq!(held, Some(until));
-        assert_eq!(backoffs.take_held(), None);
+        let due = backoffs.take_due();
+        assert_eq!(due, Some(until));
 
         // a pass that outlasts the backoff it was held back by passes again at once
         let after = until + Duration::from_millis(1);
-        assert_eq!(wake_at(Pace::Commit, held, after), Some(until));
-        assert!(wake_at(Pace::Commit, held, after).unwrap() < after);
+        assert_eq!(wake_at(Pace::Commit, due, after), Some(until));
+        assert!(wake_at(Pace::Commit, due, after).unwrap() < after);
         assert_eq!(wake_at(Pace::Commit, None, after), None);
         assert_eq!(
             wake_at(Pace::Poll, None, after),
             Some(after + POLL_INTERVAL)
         );
         assert_eq!(
-            wake_at(Pace::Poll, held, start),
+            wake_at(Pace::Poll, due, start),
             Some(until.min(start + POLL_INTERVAL))
         );
+
+        // success forgets the backoff and wakes nothing
+        backoffs.record(waiting, Ok(()), "test");
+        assert!(!backoffs.retries.contains_key(&waiting));
+        assert_eq!(backoffs.take_due(), None);
     }
 }
