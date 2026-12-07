@@ -136,13 +136,24 @@ pub(crate) fn codex_rollouts(sessions: &Path) -> Arc<HashMap<ThreadId, PathBuf>>
 /// `rollout-*.jsonl` files without a thread UUID in their filename, so callers
 /// avoid opening unrelated rollouts while keeping newest-match semantics when
 /// one thread spans multiple files
-pub(crate) fn codex_thread_rollouts(sessions: &Path, thread: ThreadId) -> Vec<PathBuf> {
+///
+/// # Errors
+///
+/// Returns the first non-`NotFound` directory metadata or read error seen
+/// during the refresh so callers treat transient filesystem failures as
+/// retryable instead of reporting the thread missing
+pub(crate) fn codex_thread_rollouts(
+    sessions: &Path,
+    thread: ThreadId,
+) -> Result<Vec<PathBuf>, io::Error> {
     let mut trees = lock(&CODEX_TREES);
     let tree = trees.entry(sessions.to_path_buf()).or_default();
-    tree.refresh(sessions);
+    if let Some(error) = tree.refresh_checked(sessions) {
+        return Err(error);
+    }
     let mut candidates = tree.by_thread.get(&thread).cloned().unwrap_or_default();
     candidates.extend(tree.unindexed.iter().cloned());
-    candidates
+    Ok(candidates)
 }
 
 /// The listings of one sessions tree and the index they make
@@ -156,12 +167,24 @@ struct Tree {
 
 impl Tree {
     fn refresh(&mut self, sessions: &Path) {
+        let _ = self.refresh_checked(sessions);
+    }
+
+    fn refresh_checked(&mut self, sessions: &Path) -> Option<io::Error> {
         let mut listings = HashMap::with_capacity(self.listings.len());
         let mut changed = false;
+        let mut first_error: Option<io::Error> = None;
         let mut pending = vec![sessions.to_path_buf()];
         while let Some(directory) = pending.pop() {
-            let Some(listing) = self.listing(&directory, &mut changed) else {
-                continue;
+            let listing = match self.listing(&directory, &mut changed) {
+                Ok(Some(listing)) => listing,
+                Ok(None) => continue,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
             };
             pending.extend(listing.directories.iter().cloned());
             listings.insert(directory, listing);
@@ -189,34 +212,36 @@ impl Tree {
             self.unindexed = unindexed;
             self.rollouts = Arc::new(rollouts);
         }
+        first_error
     }
 
     /// `directory` as it is now, from the last listing when its modification
     /// time has not moved
-    fn listing(&self, directory: &Path, changed: &mut bool) -> Option<Listing> {
+    fn listing(&self, directory: &Path, changed: &mut bool) -> Result<Option<Listing>, io::Error> {
         let modified = match fs::metadata(directory).and_then(|metadata| metadata.modified()) {
             Ok(modified) => modified,
             Err(error) => {
-                // a missing Codex home has no rollouts, which is not worth a line
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::debug!("stat {}: {error}", directory.display());
-                }
                 *changed |= self.listings.contains_key(directory);
-                return None;
+                // a missing Codex home has no rollouts, which is not worth a line
+                if error.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                tracing::debug!("stat {}: {error}", directory.display());
+                return Err(error);
             }
         };
         if let Some(listing) = self.listings.get(directory)
             && listing.modified == modified
             && !listing.racy
         {
-            return Some(listing.clone());
+            return Ok(Some(listing.clone()));
         }
         *changed = true;
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::debug!("read {}: {error}", directory.display());
-                return None;
+                return Err(error);
             }
         };
         let racy = SystemTime::now()
@@ -230,7 +255,14 @@ impl Tree {
             rollouts: Vec::new(),
             unindexed_rollouts: Vec::new(),
         };
-        for entry in entries.filter_map(Result::ok) {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::debug!("read entry in {}: {error}", directory.display());
+                    return Err(error);
+                }
+            };
             let path = entry.path();
             // a symlinked day directory is followed
             if path.is_dir() {
@@ -243,7 +275,7 @@ impl Tree {
                 }
             }
         }
-        Some(listing)
+        Ok(Some(listing))
     }
 }
 
@@ -486,7 +518,7 @@ mod tests {
         }
 
         let thread: ThreadId = SESSION.parse().unwrap();
-        let found = codex_thread_rollouts(&sessions, thread);
+        let found = codex_thread_rollouts(&sessions, thread).unwrap();
         assert!(found.contains(&match1));
         assert!(found.contains(&match2));
         assert!(found.contains(&unindexed));

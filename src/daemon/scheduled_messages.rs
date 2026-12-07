@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -29,9 +29,10 @@ use crate::message::schedule::{
 /// How soon the loop looks again after a store call failed
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 
-/// Upper bound on one send attempt so a live task settles well before its claim
-/// lease expires and cannot race with a reclaimed retry
-const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+/// Safety margin before a claim's lease expires during which a late attempt
+/// refrains from settling, far exceeding `StoreActor`'s 5s call timeout so a
+/// settlement cannot race with a reclaimed attempt
+const SETTLE_SAFETY_MARGIN: TimeDelta = TimeDelta::seconds(30);
 
 /// Save a message to send at its time
 ///
@@ -156,24 +157,18 @@ pub(super) async fn run(state: AppState) {
 async fn attempt(state: AppState, message: ScheduledMessage) {
     let id = message.id();
     let claim_expires = message.state.claim_expires_at();
-    let outcome = match tokio::time::timeout(
-        ATTEMPT_TIMEOUT,
-        message_sender::send(&state, message.request, Timing::Scheduled),
-    )
-    .await
-    {
-        Ok(Ok(response)) => AttemptOutcome::Delivered(response),
-        Ok(Err(error)) => AttemptOutcome::Failed(error),
-        Err(_) => AttemptOutcome::Failed(AppError::MessageOutcomeUnknown {
-            id,
-            machine: state.machine.identity.machine,
-            message: "scheduled message send timed out".into(),
-        }),
+    // let `message_sender::send` finish under its own bounded remote/local
+    // timeouts so a blocking local delivery worker is never detached while
+    // the message returns to waiting and becomes cancellable
+    let outcome = match message_sender::send(&state, message.request, Timing::Scheduled).await {
+        Ok(response) => AttemptOutcome::Delivered(response),
+        Err(error) => AttemptOutcome::Failed(error),
     };
     let now = Utc::now();
-    // never overwrite a newer reclaimed attempt if this task outlived its lease
-    if claim_expires.is_some_and(|expires| now >= expires) {
-        warn!(%id, "scheduled message claim expired before settlement");
+    // skip settling once close to or past lease expiry so a delayed attempt
+    // cannot overwrite a newer reclaimed attempt
+    if claim_expires.is_some_and(|expires| now + SETTLE_SAFETY_MARGIN >= expires) {
+        warn!(%id, "scheduled message claim near or past expiry before settlement");
         return;
     }
     let settled = call(&state.store, |reply| StoreMsg::SettleScheduledMessage {

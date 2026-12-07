@@ -74,8 +74,11 @@ fn save_route_on(conn: &Connection, route: &OriginRoute) -> Result<(), AppError>
     Ok(())
 }
 
-/// Newest accepted route with the same coalesce key and execution machine that
-/// supersedes `route`, if any
+/// Newest non-rejected route with the same coalesce key and execution machine
+/// that supersedes `route`, if any
+///
+/// A route that the executor rejected was never accepted and must not cancel
+/// older valid waiting work
 fn superseding_coalesced_task_on(
     conn: &Connection,
     route: &OriginRoute,
@@ -96,6 +99,7 @@ fn superseding_coalesced_task_on(
             "SELECT task_id FROM origin_routes
              WHERE coalesce_key = ?1 AND task_id > ?2 AND json_valid(route_json)
                AND json_extract(route_json, '$.execution_machine') = ?3
+               AND json_extract(route_json, '$.submission.type') <> 'rejected'
              ORDER BY task_id DESC
              LIMIT 1",
             params![
@@ -1038,6 +1042,39 @@ mod tests {
                     cause: HeldCancellation::Superseded { by }
                 }
             } if by == newer.task
+        ));
+    }
+
+    #[test]
+    fn rejected_coalesced_replacement_does_not_cancel_older_waiting_route() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        let machine = MachineId::new();
+
+        let valid = held_route(machine);
+        let rejected = held_route(machine);
+        store
+            .insert_origin_route_with(&valid, &machine_terms(Some("fleet-update")))
+            .unwrap();
+        store
+            .insert_origin_route_with(&rejected, &machine_terms(Some("fleet-update")))
+            .unwrap();
+        store.begin_held_launch(rejected.task).unwrap();
+        store
+            .resolve_origin_route(
+                rejected.task,
+                SubmissionState::Rejected {
+                    reason: "cwd_not_found".into(),
+                },
+            )
+            .unwrap();
+
+        let launched = store.begin_held_launch(valid.task).unwrap();
+        assert!(matches!(
+            launched.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Launching
+            }
         ));
     }
 }

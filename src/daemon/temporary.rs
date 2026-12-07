@@ -99,6 +99,9 @@ pub(super) async fn run(state: AppState, config: TemporaryConfig) {
         }
     };
     info!(pool = %answer.pool, "temporary machine joined its pool");
+    if let Err(error) = save_join_limits(&state.home, answer.stall_after) {
+        warn!("save temporary machine join limits: {error}");
+    }
     let mut setup = Setup::start(&state, &answer);
     let mut offered = match setup.run_env() {
         Some(env) => apply_join(&state, &coordinator, &answer, env).await,
@@ -232,12 +235,53 @@ enum ReconnectRenewal {
     Withhold,
 }
 
+/// Renewal limits persisted on disk when a temporary machine joins its pool
+/// so reconnect renewals after a restart honor the pool's configured `stall_after`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SavedJoinLimits {
+    stall_after_ms: u64,
+}
+
+fn join_limits_path(home: &crate::home::Home) -> std::path::PathBuf {
+    home.pool_env_path().with_file_name("pool-join.json")
+}
+
+fn save_join_limits(home: &crate::home::Home, stall_after: Duration) -> Result<(), AppError> {
+    let path = join_limits_path(home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let limits = SavedJoinLimits {
+        stall_after_ms: u64::try_from(stall_after.as_millis()).unwrap_or(u64::MAX),
+    };
+    let text = serde_json::to_string(&limits)?;
+    write_private(&path, &text)
+}
+
+fn reconnect_stall_after(home: &crate::home::Home) -> Duration {
+    let path = join_limits_path(home);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<SavedJoinLimits>(&text) {
+            Ok(limits) => Duration::from_millis(limits.stall_after_ms),
+            Err(error) => {
+                warn!(
+                    "parse temporary machine join limits {}: {error}",
+                    path.display()
+                );
+                DEFAULT_STALL_AFTER
+            }
+        },
+        Err(_) => DEFAULT_STALL_AFTER,
+    }
+}
+
 /// Whether this temporary machine completed a prior join before restarting
 ///
-/// `apply` writes `pool.env` before offering CI slots, so any machine that
-/// previously received pool work already has it on disk
+/// `save_join_limits` writes `pool-join.json` right after join and `apply`
+/// writes `pool.env` before offering CI slots, so any machine that previously
+/// joined or received pool work has at least one of them on disk
 fn previously_joined(home: &crate::home::Home) -> bool {
-    home.pool_env_path().is_file()
+    home.pool_env_path().is_file() || join_limits_path(home).is_file()
 }
 
 /// Decide whether a previously joined machine with an unreachable coordinator
@@ -295,6 +339,7 @@ async fn join_while_renewing(
     let mut hold = IdleHold::Unknown;
     let round = lease.renew_interval(config.renew_interval);
     let reconnect_started = Utc::now();
+    let stall_after = reconnect_stall_after(&state.home);
     let joined = tokio::select! {
         answer = join_until_accepted(state, config, coordinator, lease) => Some(answer),
         () = renew_while_reconnecting(
@@ -303,6 +348,7 @@ async fn join_while_renewing(
             round,
             reconnect_started,
             RECONNECT_RENEW_LIMIT,
+            stall_after,
             &mut hold,
         ) => None,
     };
@@ -318,6 +364,7 @@ async fn renew_while_reconnecting(
     round: Duration,
     reconnect_started: DateTime<Utc>,
     max_reconnect: Duration,
+    stall_after: Duration,
     hold: &mut IdleHold,
 ) {
     let mut tick = tokio::time::interval(round);
@@ -341,7 +388,7 @@ async fn renew_while_reconnecting(
             now,
             reconnect_started,
             max_reconnect,
-            DEFAULT_STALL_AFTER,
+            stall_after,
         ) {
             ReconnectRenewal::Renew => {
                 logged_limit = false;
@@ -766,7 +813,7 @@ mod tests {
 
     use super::{
         Member, ReconnectOutcome, ReconnectRenewal, dial_coordinator, join_while_renewing,
-        reconnect_renewal_decision,
+        previously_joined, reconnect_renewal_decision, reconnect_stall_after, save_join_limits,
     };
     use crate::config::{IrohConfig, MemoryConfig, TemporaryConfig};
     use crate::daemon::actors::call;
@@ -854,6 +901,39 @@ mod tests {
         };
         assert_eq!(
             reconnect_renewal_decision(&stalled_with_events, at(1800), at(1700), limit, stall),
+            ReconnectRenewal::Renew
+        );
+    }
+
+    #[test]
+    fn saved_pool_stall_after_is_honored_during_reconnect_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        assert!(!previously_joined(&home));
+        assert_eq!(
+            reconnect_stall_after(&home),
+            crate::pool::DEFAULT_STALL_AFTER
+        );
+
+        let two_hours = Duration::from_secs(2 * 60 * 60);
+        save_join_limits(&home, two_hours).unwrap();
+        assert!(previously_joined(&home));
+        assert_eq!(reconnect_stall_after(&home), two_hours);
+
+        // a run silent for 35 minutes stays within the saved 2h stall limit
+        let silent_35m = Activity {
+            runs: vec![at(0)],
+            ..Activity::default()
+        };
+        assert_eq!(
+            reconnect_renewal_decision(
+                &silent_35m,
+                at(35 * 60),
+                at(35 * 60),
+                Duration::from_secs(30 * 60),
+                reconnect_stall_after(&home),
+            ),
             ReconnectRenewal::Renew
         );
     }

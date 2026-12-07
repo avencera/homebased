@@ -178,21 +178,39 @@ impl Store {
         &self,
         max_in_flight: usize,
     ) -> Result<Option<DateTime<Utc>>, AppError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT record_json FROM scheduled_messages
-             WHERE state IN ('waiting', 'sending') AND state = 'sending'",
+        // compare covering-index counts first: because `state = 'waiting'` iff
+        // `due_at IS NOT NULL`, equal counts mean zero `sending` rows and avoid
+        // table lookups over a waiting backlog
+        let open_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM scheduled_messages WHERE state IN ('waiting', 'sending')",
+            [],
+            |row| row.get(0),
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        if open_count == 0 {
+            return Ok(None);
+        }
+        let waiting_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM scheduled_messages WHERE due_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
         let mut sending_count = 0usize;
         let mut earliest_expiry: Option<DateTime<Utc>> = None;
-        for row in rows {
-            let message = decode(&row?)?;
-            sending_count += 1;
-            if let Some(expires) = message.state.claim_expires_at() {
-                earliest_expiry = Some(match earliest_expiry {
-                    Some(current) => current.min(expires),
-                    None => expires,
-                });
+        if open_count > waiting_count {
+            let mut stmt = self.conn.prepare(
+                "SELECT record_json FROM scheduled_messages
+                 WHERE state IN ('waiting', 'sending') AND state = 'sending'",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let message = decode(&row?)?;
+                sending_count += 1;
+                if let Some(expires) = message.state.claim_expires_at() {
+                    earliest_expiry = Some(match earliest_expiry {
+                        Some(current) => current.min(expires),
+                        None => expires,
+                    });
+                }
             }
         }
         if sending_count >= max_in_flight {

@@ -100,10 +100,10 @@ pub(super) async fn submit(
         .machine_wait
         .as_ref()
         .and_then(|wait| wait.coalesce.clone());
-    let (submitted, held) = admit_or_hold(state, body).await?;
-    // retries of an already-saved coalesced submit still run supersession so
-    // any older waiting route missed before a crash is cancelled promptly
-    if !held && let Some(key) = coalesce {
+    let submitted = admit_or_hold(state, body).await?;
+    // run supersession only after acceptance succeeds so a replacement rejected
+    // by a reachable executor never cancels valid waiting work
+    if let Some(key) = coalesce {
         supersede(state, &key, submitted.0).await;
     }
     Ok(submitted)
@@ -129,7 +129,7 @@ pub(super) fn refuse_remote_peak(
 async fn admit_or_hold(
     state: &AppState,
     body: SubmitBody,
-) -> Result<((TaskId, TaskStatus), bool), AppError> {
+) -> Result<(TaskId, TaskStatus), AppError> {
     refuse_remote_peak(body.mem_peak, &body.spec)?;
     // a retry resolves against its saved route, held or launched, before the
     // memory limits, so a bar changed since the first
@@ -142,27 +142,27 @@ async fn admit_or_hold(
     .await?
     .is_some()
     {
-        return Ok((launch(state, body).await?, false));
+        return launch(state, body).await;
     }
     if let Some(peak) = body.mem_peak {
         state.memory_limits.check_peak(peak)?;
     }
     if !body.terms().may_hold() {
-        return Ok((launch(state, body).await?, false));
+        return launch(state, body).await;
     }
     if let Some(after) = &body.after
         && let Admission::Pending = admit(state, after).await?
     {
-        return Ok((hold(state, body).await?, true));
+        return hold(state, body).await;
     }
     // the release loop admits it in submit order, behind the work ahead of it
     if body.mem_peak.is_some() {
-        return Ok((hold(state, body).await?, true));
+        return hold(state, body).await;
     }
     if body.machine_wait.is_none() {
-        return Ok((launch(state, body).await?, false));
+        return launch(state, body).await;
     }
-    Ok((hold_and_send(state, body).await?, true))
+    hold_and_send(state, body).await
 }
 
 /// Hold a task that waits for its machine, then try to send it at once
@@ -600,15 +600,7 @@ async fn hold(state: &AppState, body: SubmitBody) -> Result<(TaskId, TaskStatus)
         callback,
         spec,
     });
-    let coalesce = terms
-        .machine_wait
-        .as_ref()
-        .and_then(|wait| wait.coalesce.clone());
     let saved = origin_submit::insert_route(state, route, terms, priority).await?;
-    if let Some(key) = coalesce {
-        // cancel older waiting routes before any immediate release probe runs
-        supersede(state, &key, saved.task).await;
-    }
     let SubmissionState::Held { phase } = &saved.submission else {
         // an identical concurrent request saved a route that already launched
         return Err(origin_submit::conflict(
@@ -661,10 +653,7 @@ async fn settle(state: &AppState, retries: &mut Backoffs<TaskId>) -> Result<Pace
         retries.retain(|task| {
             unstarted.contains(task) || routes.iter().any(|held| held.route.task == *task)
         });
-        let mut cancelled = reconcile_coalesced_waiting(state, &routes).await?;
-        if cancelled {
-            continue;
-        }
+        let mut cancelled = false;
         let mut pace = Pace::Commit;
         // a sleeping machine costs a probe timeout per attempt, so one pass asks it once
         let mut unreachable = HashSet::new();
@@ -794,44 +783,6 @@ enum Release {
     Pending,
     /// Cancelled atomically at release time because a newer coalesced route exists
     Cancelled,
-}
-
-/// Cancel older waiting coalesced routes when multiple machine-wait routes for
-/// the same machine remain held (for example after a crash between accept and cancel)
-async fn reconcile_coalesced_waiting(
-    state: &AppState,
-    routes: &[DependentRoute],
-) -> Result<bool, AppError> {
-    let mut per_machine: HashMap<MachineId, usize> = HashMap::new();
-    for held in routes {
-        if held.waits_for_machine {
-            *per_machine.entry(held.route.execution_machine).or_insert(0) += 1;
-        }
-    }
-    if per_machine.values().all(|&count| count < 2) {
-        return Ok(false);
-    }
-    let mut newest_by_key: HashMap<(MachineId, CoalesceKey), TaskId> = HashMap::new();
-    for held in routes {
-        let machine = held.route.execution_machine;
-        if !held.waits_for_machine || per_machine.get(&machine).copied().unwrap_or(0) < 2 {
-            continue;
-        }
-        let id = held.route.task;
-        let Some(terms) = call(&state.store, |reply| StoreMsg::RouteTerms { id, reply }).await?
-        else {
-            continue;
-        };
-        if let Some(key) = terms.machine_wait.and_then(|wait| wait.coalesce) {
-            // `routes` are ordered by ascending UUID v7 task id, so later entries are newer
-            newest_by_key.insert((machine, key), id);
-        }
-    }
-    let mut cancelled = false;
-    for ((_, key), newest) in newest_by_key {
-        cancelled |= try_supersede(state, &key, newest).await?;
-    }
-    Ok(cancelled)
 }
 
 /// Launch one ready route unless its last attempt failed too recently

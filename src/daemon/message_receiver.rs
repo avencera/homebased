@@ -377,6 +377,7 @@ fn codex_session_for_thread(
         Err(error) => return Err(session_unavailable(error)),
     }
     let sessions: Vec<LocalSession> = codex_thread_rollouts(root, thread)
+        .map_err(session_unavailable)?
         .into_iter()
         .filter_map(read_session_meta)
         .collect::<Result<_, _>>()?;
@@ -705,5 +706,43 @@ mod tests {
 
         // restore permissions so tempdir cleanup succeeds cleanly
         let _ = std::fs::set_permissions(&unrelated_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    #[test]
+    fn unreadable_codex_day_directory_returns_retryable_unavailable_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let sessions_root = home.join(".codex/sessions");
+        let day = sessions_root.join("2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+
+        let target = ThreadId(Uuid::now_v7());
+        let path = day.join(format!("rollout-2026-11-29T10-00-00-{target}.jsonl"));
+        let meta = json!({
+            "type": "session_meta",
+            "payload": { "id": target.to_string(), "cwd": "/work/retryable" }
+        });
+        std::fs::write(&path, format!("{meta}\n")).unwrap();
+
+        // skip permission check only if running as root where chmod 000 stays readable
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        std::fs::set_permissions(&day, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap_err();
+        assert!(
+            matches!(err, crate::error::AppError::MessageUnavailable { .. }),
+            "expected retryable MessageUnavailable, got {err:?}"
+        );
+        assert!(err.retryable());
+
+        // restoring directory permissions allows the next lookup to succeed
+        std::fs::set_permissions(&day, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (resolved, cwd) =
+            super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap();
+        assert_eq!(resolved, target);
+        assert_eq!(cwd, PathBuf::from("/work/retryable"));
     }
 }
