@@ -335,6 +335,23 @@ struct PrivateLink {
     dropped: OnceLock<DroppedRelay>,
 }
 
+/// Tracks one in-flight stream handler so [`FleetLink::close`] can let active
+/// requests finish before closing the QUIC endpoint
+struct InFlightGuard(watch::Sender<usize>);
+
+impl InFlightGuard {
+    fn enter(in_flight: &watch::Sender<usize>) -> Self {
+        in_flight.send_modify(|count| *count += 1);
+        Self(in_flight.clone())
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 struct Shared {
     endpoint: Endpoint,
     relays: LinkRelays<PrivateLink>,
@@ -343,6 +360,8 @@ struct Shared {
     // a watch rather than a lock, since the daemon holds no shared lock;
     // grants, revocations, and connection changes write it
     allowed: watch::Sender<HashMap<EndpointId, Allowed>>,
+    /// Active HTTP exchanges currently running on inbound QUIC streams
+    in_flight: watch::Sender<usize>,
 }
 
 impl FleetLink {
@@ -378,6 +397,7 @@ impl FleetLink {
             }),
             enroll,
             allowed: watch::Sender::new(HashMap::new()),
+            in_flight: watch::Sender::new(0),
         }));
         if link.0.relays.private().is_some() {
             let grace = std::env::var(PRIVATE_RELAY_GRACE_ENV)
@@ -699,10 +719,16 @@ impl FleetLink {
         });
     }
 
-    /// Tell connected peers this endpoint is going away, so they reconnect
-    /// as soon as it is back rather than at their idle timeout
+    /// Drain active stream replies and tell connected peers this endpoint is
+    /// going away, so in-flight requests finish and peers reconnect promptly
     pub(super) async fn close(&self) {
-        let _ = tokio::time::timeout(CLOSE_WAIT, self.0.endpoint.close()).await;
+        let deadline = tokio::time::Instant::now() + CLOSE_WAIT;
+        let mut in_flight = self.0.in_flight.subscribe();
+        let _ = tokio::time::timeout_at(deadline, in_flight.wait_for(|count| *count == 0)).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // always leave a brief window to emit the QUIC close frame
+        let close_wait = remaining.max(Duration::from_millis(250));
+        let _ = tokio::time::timeout(close_wait, self.0.endpoint.close()).await;
     }
 
     fn grant_of(&self, endpoint: EndpointId) -> Option<Grant> {
@@ -994,12 +1020,26 @@ async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connec
                 let router = peer_api
                     .get_or_insert_with(|| own_api_router(state, peer))
                     .clone();
-                tokio::spawn(serve_stream(router, send, recv));
+                let guard = InFlightGuard::enter(&link.0.in_flight);
+                tokio::spawn(serve_stream(
+                    router,
+                    send,
+                    recv,
+                    state.shutdown.clone(),
+                    guard,
+                ));
                 continue;
             }
             Some(Grant::PoolMember { .. }) => {
                 let router = routes(super::pools::member_routes(state), state, peer);
-                tokio::spawn(serve_stream(router, send, recv));
+                let guard = InFlightGuard::enter(&link.0.in_flight);
+                tokio::spawn(serve_stream(
+                    router,
+                    send,
+                    recv,
+                    state.shutdown.clone(),
+                    guard,
+                ));
                 continue;
             }
             None => {}
@@ -1007,7 +1047,12 @@ async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connec
 
         // an unknown peer must not hold a stream open by sending a request slowly
         let router = routes(super::pools::enrollment_routes(), state, peer);
-        let _ = tokio::time::timeout(ENROLL_WINDOW, serve_stream(router, send, recv)).await;
+        let guard = InFlightGuard::enter(&link.0.in_flight);
+        let _ = tokio::time::timeout(
+            ENROLL_WINDOW,
+            serve_stream(router, send, recv, state.shutdown.clone(), guard),
+        )
+        .await;
         if link.grant_of(endpoint).is_none() {
             // a close drops answer bytes the peer has not acknowledged, so
             // give it time to read the refusal and close first
@@ -1032,15 +1077,31 @@ fn own_api_router(state: &AppState, peer: LinkPeer) -> Router {
     super::web::router(state.clone(), bind).layer(Extension(peer))
 }
 
-async fn serve_stream(router: Router, send: SendStream, recv: RecvStream) {
+async fn serve_stream(
+    router: Router,
+    send: SendStream,
+    recv: RecvStream,
+    mut shutdown: watch::Receiver<bool>,
+    _guard: InFlightGuard,
+) {
     let io = TokioIo::new(tokio::io::join(recv, send));
     let service = TowerToHyperService::new(router);
     // a forwarded client may finish its side once the request is sent, and
     // still waits for the answer
-    let served = http1::Builder::new()
+    let conn = http1::Builder::new()
         .half_close(true)
-        .serve_connection(io, service)
-        .await;
+        .serve_connection(io, service);
+    tokio::pin!(conn);
+    let wait_shutdown = async { shutdown.wait_for(|requested| *requested).await.is_ok() };
+    let served = tokio::select! {
+        result = &mut conn => result,
+        shutting_down = wait_shutdown => {
+            if shutting_down {
+                conn.as_mut().graceful_shutdown();
+            }
+            conn.await
+        }
+    };
     if let Err(error) = served {
         debug!("fleet link stream: {error}");
     }
@@ -1312,5 +1373,114 @@ mod tests {
         link.close().await;
         supervisor.stop(None);
         sup_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_drains_in_flight_stream_response_on_shutdown() {
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use axum::Router;
+        use axum::routing::get;
+        use tempfile::tempdir;
+        use tokio::sync::{Notify, watch};
+
+        use super::{FleetLink, InFlightGuard, serve_stream};
+        use crate::config::IrohConfig;
+        use crate::fleet::iroh::{FLEET_ALPN, LinkRelays};
+        use crate::home::Home;
+
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        let config = IrohConfig {
+            port: 0,
+            relays: LinkRelays::Disabled,
+            peers: std::collections::BTreeSet::new(),
+        };
+        let link = FleetLink::start(&home, &config, false).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let router = Router::new().route(
+            "/slow",
+            get({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move || {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        "drained-ok"
+                    }
+                }
+            }),
+        );
+
+        let bound_port = link.0.endpoint.bound_sockets()[0].port();
+        let server_addr = iroh::EndpointAddr::from_parts(
+            link.id(),
+            [iroh::TransportAddr::Ip(SocketAddr::from((
+                [127, 0, 0, 1],
+                bound_port,
+            )))],
+        );
+
+        let server_link = link.clone();
+        let accept = tokio::spawn(async move {
+            let incoming = server_link.0.endpoint.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (send, recv) = conn.accept_bi().await.unwrap();
+            let guard = InFlightGuard::enter(&server_link.0.in_flight);
+            tokio::spawn(serve_stream(router, send, recv, shutdown_rx, guard));
+            conn
+        });
+
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let conn = client.connect(server_addr, FLEET_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+
+        // wait until the request is actively running inside the handler
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+
+        // signal shutdown and begin closing the link while the request is in flight
+        let _ = shutdown_tx.send(true);
+        let close_link = link.clone();
+        let closing = tokio::spawn(async move { close_link.close().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !closing.is_finished(),
+            "link.close() returned before in-flight handler finished"
+        );
+
+        // release the handler and verify the client receives the full response
+        release.notify_one();
+        let raw = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(64 * 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = String::from_utf8_lossy(&raw);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(answer.ends_with("drained-ok"), "{answer}");
+
+        tokio::time::timeout(Duration::from_secs(2), closing)
+            .await
+            .unwrap()
+            .unwrap();
+        client.close().await;
+        let _ = accept.await;
     }
 }

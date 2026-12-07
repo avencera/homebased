@@ -528,7 +528,10 @@ async fn watch_claude_sessions(
                     if state.generation != generation {
                         generation = state.generation;
                         if let Some(baseline) = state.baseline {
-                            last = baseline;
+                            // keep only entries identical in both views so neither an earlier
+                            // waiting task's new session nor the new task's concurrent session
+                            // can be hidden on the next poll
+                            last.retain(|name, modified| baseline.get(name) == Some(modified));
                         }
                     }
                 }
@@ -1135,10 +1138,10 @@ impl OriginAttempt {
                 AttemptOutcome::Settle(DeliveryOutcome::Retryable(reason)),
                 None,
             )),
-            Some(PendingRetry::Blocked(reason)) => Ok((
-                AttemptOutcome::WakeFailed(reason),
-                claude_sessions.map(|_| None),
-            )),
+            Some(PendingRetry::Blocked(reason)) => {
+                // a pending T3 send retries only through T3, never `~/.claude/sessions`
+                Ok((AttemptOutcome::WakeFailed(reason), None))
+            }
             None => attempt.route(callback, claude_sessions).await,
         }
     }
@@ -1495,9 +1498,25 @@ mod tests {
         .await
         .unwrap();
 
+        // a second task marking waiting with a newer snapshot must not hide
+        // a session restart that already happened for an earlier waiting task
+        let before_merge = retries.load(Ordering::SeqCst);
+        fs::write(sessions.join("session-for-a.json"), "{}").unwrap();
+        let task_c = TaskId::new();
+        let newer_baseline = registry_snapshot(&sessions);
+        control.mark_waiting(task_c, Some(newer_baseline));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while retries.load(Ordering::SeqCst) <= before_merge {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
         // once all Claude tasks drain, the watcher parks again and stops polling
         control.clear(task_a);
         control.clear(task_b);
+        control.clear(task_c);
         tokio::time::sleep(Duration::from_millis(60)).await;
         let drained = retries.load(Ordering::SeqCst);
         fs::write(sessions.join("after-drain.json"), "{}").unwrap();

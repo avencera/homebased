@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use ractor::ActorRef;
+use tokio::time::{Instant as TokioInstant, Interval, MissedTickBehavior};
 use tracing::{info, warn};
 
 use super::actors::store::StoreChanges;
@@ -77,16 +78,17 @@ async fn run_with_observer(
     let changes = StoreChanges::subscribe(&store).await;
     let mut watcher = Watcher::new(store, home, machine, config);
     let interval = watcher.config.defaults.interval;
-    let mut active = false;
+    let mut active_ticks: Option<Interval> = None;
     loop {
-        if active {
-            // sample on the configured cadence while GPU runs execute rather
-            // than waking immediately on this loop's own GpuIdleCommit writes
-            tokio::time::sleep(interval).await;
+        if let Some(ticks) = &mut active_ticks {
+            // keep fixed-rate sampling while GPU runs execute so probe and
+            // store latency does not stretch gaps past the bucket width
+            ticks.tick().await;
         } else {
             changes.changed_or(None).await;
         }
-        active = match watcher.tick().await {
+        let started = TokioInstant::now();
+        let active = match watcher.tick().await {
             Ok(active) => {
                 on_tick(active);
                 active
@@ -96,6 +98,15 @@ async fn run_with_observer(
                 true
             }
         };
+        if active {
+            active_ticks.get_or_insert_with(|| {
+                let mut ticks = tokio::time::interval_at(started + interval, interval);
+                ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                ticks
+            });
+        } else {
+            active_ticks = None;
+        }
     }
 }
 

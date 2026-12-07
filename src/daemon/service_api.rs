@@ -18,7 +18,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::Instant;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 use super::actors::store::StoreChanges;
@@ -374,19 +374,36 @@ pub(super) async fn run(state: AppState) {
 
 async fn run_with_observer(state: AppState, mut on_pass: impl FnMut(bool)) {
     let changes = StoreChanges::subscribe(&state.store).await;
-    let mut next_check: Option<Instant> = None;
+    let mut active_ticks: Option<Interval> = None;
     loop {
-        changes.changed_or(next_check).await;
-        next_check = match liveness_pass(&state).await {
+        if let Some(ticks) = &mut active_ticks {
+            // while live services exist, cap liveness scans to the 2s cadence
+            // so unrelated store writes do not trigger extra lock checks
+            ticks.tick().await;
+        } else {
+            changes.changed_or(None).await;
+        }
+        let started = Instant::now();
+        let has_live = match liveness_pass(&state).await {
             Ok(has_live) => {
                 on_pass(has_live);
-                has_live.then(|| Instant::now() + LIVENESS_INTERVAL)
+                has_live
             }
             Err(error) => {
                 warn!("service liveness check: {error}");
-                Some(Instant::now() + LIVENESS_INTERVAL)
+                true
             }
         };
+        if has_live {
+            active_ticks.get_or_insert_with(|| {
+                let mut ticks =
+                    tokio::time::interval_at(started + LIVENESS_INTERVAL, LIVENESS_INTERVAL);
+                ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                ticks
+            });
+        } else {
+            active_ticks = None;
+        }
     }
 }
 
@@ -643,8 +660,8 @@ mod tests {
         .await
         .unwrap();
 
-        // with no held worker lock, the woken pass ends the service as Lost well under 2s
-        tokio::time::timeout(Duration::from_secs(1), async {
+        // with no held worker lock, the woken liveness loop ends the service as Lost
+        tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let record = call(&store, |reply| StoreMsg::GetService { id, reply })
                     .await
@@ -659,8 +676,86 @@ mod tests {
         .await
         .unwrap();
 
-        // once no live services remain, the loop settles back to idle
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // while a live service holds its lock, unrelated store writes must not
+        // accelerate liveness scans past the 2s cadence
+        let live_id = ServiceId::new();
+        let live_paths = home.service_paths(live_id);
+        std::fs::create_dir_all(&live_paths.dir).unwrap();
+        let _live_lock = crate::home::flock_exclusive(
+            &live_paths.runner_lock,
+            crate::home::LockMode::NonBlocking,
+        )
+        .unwrap();
+        let live_service = Service {
+            id: live_id,
+            name: "steady".into(),
+            cwd: dir.path().to_path_buf(),
+            command: vec!["sleep".into(), "60".into()],
+            readiness: Readiness::Spawned,
+            ready_timeout: Duration::from_secs(5),
+            created_at: Utc::now(),
+            kind: ServiceKind::Owned(Owned {
+                owner: ThreadId::DETACHED,
+                owner_t3: None,
+                callback: CallbackContext {
+                    env: TaskEnv {
+                        path: "/bin".into(),
+                        home: dir.path().display().to_string(),
+                    },
+                    cwd: dir.path().to_path_buf(),
+                    codex: CallbackExecutable::Unavailable {
+                        reason: "unused".into(),
+                    },
+                },
+                max: Duration::from_secs(60),
+            }),
+        };
+        call(&store, |reply| StoreMsg::InsertService {
+            service: Box::new(live_service),
+            reply,
+        })
+        .await
+        .unwrap();
+        call(&store, |reply| StoreMsg::SetServiceWorker {
+            id: live_id,
+            pid: 999_998,
+            reply,
+        })
+        .await
+        .unwrap();
+        // wait until the active tick loop has observed the live service
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let before_writes = passes.load(Ordering::SeqCst);
+        for _ in 0..10 {
+            call(&store, |reply| StoreMsg::SetServiceWorker {
+                id: live_id,
+                pid: 999_998,
+                reply,
+            })
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            passes.load(Ordering::SeqCst) - before_writes <= 1,
+            "unrelated store writes accelerated liveness scans"
+        );
+
+        // end the live service and verify the loop returns to idle sleep
+        call(&store, |reply| StoreMsg::EndService {
+            id: live_id,
+            ending: crate::service::Ending {
+                end: ServiceEnd::Stopped,
+                exit: None,
+                detail: None,
+                at: Utc::now(),
+            },
+            reply,
+        })
+        .await
+        .unwrap();
+        // allow the next 2s tick to observe zero live services and drop the interval
+        tokio::time::sleep(Duration::from_millis(2400)).await;
         let settled = passes.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(2300)).await;
         assert_eq!(passes.load(Ordering::SeqCst), settled);
