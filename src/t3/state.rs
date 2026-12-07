@@ -263,8 +263,10 @@ impl T3State {
     fn refresh(&self, open: &mut Open) -> rusqlite::Result<Arc<T3Snapshot>> {
         let db = &open.reader.db;
         let version = data_version(db)?;
+        // a T3 that went quiet after refreshes in place still gets its full read
         if let Some(built) = &mut open.built
             && built.data_version == version
+            && !built.rebuild_due(self.full_rebuild)
         {
             built.checked_at = Instant::now();
             return Ok(Arc::clone(&built.snapshot));
@@ -283,6 +285,7 @@ impl T3State {
                 data_version: version,
                 checked_at: Instant::now(),
                 full_at: Instant::now(),
+                patched: false,
             })
         };
         let result = match open.built.take() {
@@ -302,6 +305,7 @@ impl T3State {
                         built.marks.threads = Some(stamps);
                         built.data_version = version;
                         built.checked_at = Instant::now();
+                        built.patched = true;
                         built
                     }),
                     None => full(&mut session),
@@ -438,6 +442,16 @@ struct Built {
     data_version: i64,
     checked_at: Instant,
     full_at: Instant,
+    /// Whether a refresh in place ran since the full read at `full_at`, which
+    /// can leave rows that only a full read drops
+    patched: bool,
+}
+
+impl Built {
+    /// Whether a full read is due to drop what refreshes in place left
+    fn rebuild_due(&self, full_rebuild: Duration) -> bool {
+        self.patched && self.full_at.elapsed() >= full_rebuild
+    }
 }
 
 /// What a refresh compares to find the rows that moved
@@ -503,6 +517,15 @@ impl<'a> Session<'a> {
 // threads that moved since the last read; the covering index on
 // `(project_id, updated_at)` serves it without reading a row
 const THREAD_MARKS_SQL: &str = "SELECT rowid, updated_at FROM orchestration_v2_projection_threads";
+// T3 unsettles a thread without moving its `updated_at`, so the settled state
+// of every listed thread is compared too, through the expression index T3
+// keeps for its sidebar
+const SETTLED_SQL: &str = "
+    SELECT thread_id,
+           COALESCE(CASE WHEN json_valid(payload_json)
+                        THEN json_extract(payload_json, '$.settledOverride') END = 'settled', 0)
+    FROM orchestration_v2_projection_threads
+    WHERE deleted_at IS NULL AND archived_at IS NULL";
 const HAS_THREAD_UPDATED_SQL: &str = "
     SELECT 1 FROM pragma_table_info('orchestration_v2_projection_threads')
     WHERE name = 'updated_at'";
@@ -875,6 +898,16 @@ fn update(
         }
         seen.insert(rowid);
     }
+    for (id, settled) in session.rows(SETTLED_SQL, [], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    })? {
+        if let Some(thread) = tables.threads.get(&id)
+            && thread.settled != settled
+            && !moved.contains(&thread.rowid)
+        {
+            moved.push(thread.rowid);
+        }
+    }
     // a hard delete leaves no row to move
     let gone: Vec<i64> = stamps
         .keys()
@@ -1003,9 +1036,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Freshness, LEGACY_SQL, NEW_PROVIDERS_SQL, RUNNING_SQL, SUBAGENT_SQL, SUBAGENTS_SQL,
-        Session, T3State, T3View, THREAD_MARKS_SQL, THREAD_PROVIDERS_SQL, THREAD_SQL,
-        THREAD_SUBAGENTS_SQL, load, view,
+        Freshness, LEGACY_SQL, NEW_PROVIDERS_SQL, RUNNING_SQL, SETTLED_SQL, SUBAGENT_SQL,
+        SUBAGENTS_SQL, Session, T3State, T3View, THREAD_MARKS_SQL, THREAD_PROVIDERS_SQL,
+        THREAD_SQL, THREAD_SUBAGENTS_SQL, load, view,
     };
     use crate::t3::hold::LEFTOVER_SQL;
     use crate::t3::snapshot::{T3Snapshot, Tables};
@@ -1173,6 +1206,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unsettle_that_keeps_the_thread_time_is_read() {
+        let home = TempDir::new().unwrap();
+        let userdata = userdata(&home);
+        let fixture = V2State::create(&state_path(&userdata))
+            .thread(PARENT, "Parent", false)
+            .thread(CHILD, "Child", false);
+        fixture.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET payload_json = json_set(payload_json, '$.settledOverride', 'settled'),
+                 updated_at = '2026-10-02T20:00:00.000Z'
+             WHERE thread_id = ?1",
+            [PARENT],
+        );
+        let state = T3State::install_with(&userdata, Duration::ZERO, Duration::from_secs(3600));
+        assert!(
+            ready(state.view(Freshness::Latest))
+                .thread(PARENT)
+                .unwrap()
+                .settled
+        );
+
+        // as T3's `thread.unsettle`, which writes the thread with its old time
+        fixture.execute("DROP TRIGGER thread_touched", []);
+        fixture.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET payload_json = json_set(payload_json, '$.settledOverride', 'active')
+             WHERE thread_id = ?1",
+            [PARENT],
+        );
+        let snapshot = assert_matches_full_read(&state, &userdata);
+        assert!(!snapshot.thread(PARENT).unwrap().settled);
+    }
+
+    #[test]
     fn a_state_nobody_wrote_to_runs_no_statement() {
         let home = TempDir::new().unwrap();
         let userdata = userdata(&home);
@@ -1213,6 +1280,34 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &ready(state.view(Freshness::Recent))));
         let latest = ready(state.view(Freshness::Latest));
         assert_eq!(latest.thread(PARENT).unwrap().title, "Renamed");
+    }
+
+    #[test]
+    fn a_quiet_state_patched_in_place_is_read_in_full_once_due() {
+        let home = TempDir::new().unwrap();
+        let userdata = userdata(&home);
+        let fixture = V2State::create(&state_path(&userdata)).thread(PARENT, "Parent", false);
+        let state = T3State::install_with(&userdata, Duration::ZERO, Duration::from_millis(200));
+        ready(state.view(Freshness::Latest));
+        std::thread::sleep(Duration::from_millis(250));
+        // nothing patched in place, so a quiet state past the deadline reads nothing
+        let before = state.statements();
+        ready(state.view(Freshness::Latest));
+        assert_eq!(state.statements(), before);
+
+        let fixture = fixture.thread(CHILD, "Child", false);
+        // the commit past the deadline reads in full, which patches nothing
+        ready(state.view(Freshness::Latest));
+        let fixture = fixture.thread(OTHER, "Other", false);
+        ready(state.view(Freshness::Latest));
+        std::thread::sleep(Duration::from_millis(250));
+        let before = state.statements();
+        assert!(ready(state.view(Freshness::Latest)).thread(OTHER).is_some());
+        assert!(state.statements() > before, "no full read once due");
+        let before = state.statements();
+        ready(state.view(Freshness::Latest));
+        assert_eq!(state.statements(), before, "a full read was due again");
+        drop(fixture);
     }
 
     #[test]
@@ -1405,6 +1500,10 @@ mod tests {
                 "SEARCH m USING INDEX orchestration_v2_projection_messages_latest_user_idx (thread_id=?)",
             ),
             (LEGACY_SQL, "SCAN r"),
+            (
+                SETTLED_SQL,
+                "SCAN orchestration_v2_projection_threads USING INDEX orchestration_v2_projection_threads_active_shell_idx",
+            ),
         ] {
             let steps = plan(sql);
             assert!(steps.contains(wanted), "{wanted}\n---\n{steps}");

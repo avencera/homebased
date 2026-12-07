@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use chrono::{DateTime, Utc};
 
 use crate::callback::destination::claude_session_ids;
+use crate::callback::session_files::Missing;
 use crate::callback::stale_context::{CodexRollouts, ContextUse, Resumption};
 use crate::child_thread::{Lineage, LinkView, OpenWork};
 use crate::domain::ThreadId;
@@ -208,8 +209,14 @@ impl LocalIndex {
                             add(Found::T3(index));
                         }
                     }
+                    // a lookup by id probes again, as the session may have
+                    // written its transcript since a scan last looked
                     if !owned {
-                        if ContextUse::claude_transcript_exists(self.home(), session) {
+                        if ContextUse::claude_transcript_exists(
+                            self.home(),
+                            session,
+                            Missing::Probe,
+                        ) {
                             add(Found::Session(ProviderThread::Claude(session)));
                         } else if self.rollouts().ids().any(|id| id == session) {
                             add(Found::Session(ProviderThread::Codex(session)));
@@ -540,7 +547,12 @@ impl LocalIndex {
             worker.is_some_and(|worker| worker.running)
                 || match session {
                     ProviderThread::Claude(id) => {
-                        usage.is_some() || ContextUse::claude_transcript_exists(self.home(), id)
+                        usage.is_some()
+                            || ContextUse::claude_transcript_exists(
+                                self.home(),
+                                id,
+                                Missing::Recent,
+                            )
                     }
                     ProviderThread::Codex(id) => {
                         usage.is_some() || self.rollouts().ids().any(|known| known == id)

@@ -212,9 +212,13 @@ impl ContextUse {
     }
 
     /// Whether the Claude session `thread` has a transcript under `home`, with
-    /// or without a request
-    pub(crate) fn claude_transcript_exists(home: &Path, thread: ThreadId) -> bool {
-        claude_transcript(&home.join(".claude/projects"), thread, Missing::Recent).is_some()
+    /// or without a request, as sure of a missing one as `missing` asks
+    pub(crate) fn claude_transcript_exists(
+        home: &Path,
+        thread: ThreadId,
+        missing: Missing,
+    ) -> bool {
+        claude_transcript(&home.join(".claude/projects"), thread, missing).is_some()
     }
 
     /// Read the Claude session `thread` from its transcript under `home`

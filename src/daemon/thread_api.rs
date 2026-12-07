@@ -1279,7 +1279,9 @@ pub(in crate::daemon) async fn caller_wake_owed(
         return false;
     };
     run_blocking(move || {
-        let index = LocalIndex::load(sources, Utc::now(), Freshness::Recent)?;
+        // whether a watch event is suppressed rests on this, so it reads
+        // T3's latest commit
+        let index = LocalIndex::load(sources, Utc::now(), Freshness::Latest)?;
         let t3 = caller_t3.or_else(|| {
             index.caller_t3(&Caller {
                 t3_thread: None,
