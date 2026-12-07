@@ -425,14 +425,11 @@ pub enum AppError {
         machine: String,
     },
     /// An address answered for another installation than the request named
-    #[error(
-        "machine identity mismatch: expected {expected}, found {}",
-        found.map_or_else(|| "no machine".to_string(), |id| id.to_string())
-    )]
+    #[error("machine identity mismatch: expected {expected}")]
     MachineIdentityMismatch {
         /// Destination machine UUID the request carried
         expected: MachineId,
-        /// Machine UUID that answered, when known
+        /// Machine UUID that answered, when known; never echoed in wire errors
         found: Option<MachineId>,
     },
     /// Distinct live daemons claim one machine UUID
@@ -1406,8 +1403,9 @@ impl AppError {
             Self::Internal { message } => json!({ "message": message }),
             Self::ConfigInvalid { path, .. } => json!({ "path": path }),
             Self::MachineNotFound { machine } => json!({ "machine": machine }),
-            Self::MachineIdentityMismatch { expected, found } => {
-                json!({ "expected": expected, "found": found })
+            Self::MachineIdentityMismatch { expected, .. } => {
+                // never echo the local machine UUID to an unauthenticated caller
+                json!({ "expected": expected })
             }
             Self::DuplicateMachineIdentity { machine } => json!({ "machine": machine }),
             Self::DuplicateMachineName { name, machines } => {
@@ -1493,5 +1491,30 @@ impl From<serde_json::Error> for AppError {
         Self::Internal {
             message: err.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppError;
+    use crate::machine::MachineId;
+
+    #[test]
+    fn machine_identity_mismatch_never_echoes_found_uuid() {
+        let expected = MachineId::new();
+        let found = MachineId::new();
+        let err = AppError::MachineIdentityMismatch {
+            expected,
+            found: Some(found),
+        };
+        let wire = err.to_json();
+        let text = wire.to_string();
+        assert!(text.contains(&expected.to_string()), "{wire}");
+        assert!(
+            !text.contains(&found.to_string()),
+            "local machine UUID must not leak in wire error: {wire}"
+        );
+        assert!(wire["error"]["input"].get("found").is_none(), "{wire}");
+        assert_eq!(wire["error"]["input"]["expected"], expected.to_string());
     }
 }

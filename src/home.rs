@@ -222,14 +222,34 @@ impl Home {
 /// memory or into a JSON body.
 pub const MAX_TAIL_LINES: usize = 5000;
 
+/// Maximum bytes read per cursor-paged log chunk, keeping daemon and CLI memory
+/// O(chunk_size) and ensuring every JSON-escaped chunk fits comfortably within
+/// cluster HTTP body limits.
+pub const MAX_LOG_CHUNK_BYTES: usize = 128 * 1024;
+
 /// Text of `output.log`, whole or tailed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputTail {
     /// Log text. Tailed text is the kept lines joined with `\n` and carries no
     /// trailing newline.
     pub text: String,
-    /// Whether earlier lines or bytes were dropped
+    /// Whether earlier or later lines or bytes were dropped
     pub truncated: bool,
+}
+
+/// One bounded byte-range slice of `output.log` for cursor-paged reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputChunk {
+    /// Decoded text for this byte range (invalid UTF-8 replaced).
+    pub text: String,
+    /// Starting byte offset of this chunk.
+    pub offset: u64,
+    /// Byte offset to pass for the next chunk.
+    pub next_offset: u64,
+    /// Total file size in bytes observed during this read.
+    pub total_bytes: u64,
+    /// Whether additional bytes exist at or after `next_offset`.
+    pub has_more: bool,
 }
 
 /// Files inside `tasks/<id>/`.
@@ -348,20 +368,32 @@ impl TaskPaths {
         Ok(())
     }
 
-    /// Read `output.log`, keeping only the last `tail` lines when asked.
-    /// `tail` is capped at [`MAX_TAIL_LINES`] and reads at most [`MAX_TAIL_BYTES`]. `Ok(None)` means the file does
-    /// not exist: either the child has written nothing yet, or the task id has
-    /// no directory.
+    /// Read `output.log`, keeping only the last `tail` lines when asked, or a
+    /// bounded prefix up to [`MAX_TAIL_BYTES`] when `tail` is `None`. `tail` is
+    /// capped at [`MAX_TAIL_LINES`] and reads at most [`MAX_TAIL_BYTES`].
+    /// `Ok(None)` means the file does not exist: either the child has written
+    /// nothing yet, or the task id has no directory.
     ///
     /// Child output is arbitrary bytes, so invalid UTF-8 is replaced rather
     /// than rejected.
     pub fn read_output(&self, tail: Option<usize>) -> Result<Option<OutputTail>, AppError> {
         read_output_file(&self.output, tail)
     }
+
+    /// Read one bounded byte-range chunk of `output.log` starting at `offset`.
+    /// `max_bytes` is capped at [`MAX_LOG_CHUNK_BYTES`]. Returns `Ok(None)`
+    /// when the file does not exist.
+    pub fn read_output_chunk(
+        &self,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Option<OutputChunk>, AppError> {
+        read_output_chunk_file(&self.output, offset, max_bytes)
+    }
 }
 
-/// Read a child's output log, whole or its last `tail` lines; `Ok(None)`
-/// when the file does not exist
+/// Read a child's output log, bounded prefix or its last `tail` lines;
+/// `Ok(None)` when the file does not exist
 fn read_output_file(path: &Path, tail: Option<usize>) -> Result<Option<OutputTail>, AppError> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -369,14 +401,94 @@ fn read_output_file(path: &Path, tail: Option<usize>) -> Result<Option<OutputTai
         Err(err) => return Err(err.into()),
     };
     let Some(tail) = tail else {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let chunk = read_chunk_unclamped(&mut file, 0, MAX_TAIL_BYTES)?;
         return Ok(Some(OutputTail {
-            text: String::from_utf8_lossy(&bytes).into_owned(),
-            truncated: false,
+            text: chunk.text,
+            truncated: chunk.has_more,
         }));
     };
     Ok(Some(read_tail(&mut file, tail.min(MAX_TAIL_LINES))?))
+}
+
+fn read_output_chunk_file(
+    path: &Path,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<Option<OutputChunk>, AppError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let limit = max_bytes.min(MAX_LOG_CHUNK_BYTES);
+    Ok(Some(read_chunk_unclamped(&mut file, offset, limit)?))
+}
+
+fn read_chunk_unclamped(
+    file: &mut File,
+    offset: u64,
+    limit: usize,
+) -> std::io::Result<OutputChunk> {
+    let metadata_len = file.metadata()?.len();
+    if limit == 0 {
+        return Ok(OutputChunk {
+            text: String::new(),
+            offset,
+            next_offset: offset,
+            total_bytes: metadata_len,
+            has_more: offset < metadata_len,
+        });
+    }
+    if offset >= metadata_len {
+        return Ok(OutputChunk {
+            text: String::new(),
+            offset,
+            next_offset: offset,
+            total_bytes: metadata_len,
+            has_more: false,
+        });
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    // probe one byte past `limit` so `has_more` stays accurate even while the log grows
+    let probe_limit = limit.saturating_add(1);
+    let mut bytes = Vec::with_capacity(probe_limit.min(8192));
+    file.take(probe_limit as u64).read_to_end(&mut bytes)?;
+    let has_more = bytes.len() > limit;
+    if has_more {
+        bytes.truncate(limit);
+        trim_incomplete_utf8_suffix(&mut bytes);
+    }
+    let next_offset = offset.saturating_add(bytes.len() as u64);
+    let total_bytes = metadata_len.max(next_offset);
+    Ok(OutputChunk {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        offset,
+        next_offset,
+        total_bytes,
+        has_more,
+    })
+}
+
+/// Hold back a trailing partial multi-byte UTF-8 sequence so consecutive chunks
+/// do not split a valid character into replacement characters
+fn trim_incomplete_utf8_suffix(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    if len == 0 {
+        return;
+    }
+    let start = len.saturating_sub(3);
+    let Some(lead_idx) = (start..len).rev().find(|&idx| (buf[idx] & 0xc0) != 0x80) else {
+        return;
+    };
+    if lead_idx == 0 {
+        // never trim the entire buffer so callers always make forward progress
+        return;
+    }
+    if let Err(err) = std::str::from_utf8(&buf[lead_idx..])
+        && err.error_len().is_none()
+    {
+        buf.truncate(lead_idx);
+    }
 }
 
 /// Maximum bytes read for a tail, including a log with no line breaks
@@ -485,6 +597,41 @@ mod tests {
         let empty = paths.read_output(Some(0)).unwrap().unwrap();
         assert!(empty.text.is_empty());
         assert!(empty.truncated);
+
+        // omitting tail is also bounded so huge logs cannot OOM the daemon
+        let bounded = paths.read_output(None).unwrap().unwrap();
+        assert_eq!(bounded.text.len(), super::MAX_TAIL_BYTES);
+        assert!(bounded.truncated);
+    }
+
+    #[test]
+    fn chunked_log_reads_preserve_utf8_boundaries_and_page_to_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = super::Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        let paths = home.task_paths(crate::domain::TaskId::new());
+        std::fs::create_dir_all(&paths.dir).unwrap();
+
+        // place a 4-byte emoji right across a 10-byte chunk boundary
+        let content = "12345678🦀trailing-data\n";
+        std::fs::write(&paths.output, content).unwrap();
+
+        let mut reassembled = String::new();
+        let mut offset = 0_u64;
+        let mut pages = 0;
+        loop {
+            let chunk = paths.read_output_chunk(offset, 10).unwrap().unwrap();
+            assert!(!chunk.text.contains('\u{FFFD}'), "{chunk:?}");
+            reassembled.push_str(&chunk.text);
+            pages += 1;
+            if !chunk.has_more {
+                assert_eq!(chunk.next_offset, content.len() as u64);
+                break;
+            }
+            assert!(chunk.next_offset > offset, "{chunk:?}");
+            offset = chunk.next_offset;
+        }
+        assert!(pages >= 3, "expected multiple pages, got {pages}");
+        assert_eq!(reassembled, content);
     }
 
     #[test]

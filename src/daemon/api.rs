@@ -17,10 +17,11 @@ use crate::cancellation::{CancellationOwner, CancellationRoute};
 use crate::daemon::actors::memory::MemoryMsg;
 use crate::daemon::actors::{StoreMsg, SupervisorMsg, call};
 use crate::daemon::api::views::{
-    ContainerDetail, DependencyView, LogTail, StatusBody, TaskDetail, TaskFollowupSource, TaskList,
+    ContainerDetail, DependencyView, StatusBody, TaskDetail, TaskFollowupSource, TaskList,
     TaskSummary,
 };
 use crate::daemon::cancel_delivery::CancelResponse;
+use crate::daemon::web::{Caller, ControlCaller, SocketCaller};
 use crate::daemon::{AppState, web};
 use crate::dependency::Dependencies;
 use crate::domain::{
@@ -63,7 +64,11 @@ pub fn read_routes() -> Router<AppState> {
         .route("/v1/tasks", get(list))
         .route("/v1/tasks/{id}", get(show))
         .route("/v1/tasks/{id}/log", get(log))
-        .route("/v1/files/resolve", post(files_resolve))
+        .merge(
+            Router::new()
+                .route("/v1/files/resolve", post(files_resolve))
+                .route_layer(axum::middleware::from_fn(web::browser_write_guard)),
+        )
         .route("/v1/files/origin", get(files_origin))
         .route("/v1/files/{token}", get(files_list))
 }
@@ -106,10 +111,12 @@ pub fn socket_router(state: AppState) -> Router {
         .merge(crate::daemon::pools::socket_routes())
         .merge(crate::daemon::bundles::socket_routes())
         .merge(crate::daemon::retention::routes())
+        .layer(axum::Extension(Caller::LocalSocket))
         .with_state(state)
 }
 
 async fn followup_source(
+    _caller: SocketCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
 ) -> Result<Json<TaskFollowupSource>, AppError> {
@@ -316,9 +323,15 @@ where
     }
 }
 
-/// Read a request body as JSON; a body that is unreadable or not JSON is an
-/// `invalid_spec` at the root, like any other refused field
+/// Read a request body as JSON; non-JSON content types are refused so CORS
+/// `text/plain` simple POSTs cannot slip past custom extractors, and an
+/// unreadable or malformed body is an `invalid_spec` at the root
 pub(super) async fn json_body<S: Send + Sync>(req: Request, state: &S) -> Result<Value, AppError> {
+    if !web::is_json_content_type(req.headers()) {
+        return Err(AppError::Usage {
+            message: "expected Content-Type: application/json".into(),
+        });
+    }
     let bytes = bytes::Bytes::from_request(req, state)
         .await
         .map_err(|err| AppError::InvalidSpec {
@@ -381,6 +394,7 @@ struct SubmitResponse {
 }
 
 async fn submit(
+    _caller: SocketCaller,
     State(state): State<AppState>,
     SpecBody(body): SpecBody,
 ) -> Result<(StatusCode, Json<SubmitResponse>), AppError> {
@@ -414,6 +428,7 @@ pub(super) struct DryRunResponse {
 }
 
 async fn dry_run(
+    _caller: SocketCaller,
     State(state): State<AppState>,
     SpecBody(body): SpecBody,
 ) -> Result<Json<DryRunResponse>, AppError> {
@@ -671,10 +686,86 @@ pub(super) async fn local_detail(state: &AppState, id: TaskId) -> Result<TaskDet
     })
 }
 
+/// How a caller reads a task's output log
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LogReadMode {
+    /// Bounded prefix up to [`crate::home::MAX_TAIL_BYTES`]
+    BoundedFull,
+    /// Last `n` lines (capped at [`crate::home::MAX_TAIL_LINES`] and [`crate::home::MAX_TAIL_BYTES`])
+    Tail(usize),
+    /// Bounded byte-offset chunk (capped at [`crate::home::MAX_LOG_CHUNK_BYTES`])
+    Chunk { offset: u64, limit: usize },
+}
+
+impl LogReadMode {
+    /// Parse `tail`, `offset`, and `limit` query parameters into one valid read mode
+    pub(super) fn from_query(
+        tail: Option<usize>,
+        offset: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Self, AppError> {
+        if tail.is_some() && (offset.is_some() || limit.is_some()) {
+            return Err(AppError::Usage {
+                message: "cannot combine `tail` with `offset` or `limit`".into(),
+            });
+        }
+        if let Some(tail) = tail {
+            return Ok(Self::Tail(tail));
+        }
+        if offset.is_some() || limit.is_some() {
+            let limit = match limit {
+                Some(0) => {
+                    return Err(AppError::Usage {
+                        message: "log `limit` must be at least 1 byte".into(),
+                    });
+                }
+                Some(limit) => limit.min(crate::home::MAX_LOG_CHUNK_BYTES),
+                None => crate::home::MAX_LOG_CHUNK_BYTES,
+            };
+            return Ok(Self::Chunk {
+                offset: offset.unwrap_or(0),
+                limit,
+            });
+        }
+        Ok(Self::BoundedFull)
+    }
+
+    /// Query parameters for forwarding this read mode to a peer daemon
+    pub(super) fn query_fragment(&self) -> Option<String> {
+        match *self {
+            Self::BoundedFull => None,
+            Self::Tail(tail) => Some(format!("tail={tail}")),
+            Self::Chunk { offset, limit } => Some(format!("offset={offset}&limit={limit}")),
+        }
+    }
+}
+
+/// Response for `GET /v1/tasks/{id}/log` and `GET /v1/cluster/tasks/{id}/log`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct LogPage {
+    pub api_version: u32,
+    pub id: TaskId,
+    pub log: String,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LogQuery {
     #[serde(default)]
     tail: Option<usize>,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 async fn log(
@@ -682,16 +773,17 @@ async fn log(
     Path(id): Path<TaskId>,
     Query(query): Query<LogQuery>,
 ) -> Result<Json<Value>, AppError> {
-    crate::daemon::inspection::log(&state, id, query.tail)
+    let mode = LogReadMode::from_query(query.tail, query.offset, query.limit)?;
+    crate::daemon::inspection::log(&state, id, mode)
         .await
         .map(Json)
 }
 
-pub(super) async fn local_log(
+pub(super) async fn local_log_page(
     state: &AppState,
     id: TaskId,
-    tail: Option<usize>,
-) -> Result<LogTail, AppError> {
+    mode: LogReadMode,
+) -> Result<LogPage, AppError> {
     if call(&state.store, |reply| StoreMsg::GetTask { id, reply })
         .await?
         .is_none()
@@ -704,29 +796,77 @@ pub(super) async fn local_log(
         return Err(AppError::OutputPruned { id, pruned_at });
     }
     let paths = state.home.task_paths(id);
-    let tail = tokio::task::spawn_blocking(move || paths.read_output(tail))
-        .await
-        .map_err(|error| AppError::Internal {
-            message: format!("read task log join: {error}"),
-        })??;
-    let (log, truncated) = match tail {
-        Some(output) => (output.text, output.truncated),
-        None => {
-            // a pass may have pruned it between the check above and the read
-            if let Some(pruned_at) =
-                call(&state.store, |reply| StoreMsg::OutputPrunedAt { id, reply }).await?
-            {
-                return Err(AppError::OutputPruned { id, pruned_at });
-            }
-            (String::new(), false)
+    match mode {
+        LogReadMode::BoundedFull | LogReadMode::Tail(_) => {
+            let tail = match mode {
+                LogReadMode::Tail(n) => Some(n),
+                _ => None,
+            };
+            let output = tokio::task::spawn_blocking(move || paths.read_output(tail))
+                .await
+                .map_err(|error| AppError::Internal {
+                    message: format!("read task log join: {error}"),
+                })??;
+            let (log, truncated) = match output {
+                Some(output) => (output.text, output.truncated),
+                None => {
+                    // a pass may have pruned it between the check above and the read
+                    if let Some(pruned_at) =
+                        call(&state.store, |reply| StoreMsg::OutputPrunedAt { id, reply }).await?
+                    {
+                        return Err(AppError::OutputPruned { id, pruned_at });
+                    }
+                    (String::new(), false)
+                }
+            };
+            Ok(LogPage {
+                api_version: API_VERSION,
+                id,
+                log,
+                truncated,
+                offset: None,
+                next_offset: None,
+                total_bytes: None,
+                has_more: None,
+            })
         }
-    };
-    Ok(LogTail {
-        api_version: API_VERSION,
-        id,
-        log,
-        truncated,
-    })
+        LogReadMode::Chunk { offset, limit } => {
+            let chunk = tokio::task::spawn_blocking(move || paths.read_output_chunk(offset, limit))
+                .await
+                .map_err(|error| AppError::Internal {
+                    message: format!("read task log join: {error}"),
+                })??;
+            match chunk {
+                Some(chunk) => Ok(LogPage {
+                    api_version: API_VERSION,
+                    id,
+                    log: chunk.text,
+                    truncated: chunk.has_more || chunk.offset > 0,
+                    offset: Some(chunk.offset),
+                    next_offset: Some(chunk.next_offset),
+                    total_bytes: Some(chunk.total_bytes),
+                    has_more: Some(chunk.has_more),
+                }),
+                None => {
+                    if let Some(pruned_at) =
+                        call(&state.store, |reply| StoreMsg::OutputPrunedAt { id, reply }).await?
+                    {
+                        return Err(AppError::OutputPruned { id, pruned_at });
+                    }
+                    Ok(LogPage {
+                        api_version: API_VERSION,
+                        id,
+                        log: String::new(),
+                        truncated: false,
+                        offset: Some(offset),
+                        next_offset: Some(offset),
+                        total_bytes: Some(0),
+                        has_more: Some(false),
+                    })
+                }
+            }
+        }
+    }
 }
 
 async fn files_resolve(Json(body): Json<ResolveBody>) -> Result<Json<ResolvedPath>, AppError> {
@@ -773,6 +913,7 @@ struct PriorityBody {
 ///
 /// The release loop reads the level on its next pass, so nothing needs waking
 async fn set_priority(
+    _caller: SocketCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
     req: Request,
@@ -813,6 +954,7 @@ struct PeakBody {
 /// The memory actor reads claims on each pass, so the room it gives back
 /// reaches waiting work without waking anything
 async fn lower_peak(
+    _caller: SocketCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
     req: Request,
@@ -846,6 +988,7 @@ async fn lower_peak(
 }
 
 async fn cancel(
+    _caller: ControlCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
 ) -> Result<Json<CancelResponse>, AppError> {
@@ -1084,11 +1227,28 @@ mod tests {
         let req = HttpRequest::builder()
             .method("POST")
             .uri("/v1/tasks")
+            .header("content-type", "application/json")
             .body(Body::from("{not json"))
             .unwrap();
         let err = SpecBody::from_request(req, &()).await.err().unwrap();
         assert_eq!(err.code(), "invalid_spec");
         assert_eq!(err.http_status(), http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn non_json_content_type_is_rejected_by_json_body() {
+        for content_type in [None, Some("text/plain"), Some("text/plain; charset=utf-8")] {
+            let mut builder = HttpRequest::builder().method("POST").uri("/v1/tasks");
+            if let Some(ct) = content_type {
+                builder = builder.header("content-type", ct);
+            }
+            let req = builder
+                .body(Body::from(serde_json::to_vec(&valid()).unwrap()))
+                .unwrap();
+            let err = SpecBody::from_request(req, &()).await.err().unwrap();
+            assert_eq!(err.code(), "usage", "{content_type:?}: {err}");
+            assert_eq!(err.http_status(), http::StatusCode::BAD_REQUEST);
+        }
     }
 
     #[tokio::test]
@@ -1141,7 +1301,7 @@ mod tests {
         use tempfile::tempdir;
         use tokio::sync::watch;
 
-        use super::local_log;
+        use super::{LogReadMode, local_log_page};
         use crate::config::MemoryConfig;
         use crate::daemon::actors::memory::MemoryLimits;
         use crate::daemon::actors::{SupervisorActor, SupervisorArgs, SupervisorMsg, call};
@@ -1240,12 +1400,30 @@ mod tests {
             _t3_state: crate::t3::T3State::install(&dir.path().join("t3")),
         };
 
-        let tail = local_log(&state, id, Some(2)).await.unwrap();
+        let tail = local_log_page(&state, id, LogReadMode::Tail(2))
+            .await
+            .unwrap();
         assert_eq!(tail.id, id);
         assert_eq!(tail.log, "line3\nline4");
         assert!(tail.truncated);
 
-        let missing = local_log(&state, TaskId::new(), None).await;
+        let chunk = local_log_page(
+            &state,
+            id,
+            LogReadMode::Chunk {
+                offset: 0,
+                limit: 6,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(chunk.log, "line1\n");
+        assert_eq!(chunk.offset, Some(0));
+        assert_eq!(chunk.next_offset, Some(6));
+        assert_eq!(chunk.has_more, Some(true));
+        assert!(chunk.truncated);
+
+        let missing = local_log_page(&state, TaskId::new(), LogReadMode::BoundedFull).await;
         assert!(matches!(missing, Err(AppError::TaskNotFound { .. })));
 
         supervisor.stop(None);

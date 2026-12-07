@@ -255,6 +255,11 @@ async fn inspection_follows_route_to_executor_outside_peer_snapshot() {
         .await
         .unwrap();
     assert_eq!(response.status.as_u16(), 409);
+    let mismatch_text = String::from_utf8_lossy(&response.body);
+    assert!(
+        !mismatch_text.contains(&origin.machine_id().to_string()),
+        "machine_identity_mismatch must not echo the local machine UUID: {mismatch_text}"
+    );
     let (ok, show) = inspect_cli(&viewer, "show", task);
     assert!(ok, "{show}");
     assert_eq!(show["found_on"], executor.machine_id().to_string());
@@ -357,4 +362,81 @@ async fn dashboard_reads_each_fleet_machine_on_its_own() {
     let (status, missing) = read(format!("/v1/fleet/tasks?machine={stranger}")).await;
     assert_eq!(status, 404, "{missing}");
     assert_eq!(missing["error"]["code"], "machine_not_found", "{missing}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_remote_task_log_streams_and_pages_beyond_default_body_limit() {
+    let viewer = Daemon::start("biglog-viewer", true);
+    let executor = Daemon::start("biglog-executor", true);
+    wait_for_probe(&executor.address()).await;
+    add_peer(&viewer, &executor);
+
+    let task = TaskId::new();
+    seed_inspection_row(&executor, task);
+    let mut big = String::with_capacity(1_600_000);
+    big.push_str("START-MARKER\n");
+    let line = "abcdefghijklmnopqrstuvwxyz0123456789-payload-line\n";
+    while big.len() < 1_500_000 {
+        big.push_str(line);
+    }
+    big.push_str("END-MARKER\n");
+    fs::write(
+        executor
+            .home
+            .join("tasks")
+            .join(task.to_string())
+            .join("output.log"),
+        &big,
+    )
+    .unwrap();
+
+    // human mode streams the full >1.5 MiB log cleanly across bounded chunks
+    let full = viewer
+        .cmd()
+        .args(["task", "log", &task.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let text = String::from_utf8(full.stdout).unwrap();
+    assert_eq!(text.len(), big.len());
+    assert!(text.starts_with("START-MARKER\n"));
+    assert!(text.ends_with("END-MARKER\n"));
+
+    // json mode returns a bounded first page with cursor metadata, and --offset pages forward
+    let (ok, page0) = inspect_cli(&viewer, "log", task);
+    assert!(ok, "{page0}");
+    assert_eq!(page0["has_more"], true, "{page0}");
+    assert_eq!(page0["truncated"], true, "{page0}");
+    assert_eq!(page0["offset"], 0, "{page0}");
+    assert_eq!(page0["total_bytes"], big.len() as u64, "{page0}");
+    let next = page0["next_offset"].as_u64().unwrap();
+    assert!(next > 0 && next < big.len() as u64, "{page0}");
+
+    let page1_out = viewer
+        .cmd()
+        .args([
+            "--json",
+            "task",
+            "log",
+            &task.to_string(),
+            "--offset",
+            &next.to_string(),
+            "--limit",
+            "4096",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        page1_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&page1_out.stderr)
+    );
+    let page1: Value = serde_json::from_slice(&page1_out.stdout).unwrap();
+    assert_eq!(page1["offset"], next, "{page1}");
+    assert_eq!(page1["log"].as_str().unwrap().len(), 4096);
+    assert_eq!(page1["has_more"], true, "{page1}");
 }

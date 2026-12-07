@@ -1,6 +1,6 @@
 //! `homebased task` commands.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -163,8 +163,14 @@ pub enum TaskCommand {
         /// Full task UUID.
         id: TaskId,
         /// Last N lines.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["offset", "limit"])]
         tail: Option<usize>,
+        /// Starting byte offset for bounded paged log reads.
+        #[arg(long)]
+        offset: Option<u64>,
+        /// Maximum bytes to read for one paged log request.
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Token usage of finished Claude workers, which their own sessions do not keep.
     Usage {
@@ -314,7 +320,12 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> Result<ExitCode, AppError> 
         TaskCommand::Schema => schema(ctx),
         TaskCommand::List { status, thread } => list(ctx, status, thread).await,
         TaskCommand::Show { id } => show(ctx, id).await,
-        TaskCommand::Log { id, tail } => log_cmd(ctx, id, tail).await,
+        TaskCommand::Log {
+            id,
+            tail,
+            offset,
+            limit,
+        } => log_cmd(ctx, id, tail, offset, limit).await,
         TaskCommand::Usage { since, thread, by } => usage::usage(ctx, since, thread, by).await,
         TaskCommand::Cancel { id } => cancel(ctx, id).await,
         TaskCommand::Priority { id, level } => set_priority(ctx, id, level).await,
@@ -1132,12 +1143,80 @@ fn print_waiting_events(value: &Value) {
     }
 }
 
-async fn log_cmd(ctx: &Ctx, id: TaskId, tail: Option<usize>) -> Result<ExitCode, AppError> {
-    let path = match tail {
-        Some(tail) => format!("/v1/tasks/{id}/log?tail={tail}"),
-        None => format!("/v1/tasks/{id}/log"),
-    };
-    let value = Client::new(ctx.home.sock_path()).get(&path).await?;
+async fn log_cmd(
+    ctx: &Ctx,
+    id: TaskId,
+    tail: Option<usize>,
+    offset: Option<u64>,
+    limit: Option<usize>,
+) -> Result<ExitCode, AppError> {
+    let client = Client::new(ctx.home.sock_path());
+    if let Some(tail) = tail {
+        let value = client
+            .get(&format!("/v1/tasks/{id}/log?tail={tail}"))
+            .await?;
+        return print_single_log_page(ctx, value);
+    }
+    if offset.is_some() || limit.is_some() {
+        let mut query = format!("/v1/tasks/{id}/log?offset={}", offset.unwrap_or(0));
+        if let Some(limit) = limit {
+            query.push_str(&format!("&limit={limit}"));
+        }
+        let value = client.get(&query).await?;
+        return print_single_log_page(ctx, value);
+    }
+    if ctx.output == super::OutputMode::Json {
+        let value = client
+            .get(&format!(
+                "/v1/tasks/{id}/log?offset=0&limit={}",
+                crate::home::MAX_LOG_CHUNK_BYTES
+            ))
+            .await?;
+        ctx.print_json(value)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    // stream full logs in bounded chunks so both daemon and CLI stay O(chunk_size)
+    let mut cursor = 0_u64;
+    let mut stdout = io::stdout().lock();
+    let mut ends_with_newline = false;
+    loop {
+        let value = client
+            .get(&format!(
+                "/v1/tasks/{id}/log?offset={cursor}&limit={}",
+                crate::home::MAX_LOG_CHUNK_BYTES
+            ))
+            .await?;
+        let text = value
+            .get("log")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::Internal {
+                message: "daemon returned no task log".into(),
+            })?;
+        if !text.is_empty() {
+            stdout.write_all(text.as_bytes())?;
+            ends_with_newline = text.ends_with('\n');
+        }
+        let has_more = value
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next = value
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(cursor);
+        if !has_more || next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+    if !ends_with_newline {
+        stdout.write_all(b"\n")?;
+    }
+    stdout.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_single_log_page(ctx: &Ctx, value: Value) -> Result<ExitCode, AppError> {
     let text = value
         .get("log")
         .and_then(Value::as_str)
@@ -1147,10 +1226,12 @@ async fn log_cmd(ctx: &Ctx, id: TaskId, tail: Option<usize>) -> Result<ExitCode,
         .to_string();
     match ctx.output {
         super::OutputMode::Json => ctx.print_json(value)?,
-        _ => print!("{text}"),
-    }
-    if !text.ends_with('\n') && ctx.output != super::OutputMode::Json {
-        println!();
+        _ => {
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

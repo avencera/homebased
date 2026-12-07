@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use crate::cancellation::{CancellationOwner, CancellationRoute};
 use crate::daemon::AppState;
 use crate::daemon::actors::{StoreMsg, call};
+use crate::daemon::api::LogReadMode;
 use crate::daemon::api::views::TaskSummary;
 use crate::daemon::cluster::{
     CallbackFailureSummary, ExecutionBody, ExecutionView, IdentitySummary, IdentitySummaryBody,
@@ -20,14 +21,14 @@ use crate::error::{AppError, WorkerMessageBlocker};
 use crate::events::EventPayload;
 use crate::events::WaitingInboxEvent;
 use crate::fleet::address::MachineAddress;
-use crate::fleet::http::ClusterClient;
+use crate::fleet::http::{ClusterClient, DEFAULT_MAX_BODY, LOG_MAX_BODY, TransportError};
 use crate::fleet::probe::{VerifiedDestination, check_probed, probe};
 use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
 use crate::fleet::runtime::FleetHandle;
 use crate::machine::MachineId;
 use crate::submission::{ExecutorIdentity, HeldPhase, SubmissionState};
 
-/// Strict read query for a peer log, with an optional line limit
+/// Strict read query for a peer log, with an optional line limit or byte cursor
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClusterLogQuery {
@@ -36,7 +37,14 @@ pub(super) struct ClusterLogQuery {
     /// Intended receiver
     pub destination_machine: MachineId,
     /// Last number of lines
+    #[serde(default)]
     pub tail: Option<usize>,
+    /// Starting byte offset for paged log reads
+    #[serde(default)]
+    pub offset: Option<u64>,
+    /// Maximum byte count for a single paged log read
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Default)]
@@ -299,14 +307,14 @@ async fn unlaunched_detail(state: &AppState, id: TaskId) -> Result<Option<Value>
 pub(super) async fn log(
     state: &AppState,
     id: TaskId,
-    tail: Option<usize>,
+    mode: LogReadMode,
 ) -> Result<Value, AppError> {
     if call(&state.store, |reply| StoreMsg::GetTask { id, reply })
         .await?
         .is_some()
     {
         let mut value =
-            serde_json::to_value(crate::daemon::api::local_log(state, id, tail).await?)?;
+            serde_json::to_value(crate::daemon::api::local_log_page(state, id, mode).await?)?;
         let machine = state.machine.identity.machine;
         let origin = local_identity_origin(state, id).await?.unwrap_or(machine);
         annotate(&mut value, origin, machine, machine, "available");
@@ -315,18 +323,13 @@ pub(super) async fn log(
     let records = lookup(state, id).await?;
     if let Some((machine, _)) = records.executions.first_key_value() {
         let mut path = format!("/v1/cluster/tasks/{id}/log");
-        if let Some(tail) = tail {
-            path.push_str(&format!("?tail={tail}"));
+        if let Some(query) = mode.query_fragment() {
+            path.push('?');
+            path.push_str(&query);
         }
-        let mut value = remote_read(state, &records, *machine, &path, id)
+        let mut value = remote_read_with_limit(state, &records, *machine, &path, id, LOG_MAX_BODY)
             .await
-            .map_err(|error| match error {
-                AppError::OutputPruned { .. } => error,
-                _ => AppError::TaskUnavailable {
-                    task: id,
-                    machine: *machine,
-                },
-            })?;
+            .map_err(|error| preserve_remote_log_error(error, id, *machine))?;
         annotate(
             &mut value,
             origin_for(&records, *machine),
@@ -337,6 +340,18 @@ pub(super) async fn log(
         return Ok(value);
     }
     execution_missing(id, &records)
+}
+
+/// Preserve real peer or payload-limit failures instead of misreporting them as `TaskUnavailable`
+fn preserve_remote_log_error(error: AppError, task: TaskId, machine: MachineId) -> AppError {
+    match error {
+        AppError::OutputPruned { .. }
+        | AppError::Usage { .. }
+        | AppError::Permission { .. }
+        | AppError::MachineIdentityMismatch { .. }
+        | AppError::Internal { .. } => error,
+        _ => AppError::TaskUnavailable { task, machine },
+    }
 }
 
 /// Error for a task whose execution record no checked machine returned
@@ -848,6 +863,17 @@ async fn remote_read(
     path: &str,
     id: TaskId,
 ) -> Result<Value, AppError> {
+    remote_read_with_limit(state, records, machine, path, id, DEFAULT_MAX_BODY).await
+}
+
+async fn remote_read_with_limit(
+    state: &AppState,
+    records: &Records,
+    machine: MachineId,
+    path: &str,
+    id: TaskId,
+    max_body: usize,
+) -> Result<Value, AppError> {
     let fleet = state
         .fleet
         .handle()
@@ -860,21 +886,17 @@ async fn remote_read(
     let separator = if path.contains('?') { '&' } else { '?' };
     let path = format!("{path}{separator}api_version={API_VERSION}&destination_machine={machine}");
     let response = ClusterClient::default()
+        .with_max_body(max_body)
         .get(&destination.address, &path)
         .await
-        .map_err(|err| AppError::MachineUnavailable {
-            machine,
-            message: err.to_string(),
-        })?;
-    if response.status == StatusCode::GONE {
-        // the executor pruned the output; retrying it will not bring it back
-        let error = crate::client::map_error(response.status, &response.body);
-        if matches!(error, AppError::OutputPruned { .. }) {
-            return Err(error);
-        }
-    }
+        .map_err(|err| map_remote_transport_error(machine, err))?;
     if response.status != StatusCode::OK {
-        return Err(AppError::TaskUnavailable { task: id, machine });
+        return Err(map_remote_status_error(
+            response.status,
+            &response.body,
+            id,
+            machine,
+        ));
     }
     let value: Value = serde_json::from_slice(&response.body)?;
     if value.get("id") != Some(&json!(id)) || value.get("api_version") != Some(&json!(API_VERSION))
@@ -882,6 +904,36 @@ async fn remote_read(
         return Err(AppError::TaskUnavailable { task: id, machine });
     }
     Ok(value)
+}
+
+fn map_remote_transport_error(machine: MachineId, err: TransportError) -> AppError {
+    match err {
+        TransportError::BodyTooLarge { address, limit } => AppError::Internal {
+            message: format!(
+                "response from machine {machine} ({address}) exceeded {limit}-byte body limit"
+            ),
+        },
+        other => AppError::MachineUnavailable {
+            machine,
+            message: other.to_string(),
+        },
+    }
+}
+
+fn map_remote_status_error(
+    status: StatusCode,
+    body: &[u8],
+    task: TaskId,
+    machine: MachineId,
+) -> AppError {
+    let error = crate::client::map_error(status, body);
+    match error {
+        AppError::OutputPruned { .. }
+        | AppError::Usage { .. }
+        | AppError::Permission { .. }
+        | AppError::MachineIdentityMismatch { .. } => error,
+        _ => AppError::TaskUnavailable { task, machine },
+    }
 }
 
 fn origin_for(records: &Records, executor: MachineId) -> MachineId {
@@ -1220,5 +1272,60 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn remote_log_errors_preserve_body_limit_and_usage_instead_of_task_unavailable() {
+        use super::{
+            map_remote_status_error, map_remote_transport_error, preserve_remote_log_error,
+        };
+        use crate::fleet::address::MachineAddress;
+        use crate::fleet::http::TransportError;
+        use axum::http::StatusCode;
+        use std::net::SocketAddr;
+
+        let task = TaskId::new();
+        let machine = MachineId::new();
+        let address = MachineAddress::from_socket(SocketAddr::from(([127, 0, 0, 1], 7677)));
+
+        let oversized = preserve_remote_log_error(
+            map_remote_transport_error(
+                machine,
+                TransportError::BodyTooLarge {
+                    address: address.clone(),
+                    limit: 1024,
+                },
+            ),
+            task,
+            machine,
+        );
+        assert!(
+            matches!(oversized, AppError::Internal { ref message } if message.contains("1024-byte body limit")),
+            "expected preserved body-limit error, got {oversized:?}"
+        );
+
+        let usage_body = serde_json::to_vec(
+            &AppError::Usage {
+                message: "bad offset".into(),
+            }
+            .to_json(),
+        )
+        .unwrap();
+        let usage = preserve_remote_log_error(
+            map_remote_status_error(StatusCode::BAD_REQUEST, &usage_body, task, machine),
+            task,
+            machine,
+        );
+        assert!(matches!(usage, AppError::Usage { .. }), "{usage:?}");
+
+        let refused = preserve_remote_log_error(
+            map_remote_transport_error(machine, TransportError::Refused { address }),
+            task,
+            machine,
+        );
+        assert!(
+            matches!(refused, AppError::TaskUnavailable { task: t, machine: m } if t == task && m == machine),
+            "{refused:?}"
+        );
     }
 }
