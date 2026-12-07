@@ -174,6 +174,11 @@ impl DescendantTracker {
                 let Read::Found(info) = source.process_info(child_pid) else {
                     continue;
                 };
+                // confirm the PID still belongs to a child of `parent`, so a
+                // reused PID from an unrelated tree is never recorded
+                if info.ppid != parent.pid {
+                    continue;
+                }
                 let child = ProcessIdentity {
                     pid: child_pid,
                     start: info.start,
@@ -358,5 +363,23 @@ mod tests {
         assert!(!tracker.recorded().contains(&boundary));
         assert!(!tracker.recorded().contains(&under_boundary));
         assert!(!tracker.recorded().contains(&unrelated));
+    }
+
+    #[test]
+    fn tree_walk_skips_reused_child_pid_from_another_parent() {
+        let mut tree = FakeTree::new();
+        let root = tree.add(100, 1, 10, "/usr/bin/agent");
+        // simulate PID 200 being returned by direct_children(100) before reuse
+        // by an unrelated process under parent 500 with a newer start time
+        let reused = tree.add(200, 500, 20, "/usr/bin/unrelated");
+        tree.children.entry(root.pid).or_default().push(reused.pid);
+
+        let mut tracker = DescendantTracker::with_boundary(root, Some("homebased".into()));
+        tracker.try_observe_with(&mut tree).unwrap();
+
+        assert!(
+            !tracker.recorded().contains(&reused),
+            "reused child PID under a different parent must never be recorded"
+        );
     }
 }
