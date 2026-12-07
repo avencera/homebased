@@ -1,11 +1,21 @@
 //! Replace the installed binary from a GitHub release
 
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use flate2::read::MultiGzDecoder;
+use tar::{Archive, EntryType};
+
 use crate::error::AppError;
+use crate::http::{self, DownloadError};
+
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default GitHub repository that hosts release assets
 pub const DEFAULT_GIT: &str = "avencera/homebased";
@@ -83,8 +93,6 @@ pub fn plan(request: &UpdateRequest) -> Result<UpdatePlan, AppError> {
 
 /// Download the planned archive and replace the destination binary
 pub fn install(plan: &UpdatePlan) -> Result<(), AppError> {
-    need("curl")?;
-    need("tar")?;
     let td = TempDir::create()?;
     let archive = td.0.join("homebased.tar.gz");
     download(&plan.url, &archive)?;
@@ -151,51 +159,185 @@ fn asset_url(base: &str, tag: &str, target: &str) -> String {
 }
 
 fn resolve_latest_tag(base: &str) -> Result<String, AppError> {
-    need("curl")?;
     let latest = format!("{base}/releases/latest");
-    let output = run(
-        "curl",
-        &[
-            "-fsSL",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{url_effective}",
-            &latest,
-        ],
-    )?;
-    let url = String::from_utf8(output.stdout).map_err(|err| AppError::Internal {
-        message: format!("latest release URL was not utf-8: {err}"),
-    })?;
+    let url = http::resolve_redirect_url(&latest, RESOLVE_TIMEOUT)
+        .map_err(|error| map_download_error(&latest, error))?;
     tag_from_latest_url(&url)
 }
 
 fn download(url: &str, dest: &Path) -> Result<(), AppError> {
     eprintln!("downloading {url}");
-    let dest = dest.to_string_lossy();
-    let output = Command::new("curl")
-        .args(["-fsSL", "-o", dest.as_ref(), url])
-        .output()
-        .map_err(|err| map_spawn("curl", err))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.code() == Some(22) {
-        return Err(AppError::FileNotFound {
+    http::download_to_file(
+        url,
+        dest,
+        MAX_ARCHIVE_BYTES,
+        DOWNLOAD_HEAD_TIMEOUT,
+        DOWNLOAD_CHUNK_TIMEOUT,
+    )
+    .map(drop)
+    .map_err(|error| map_download_error(url, error))
+}
+
+fn map_download_error(url: &str, error: DownloadError) -> AppError {
+    match error {
+        DownloadError::NotFound => AppError::FileNotFound {
             message: format!("{url} does not exist"),
-        });
+        },
+        DownloadError::HttpStatus(message) | DownloadError::Transport(message) => {
+            AppError::Internal { message }
+        }
+        DownloadError::Io(err) => err.into(),
+        DownloadError::TooLarge { limit } => AppError::Internal {
+            message: format!("{url} exceeds the {limit}-byte archive limit"),
+        },
     }
-    Err(AppError::Internal {
-        message: format!("curl {url} failed: {stderr}"),
-    })
 }
 
 fn extract_archive(archive: &Path, dest: &Path) -> Result<(), AppError> {
-    let dest = dest.to_string_lossy();
-    let archive = archive.to_string_lossy();
-    run("tar", &["-C", dest.as_ref(), "-xzf", archive.as_ref()])?;
+    extract_archive_with_limit(archive, dest, MAX_EXTRACTED_BYTES)
+}
+
+/// Bounds total decompressed bytes read from the gzip stream, covering tar
+/// headers, PAX/GNU extended metadata, file payloads, and trailing padding
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.limit.saturating_sub(self.read);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "release archive exceeds the {}-byte decompressed size limit",
+                        self.limit
+                    ),
+                )),
+            };
+        }
+        let cap = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.read = self.read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+fn extract_archive_with_limit(archive: &Path, dest: &Path, limit: u64) -> Result<(), AppError> {
+    let file = std::fs::File::open(archive)?;
+    let decoder = BoundedReader::new(MultiGzDecoder::new(file), limit);
+    let mut tar = Archive::new(decoder);
+
+    {
+        let entries = tar.entries().map_err(|error| AppError::Internal {
+            message: format!("could not read release archive: {error}"),
+        })?;
+
+        for entry in entries {
+            let mut entry = entry.map_err(|error| AppError::Internal {
+                message: format!("invalid release archive entry: {error}"),
+            })?;
+            let raw_path = entry.path().map_err(|error| AppError::Internal {
+                message: format!("invalid path in release archive: {error}"),
+            })?;
+            let relative = sanitize_archive_path(&raw_path)?;
+            let entry_type = entry.header().entry_type();
+
+            match entry_type {
+                EntryType::Directory => {
+                    if !relative.as_os_str().is_empty() {
+                        std::fs::create_dir_all(dest.join(&relative))?;
+                    }
+                }
+                EntryType::Regular => {
+                    if relative.as_os_str().is_empty() {
+                        return Err(AppError::Internal {
+                            message: "release archive contains a file with an empty path".into(),
+                        });
+                    }
+                    let size = entry.header().size().map_err(|error| AppError::Internal {
+                        message: format!("invalid entry size in release archive: {error}"),
+                    })?;
+                    if size > limit {
+                        return Err(AppError::Internal {
+                            message: format!(
+                                "release archive exceeds the {limit}-byte decompressed size limit"
+                            ),
+                        });
+                    }
+                    let mode = entry.header().mode().map_err(|error| AppError::Internal {
+                        message: format!("invalid entry permissions in release archive: {error}"),
+                    })?;
+                    let target = dest.join(&relative);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let mut out = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)?;
+                    std::io::copy(&mut entry, &mut out).map_err(|error| AppError::Internal {
+                        message: format!("could not extract release archive: {error}"),
+                    })?;
+                    out.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+                }
+                other => {
+                    return Err(AppError::Internal {
+                        message: format!(
+                            "release archive contains unsupported entry type {other:?} for {}",
+                            raw_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // tar stops at its end-of-archive marker; drain through gzip EOF so CRC32
+    // and ISIZE trailers are verified while still respecting the byte limit
+    let mut reader = tar.into_inner();
+    std::io::copy(&mut reader, &mut std::io::sink()).map_err(|error| AppError::Internal {
+        message: format!("release archive failed gzip integrity check: {error}"),
+    })?;
+
     Ok(())
+}
+
+/// Normalize an archive entry path and reject absolute or `..` traversal paths
+fn sanitize_archive_path(path: &Path) -> Result<PathBuf, AppError> {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => clean.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::Internal {
+                    message: format!("release archive contains unsafe path: {}", path.display()),
+                });
+            }
+        }
+    }
+    Ok(clean)
 }
 
 fn find_executable(dir: &Path) -> Result<PathBuf, AppError> {
@@ -260,40 +402,6 @@ fn home_dir() -> Result<PathBuf, AppError> {
         .ok_or_else(|| AppError::Internal {
             message: "HOME is not set".into(),
         })
-}
-
-fn need(program: &str) -> Result<(), AppError> {
-    which::which(program)
-        .map(|_| ())
-        .map_err(|_| AppError::ExecutableMissing {
-            program: program.into(),
-        })
-}
-
-fn run(program: &str, args: &[&str]) -> Result<std::process::Output, AppError> {
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|err| map_spawn(program, err))?;
-    if output.status.success() {
-        return Ok(output);
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(AppError::Internal {
-        message: format!("{program} {} failed: {stderr}", args.join(" ")),
-    })
-}
-
-fn map_spawn(program: &str, err: std::io::Error) -> AppError {
-    if err.kind() == std::io::ErrorKind::NotFound {
-        AppError::ExecutableMissing {
-            program: program.into(),
-        }
-    } else {
-        AppError::Internal {
-            message: format!("{program}: {err}"),
-        }
-    }
 }
 
 struct TempDir(PathBuf);
@@ -477,25 +585,8 @@ mod tests {
     #[test]
     fn install_archive_picks_executable() {
         let dir = tempfile::tempdir().unwrap();
-        let payload = dir.path().join("payload");
-        fs::create_dir(&payload).unwrap();
-        let bin = payload.join("homebased");
-        fs::write(&bin, b"#!/bin/sh\necho ok\n").unwrap();
-        let mut perms = fs::metadata(&bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&bin, perms).unwrap();
         let archive = dir.path().join("homebased.tar.gz");
-        let status = Command::new("tar")
-            .args([
-                "-C",
-                payload.to_str().unwrap(),
-                "-czf",
-                archive.to_str().unwrap(),
-                "homebased",
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
+        write_tar_gz(&archive, &[("homebased", b"#!/bin/sh\necho ok\n", 0o755)]);
 
         let dest_dir = dir.path().join("dest");
         let plan = UpdatePlan {
@@ -512,5 +603,259 @@ mod tests {
         assert!(plan.dest.is_file());
         let mode = fs::metadata(&plan.dest).unwrap().permissions().mode();
         assert_eq!(mode & 0o111, 0o111);
+    }
+
+    #[test]
+    fn extract_archive_rejects_path_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // parent-directory traversal
+        let traversal = dir.path().join("traversal.tar.gz");
+        write_raw_tar_gz(&traversal, b"../escaped", tar::EntryType::Regular, b"bad");
+        let out = tempfile::tempdir().unwrap();
+        let err = extract_archive(&traversal, out.path()).unwrap_err();
+        assert!(err.to_string().contains("unsafe path"), "{err}");
+        assert!(!out.path().join("../escaped").exists());
+
+        // absolute path
+        let absolute = dir.path().join("absolute.tar.gz");
+        write_raw_tar_gz(&absolute, b"/tmp/escaped", tar::EntryType::Regular, b"bad");
+        let err = extract_archive(&absolute, out.path()).unwrap_err();
+        assert!(err.to_string().contains("unsafe path"), "{err}");
+
+        // symlink entry
+        let symlink = dir.path().join("symlink.tar.gz");
+        {
+            let file = fs::File::create(&symlink).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "homebased", "/bin/sh")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let err = extract_archive(&symlink, out.path()).unwrap_err();
+        assert!(err.to_string().contains("unsupported entry type"), "{err}");
+    }
+
+    #[test]
+    fn extract_archive_verifies_gzip_trailer_and_bounds_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("valid.tar.gz");
+        write_tar_gz(&valid, &[("homebased", b"#!/bin/sh\necho ok\n", 0o755)]);
+        let bytes = fs::read(&valid).unwrap();
+
+        // damaged gzip CRC32 checksum in the 8-byte trailer
+        let mut bad_crc = bytes.clone();
+        let crc_idx = bad_crc.len() - 6;
+        bad_crc[crc_idx] ^= 0xff;
+        let bad_crc_path = dir.path().join("bad-crc.tar.gz");
+        fs::write(&bad_crc_path, &bad_crc).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = extract_archive(&bad_crc_path, out.path()).unwrap_err();
+        assert!(err.to_string().contains("gzip integrity"), "{err}");
+
+        // truncated gzip trailer
+        let truncated_path = dir.path().join("truncated.tar.gz");
+        fs::write(&truncated_path, &bytes[..bytes.len() - 4]).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = extract_archive(&truncated_path, out.path()).unwrap_err();
+        assert!(err.to_string().contains("gzip integrity"), "{err}");
+
+        // oversized PAX extended metadata header must hit the decompressed stream limit
+        let pax_path = dir.path().join("big-pax.tar.gz");
+        {
+            let file = fs::File::create(&pax_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let big_comment = "x".repeat(16 * 1024);
+            builder
+                .append_pax_extensions([("comment", big_comment.as_bytes())])
+                .unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "homebased", b"tiny".as_slice())
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let err = super::extract_archive_with_limit(&pax_path, out.path(), 4096).unwrap_err();
+        assert!(err.to_string().contains("decompressed size limit"), "{err}");
+
+        // multi-member valid gzip archive decompresses cleanly
+        let multi_path = dir.path().join("multi-member.tar.gz");
+        {
+            let mut raw_tar = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut raw_tar);
+                let mut header = tar::Header::new_gnu();
+                let payload = b"#!/bin/sh\necho multi\n";
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "homebased", payload.as_slice())
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+            // split inside the 512-byte-header + file payload so bytes from both
+            // gzip members are required to reconstruct the executable
+            let mid = 520;
+            let mut combined = Vec::new();
+            for part in [&raw_tar[..mid], &raw_tar[mid..]] {
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                std::io::Write::write_all(&mut enc, part).unwrap();
+                combined.extend_from_slice(&enc.finish().unwrap());
+            }
+            fs::write(&multi_path, &combined).unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        extract_archive(&multi_path, out.path()).unwrap();
+        assert_eq!(
+            fs::read(out.path().join("homebased")).unwrap(),
+            b"#!/bin/sh\necho multi\n"
+        );
+
+        // damaged second gzip member appended after a valid first member must fail
+        let bad_second_path = dir.path().join("bad-second-member.tar.gz");
+        let mut with_bad_second = bytes.clone();
+        with_bad_second.extend_from_slice(&bytes[..bytes.len() - 4]);
+        fs::write(&bad_second_path, &with_bad_second).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = extract_archive(&bad_second_path, out.path()).unwrap_err();
+        assert!(err.to_string().contains("gzip integrity"), "{err}");
+
+        // single oversized file and combined multiple files exceeding limit both fail
+        let one_big = dir.path().join("one-big.tar.gz");
+        write_tar_gz(&one_big, &[("homebased", &vec![b'a'; 6000], 0o755)]);
+        let out = tempfile::tempdir().unwrap();
+        let err = super::extract_archive_with_limit(&one_big, out.path(), 4096).unwrap_err();
+        assert!(err.to_string().contains("decompressed size limit"), "{err}");
+
+        let multi_small = dir.path().join("multi-small.tar.gz");
+        write_tar_gz(
+            &multi_small,
+            &[
+                ("part1", &vec![b'b'; 2000], 0o644),
+                ("homebased", &vec![b'c'; 2000], 0o755),
+            ],
+        );
+        let out = tempfile::tempdir().unwrap();
+        let err = super::extract_archive_with_limit(&multi_small, out.path(), 4096).unwrap_err();
+        assert!(err.to_string().contains("decompressed size limit"), "{err}");
+    }
+
+    #[test]
+    fn plan_and_install_stream_over_redirects_without_external_tools() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("release.tar.gz");
+        write_tar_gz(&archive, &[("./homebased", b"#!/bin/sh\necho v1\n", 0o755)]);
+        let archive_bytes = fs::read(&archive).unwrap();
+        let target = target_triple().unwrap();
+        let expected_asset = format!("/releases/download/v1.2.3/homebased-v1.2.3-{target}.tar.gz");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_base = base.clone();
+
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("");
+                if path == "/releases/latest" {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {server_base}/releases/tag/v1.2.3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if path == "/releases/tag/v1.2.3" {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .unwrap();
+                } else if path == expected_asset {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {server_base}/cdn/archive.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if path == "/cdn/archive.tar.gz" {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        archive_bytes.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(&archive_bytes).unwrap();
+                } else {
+                    panic!("unexpected request path: {path}");
+                }
+            }
+        });
+
+        let dest_dir = dir.path().join("bin");
+        let resolved = plan(&UpdateRequest {
+            git: DEFAULT_GIT.into(),
+            tag: None,
+            dest_dir: Some(dest_dir.clone()),
+            base_url: Some(base),
+        })
+        .unwrap();
+        assert_eq!(resolved.tag, "v1.2.3");
+
+        super::install(&resolved).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(fs::read(&resolved.dest).unwrap(), b"#!/bin/sh\necho v1\n");
+        let mode = fs::metadata(&resolved.dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
+    }
+
+    fn write_tar_gz(dest: &Path, files: &[(&str, &[u8], u32)]) {
+        let file = fs::File::create(dest).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, bytes, mode) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(*mode);
+            header.set_cksum();
+            builder.append_data(&mut header, *name, *bytes).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    fn write_raw_tar_gz(dest: &Path, raw_path: &[u8], entry_type: tar::EntryType, content: &[u8]) {
+        let file = fs::File::create(dest).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut header = tar::Header::new_gnu();
+        header.as_gnu_mut().unwrap().name[..raw_path.len()].copy_from_slice(raw_path);
+        header.set_entry_type(entry_type);
+        header.set_size(content.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        let mut data = Vec::new();
+        data.extend_from_slice(header.as_bytes());
+        data.extend_from_slice(content);
+        let pad = (512 - (content.len() % 512)) % 512;
+        data.resize(data.len() + pad, 0);
+        std::io::Write::write_all(&mut encoder, &data).unwrap();
+        std::io::Write::write_all(&mut encoder, &[0u8; 1024]).unwrap();
+        encoder.finish().unwrap();
     }
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::curl::{self, CurlMethod, CurlRequest};
+use crate::http::{self, HttpMethod, HttpRequest};
 
 const TOKEN_FILE_LIMIT: usize = 4 * 1024;
 
@@ -163,7 +163,7 @@ pub struct Notice {
     pub priority: NoticePriority,
 }
 
-/// Blocking ntfy notification sender
+/// ntfy notification sender
 #[derive(Debug, Clone)]
 pub struct Notifier {
     config: NtfyConfig,
@@ -182,35 +182,61 @@ impl Notifier {
         self.config.topic()
     }
 
-    /// Send one notice and report a useful error if ntfy rejects it
+    /// Send one notice asynchronously and report a useful error if ntfy rejects it
+    pub async fn send_async(&self, notice: &Notice) -> Result<(), String> {
+        let token = self.config.token_file().map(read_token).transpose()?;
+        let body = self.notice_body(notice);
+        let url = self.post_url();
+        let response = http::send_async(&HttpRequest {
+            method: HttpMethod::Post,
+            url: &url,
+            bearer: token.as_deref(),
+            json_body: Some(&body),
+            timeout: Duration::from_secs(30),
+        })
+        .await?;
+        check_response(&response, token.as_deref())
+    }
+
+    /// Send one notice synchronously and report a useful error if ntfy rejects it
     pub fn send(&self, notice: &Notice) -> Result<(), String> {
         let token = self.config.token_file().map(read_token).transpose()?;
-
-        let body = serde_json::json!({
-            "topic": self.config.topic.as_str(),
-            "title": notice.title,
-            "message": notice.message,
-            "tags": notice.tags,
-            "priority": notice.priority.ntfy_level(),
-        });
-        let url = format!("{}/", self.config.server());
-        let response = curl::send(&CurlRequest {
-            method: CurlMethod::Post,
+        let body = self.notice_body(notice);
+        let url = self.post_url();
+        let response = http::send(&HttpRequest {
+            method: HttpMethod::Post,
             url: &url,
             bearer: token.as_deref(),
             json_body: Some(&body),
             timeout: Duration::from_secs(30),
         })?;
-
-        if !(200..300).contains(&response.status) {
-            let excerpt = response_excerpt(&response.body, token.as_deref());
-            if excerpt.is_empty() {
-                return Err(format!("ntfy returned HTTP {}", response.status));
-            }
-            return Err(format!("ntfy returned HTTP {}: {excerpt}", response.status));
-        }
-        Ok(())
+        check_response(&response, token.as_deref())
     }
+
+    fn post_url(&self) -> String {
+        format!("{}/", self.config.server())
+    }
+
+    fn notice_body(&self, notice: &Notice) -> serde_json::Value {
+        serde_json::json!({
+            "topic": self.config.topic.as_str(),
+            "title": notice.title,
+            "message": notice.message,
+            "tags": notice.tags,
+            "priority": notice.priority.ntfy_level(),
+        })
+    }
+}
+
+fn check_response(response: &http::HttpResponse, token: Option<&str>) -> Result<(), String> {
+    if !(200..300).contains(&response.status) {
+        let excerpt = response_excerpt(&response.body, token);
+        if excerpt.is_empty() {
+            return Err(format!("ntfy returned HTTP {}", response.status));
+        }
+        return Err(format!("ntfy returned HTTP {}: {excerpt}", response.status));
+    }
+    Ok(())
 }
 
 fn read_token(path: &Path) -> Result<String, String> {
@@ -437,5 +463,81 @@ mod tests {
         let error = read_token(&fifo_link).unwrap_err();
 
         assert!(error.contains("must be a regular file"));
+    }
+
+    #[tokio::test]
+    async fn send_async_posts_notice_and_redacts_token_on_error() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let token_path = directory.path().join("token");
+        fs::write(&token_path, "tk_secret_ntfy_value\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for status in [200_u16, 403_u16] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut auth = None;
+                let mut content_len = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth = Some(v.trim().to_owned());
+                        }
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                }
+                assert_eq!(auth.as_deref(), Some("Bearer tk_secret_ntfy_value"));
+                let mut body = vec![0; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(parsed["topic"], "homebased_test");
+                assert_eq!(parsed["priority"], 4);
+
+                let resp_body = if status == 200 {
+                    "{}"
+                } else {
+                    "denied tk_secret_ntfy_value"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let config = NtfyConfig::new(
+            NtfyTopic::parse("homebased_test").unwrap(),
+            Some(format!("http://{addr}")),
+            Some(token_path),
+        )
+        .unwrap();
+        let notifier = Notifier { config };
+        let notice = Notice {
+            title: "Build".into(),
+            message: "Done".into(),
+            tags: vec!["check".into()],
+            priority: NoticePriority::High,
+        };
+
+        notifier.send_async(&notice).await.unwrap();
+        let err = notifier.send_async(&notice).await.unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("HTTP 403"), "{err}");
+        assert!(err.contains("[redacted]"), "{err}");
+        assert!(!err.contains("tk_secret_ntfy_value"), "{err}");
     }
 }

@@ -1,18 +1,25 @@
 //! Minimal HTTP/1 client for daemon-to-daemon requests over TCP
 
+use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{OnceLock, PoisonError, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::client::conn::http1;
-use hyper::{HeaderMap, Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri};
+use hyper_util::client::legacy::{Client as LegacyClient, Error as LegacyError};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde::Serialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tower_service::Service;
 
 use crate::fleet::address::MachineAddress;
 
@@ -26,7 +33,16 @@ pub const DEFAULT_MAX_BODY: usize = 1024 * 1024;
 /// silently drops packets cannot use the whole request budget
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const POOL_MAX_IDLE_PER_HOST: usize = 8;
+const RUNTIME_POOL_CACHE_LIMIT: usize = 64;
+
+type PooledHttp = LegacyClient<FleetConnector, Full<Bytes>>;
+
 /// Client for `/v1/cluster/*` routes on peer daemons
+///
+/// Requests share a runtime-scoped pooled HTTP/1.1 keep-alive client so
+/// creating or cloning a `ClusterClient` is free and reuses open peer sockets
 #[derive(Debug, Clone, Copy)]
 pub struct ClusterClient {
     timeout: Duration,
@@ -35,10 +51,7 @@ pub struct ClusterClient {
 
 impl Default for ClusterClient {
     fn default() -> Self {
-        Self {
-            timeout: DEFAULT_REQUEST_TIMEOUT,
-            max_body: DEFAULT_MAX_BODY,
-        }
+        Self::new(DEFAULT_REQUEST_TIMEOUT, DEFAULT_MAX_BODY)
     }
 }
 
@@ -115,6 +128,15 @@ impl ClusterClient {
     #[must_use]
     pub fn new(timeout: Duration, max_body: usize) -> Self {
         Self { timeout, max_body }
+    }
+
+    /// Reuse this client's timeout and shared pool with a different response body limit
+    #[must_use]
+    pub fn with_max_body(self, max_body: usize) -> Self {
+        Self {
+            timeout: self.timeout,
+            max_body,
+        }
     }
 
     /// Time limit for one request
@@ -251,41 +273,30 @@ impl ClusterClient {
         path: &str,
         body: Option<Bytes>,
     ) -> Result<Response<Incoming>, TransportError> {
-        let http_err = |message: String| TransportError::Http {
-            address: address.clone(),
-            message,
-        };
         let authority = address.authority();
-        let stream = connect(&authority).await.map_err(|err| match err.kind() {
-            std::io::ErrorKind::ConnectionRefused => TransportError::Refused {
-                address: address.clone(),
-            },
-            _ => TransportError::Connect {
-                address: address.clone(),
-                message: err.to_string(),
-            },
-        })?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|err| http_err(format!("handshake: {err}")))?;
-        tokio::spawn(async move {
-            // connection errors surface on `send_request` and the body read
-            let _ = conn.await;
-        });
+        let uri = address.url(path);
         let mut builder = Request::builder()
             .method(method)
-            .uri(path)
+            .uri(&uri)
             .header(hyper::header::HOST, &authority);
         if body.is_some() {
             builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
         }
+        if path == crate::daemon::pools::JOIN_PATH {
+            // enrollment runs synchronously on FleetLink until the stream closes,
+            // and later requests must open a fresh stream with Grant::PoolMember
+            builder = builder.header(hyper::header::CONNECTION, "close");
+        }
         let request = builder
             .body(Full::new(body.unwrap_or_default()))
-            .map_err(|err| http_err(format!("build request: {err}")))?;
-        sender
-            .send_request(request)
+            .map_err(|err| TransportError::Http {
+                address: address.clone(),
+                message: format!("build request: {err}"),
+            })?;
+        let pool = current_runtime_pool();
+        pool.request(request)
             .await
-            .map_err(|err| http_err(format!("send: {err}")))
+            .map_err(|err| map_legacy_error(address, &err))
     }
 
     /// The whole body of `response`, at most the client's body limit
@@ -312,6 +323,120 @@ impl ClusterClient {
             })?
             .to_bytes())
     }
+}
+
+/// Connector that preserves IPv4-first address ranking and per-attempt connect bounds
+#[derive(Debug, Clone, Default)]
+struct FleetConnector;
+
+impl Service<Uri> for FleetConnector {
+    type Response = TokioIo<TcpStream>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let authority = match uri.authority() {
+            Some(authority) if authority.port().is_some() => Ok(authority.as_str().to_owned()),
+            Some(authority) => Ok(format!("{}:80", authority.host())),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing request authority",
+            )),
+        };
+        Box::pin(async move {
+            let authority = authority?;
+            let stream = connect(&authority).await?;
+            let _ = stream.set_nodelay(true);
+            Ok(TokioIo::new(stream))
+        })
+    }
+}
+
+fn build_pool() -> PooledHttp {
+    LegacyClient::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .build(FleetConnector)
+}
+
+/// Shared pool scoped to the active Tokio runtime so daemon requests share one
+/// keep-alive pool while isolated `#[tokio::test]` runtimes keep separate pools
+fn current_runtime_pool() -> PooledHttp {
+    static PRIMARY: OnceLock<(tokio::runtime::Id, PooledHttp)> = OnceLock::new();
+    static OVERFLOW: OnceLock<RwLock<HashMap<tokio::runtime::Id, PooledHttp>>> = OnceLock::new();
+
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return build_pool();
+    };
+    let id = handle.id();
+    let (primary_id, primary_pool) = PRIMARY.get_or_init(|| (id, build_pool()));
+    if *primary_id == id {
+        return primary_pool.clone();
+    }
+    let map = OVERFLOW.get_or_init(|| RwLock::new(HashMap::new()));
+    {
+        let guard = map.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pool) = guard.get(&id) {
+            return pool.clone();
+        }
+    }
+    let pool = build_pool();
+    let mut guard = map.write().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= RUNTIME_POOL_CACHE_LIMIT {
+        guard.clear();
+    }
+    guard.entry(id).or_insert(pool).clone()
+}
+
+fn map_legacy_error(address: &MachineAddress, err: &LegacyError) -> TransportError {
+    if err.is_connect() {
+        if let Some(io_err) = find_io_error(err) {
+            return match io_err.kind() {
+                io::ErrorKind::ConnectionRefused => TransportError::Refused {
+                    address: address.clone(),
+                },
+                _ => TransportError::Connect {
+                    address: address.clone(),
+                    message: io_err.to_string(),
+                },
+            };
+        }
+        return TransportError::Connect {
+            address: address.clone(),
+            message: format_error_chain(err),
+        };
+    }
+    TransportError::Http {
+        address: address.clone(),
+        message: format!("send: {}", format_error_chain(err)),
+    }
+}
+
+fn find_io_error<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a io::Error> {
+    let mut current = err.source();
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<io::Error>() {
+            return Some(io_err);
+        }
+        current = source.source();
+    }
+    None
+}
+
+fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
+    let mut message = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        message.push_str(": ");
+        message.push_str(&source.to_string());
+        current = source.source();
+    }
+    message
 }
 
 /// Connect to the first answering address of `authority`
@@ -371,10 +496,19 @@ async fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
 mod tests {
     use std::io;
     use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::service::service_fn;
+    use hyper::{Response, StatusCode};
+    use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
 
-    use super::connect_any;
+    use super::{ClusterClient, TransportError, connect_any};
+    use crate::fleet::address::MachineAddress;
 
     async fn closed_addr() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -399,5 +533,114 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn cluster_client_reuses_keep_alive_connection_across_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(|req| async move {
+                                Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(
+                                    req.uri().path().to_owned(),
+                                ))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let target = MachineAddress::from_socket(addr);
+        let client = ClusterClient::default();
+        for i in 0..4 {
+            let path = format!("/v1/ping/{i}");
+            let res = client.get(&target, &path).await.unwrap();
+            assert_eq!(res.status, StatusCode::OK);
+            assert_eq!(res.body.as_ref(), path.as_bytes());
+        }
+        // a newly constructed ClusterClient on the same runtime shares the pool
+        let res = ClusterClient::new(Duration::from_secs(5), 1024)
+            .get(&target, "/v1/ping/shared")
+            .await
+            .unwrap();
+        assert_eq!(res.status, StatusCode::OK);
+        assert_eq!(res.body.as_ref(), b"/v1/ping/shared");
+
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all five requests should reuse one keep-alive TCP connection"
+        );
+
+        // pool enrollment must close its stream so FleetLink transitions to member_routes
+        let join = client
+            .post_json(
+                &target,
+                crate::daemon::pools::JOIN_PATH,
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(join.status, StatusCode::OK);
+        let after = client.get(&target, "/v1/ping/after-join").await.unwrap();
+        assert_eq!(after.status, StatusCode::OK);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "enrollment must close its connection so the next request opens a fresh stream"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster_client_classifies_refused_and_body_too_large() {
+        let refused = MachineAddress::from_socket(closed_addr().await);
+        let err = ClusterClient::default()
+            .get(&refused, "/v1/status")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TransportError::Refused { .. }),
+            "expected Refused, got {err:?}"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(|_| async move {
+                        Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(vec![
+                            b'x';
+                            2048
+                        ]))))
+                    }),
+                )
+                .await;
+        });
+
+        let target = MachineAddress::from_socket(addr);
+        let err = ClusterClient::new(Duration::from_secs(5), 512)
+            .get(&target, "/big")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TransportError::BodyTooLarge { limit: 512, .. }),
+            "expected BodyTooLarge, got {err:?}"
+        );
+        server.abort();
     }
 }

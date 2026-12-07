@@ -1,31 +1,72 @@
 //! Hyper HTTP/1 client over a Unix socket
 
+use std::error::Error as StdError;
+use std::future::Future;
+use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::client::conn::http1;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper::{Request, Response, StatusCode, Uri};
+use hyper_util::client::legacy::Client as LegacyClient;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::net::UnixStream;
+use tower_service::Service;
 
 use crate::dependency::Dependency;
 use crate::error::AppError;
 
+const UNIX_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const UNIX_POOL_MAX_IDLE: usize = 4;
+
+/// Connector that dials one daemon Unix domain socket path
+#[derive(Debug, Clone)]
+struct UnixConnector {
+    sock: Arc<PathBuf>,
+}
+
+impl Service<Uri> for UnixConnector {
+    type Response = TokioIo<UnixStream>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _uri: Uri) -> Self::Future {
+        let sock = Arc::clone(&self.sock);
+        Box::pin(async move { UnixStream::connect(sock.as_ref()).await.map(TokioIo::new) })
+    }
+}
+
 /// Client for the daemon Unix socket
 #[derive(Debug, Clone)]
 pub struct Client {
-    sock: PathBuf,
+    sock: Arc<PathBuf>,
+    http: LegacyClient<UnixConnector, Full<Bytes>>,
 }
 
 impl Client {
     /// Connect to `home.sock_path()`
     #[must_use]
     pub fn new(sock: PathBuf) -> Self {
-        Self { sock }
+        let sock = Arc::new(sock);
+        let http = LegacyClient::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(UNIX_POOL_IDLE_TIMEOUT)
+            .pool_max_idle_per_host(UNIX_POOL_MAX_IDLE)
+            .build(UnixConnector {
+                sock: Arc::clone(&sock),
+            });
+        Self { sock, http }
     }
 
     /// GET
@@ -97,44 +138,35 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response<Incoming>, AppError> {
-        let stream =
-            UnixStream::connect(&self.sock)
-                .await
-                .map_err(|err| AppError::DaemonUnavailable {
-                    message: format!("connect {}: {err}", self.sock.display()),
-                })?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) =
-            http1::handshake(io)
-                .await
-                .map_err(|err| AppError::DaemonUnavailable {
-                    message: format!("handshake: {err}"),
-                })?;
-        tokio::spawn(async move {
-            // connection errors surface on `send_request` and the body read below
-            let _ = conn.await;
-        });
-
         let payload = match body {
             Some(value) => serde_json::to_vec(value)?,
             None => Vec::new(),
         };
 
+        let uri = format!("http://localhost{path}");
         let req = Request::builder()
             .method(method)
-            .uri(path)
+            .uri(&uri)
             .header("host", "localhost")
             .header("content-type", "application/json")
             .body(Full::new(Bytes::from(payload)))
             .map_err(|err| AppError::Internal {
                 message: format!("build request: {err}"),
             })?;
-        sender
-            .send_request(req)
-            .await
-            .map_err(|err| AppError::DaemonUnavailable {
-                message: format!("send: {err}"),
-            })
+        self.http.request(req).await.map_err(|err| {
+            if err.is_connect() {
+                let detail = err
+                    .source()
+                    .map_or_else(|| err.to_string(), ToString::to_string);
+                AppError::DaemonUnavailable {
+                    message: format!("connect {}: {detail}", self.sock.display()),
+                }
+            } else {
+                AppError::DaemonUnavailable {
+                    message: format!("send: {err}"),
+                }
+            }
+        })
     }
 }
 
@@ -881,5 +913,73 @@ mod tests {
         );
         assert_eq!(unavailable.code(), "machine_unavailable");
         assert!(unavailable.retryable());
+    }
+
+    #[tokio::test]
+    async fn unix_client_reuses_keep_alive_connection_and_streams_lines() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::Response;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio::net::UnixListener;
+
+        use super::Client;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("homebased.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(|req| async move {
+                                let body = if req.uri().path() == "/v1/stream" {
+                                    "first\nsecond\n".to_owned()
+                                } else {
+                                    json!({ "path": req.uri().path() }).to_string()
+                                };
+                                Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(body))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let client = Client::new(sock);
+        for i in 0..3 {
+            let path = format!("/v1/ping/{i}");
+            let value = client.get(&path).await.unwrap();
+            assert_eq!(value["path"], path);
+        }
+
+        let mut lines = client.post_lines("/v1/stream", &json!({})).await.unwrap();
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some(b"first".as_slice())
+        );
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+        assert_eq!(lines.next_line().await.unwrap(), None);
+
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all Unix socket requests should reuse one keep-alive connection"
+        );
+        server.abort();
     }
 }

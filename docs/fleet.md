@@ -71,9 +71,9 @@ A daemon serves an endpoint id only what it granted that id. A Fleet peer gets
 the whole Fleet API, the same as over HTTP; a pool machine gets only its member
 routes. A pools coordinator also lets an unknown id call the pool join route,
 and nothing else. Any other daemon closes connections from ids it has not
-granted. Fleet calls over the link are plain HTTP/1, one exchange per QUIC
-stream, handed to the daemon's own listener, so the Fleet API is the same over
-both.
+granted. Fleet calls over the link are plain HTTP/1, pooled over keep-alive QUIC
+streams (pool enrollment closes its stream once accepted), handed to the daemon's
+own listener, so the Fleet API is the same over both.
 
 ### Private relay
 
