@@ -2,8 +2,10 @@
 //!
 //! It follows the same local contracts as [`crate::t3`]: `server-runtime.json`
 //! names the server's `pid` and `origin`, `GET /.well-known/t3/environment`
-//! reports orchestration protocol 2, the server's own `t3` binary issues a
-//! bearer session with `t3 auth session issue --json`, and
+//! reports orchestration protocol 2 and a `serverVersion` of `0.1.12` or
+//! later, the first whose `thread.delete` purges the thread's history, the
+//! server's own `t3` binary issues a bearer session with
+//! `t3 auth session issue --json`, and
 //! `POST /api/auth/websocket-ticket` turns it into a ticket for `/ws`. T3
 //! serves Effect RPC there; see [`crate::t3`]'s `rpc` module for the frames.
 //! Unlike a wake, which makes one call per session, a pass issues one session,
@@ -38,6 +40,10 @@ use crate::t3::T3Env;
 
 /// The only orchestration protocol whose `thread.delete` this pass knows
 const ORCHESTRATION_PROTOCOL: u64 = 2;
+
+/// First T3 whose `thread.delete` purges the thread's history; `0.1.11`
+/// speaks protocol 2 but only marks the thread deleted, which frees nothing
+const PURGING_SERVER: (u64, u64, u64) = (0, 1, 12);
 
 /// Longest one HTTP request, `t3` command, or RPC call may take
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -86,7 +92,7 @@ impl Session {
     /// Find the running server, issue a session, and open its socket
     pub(super) fn open(env: &T3Env) -> Result<Self, String> {
         let runtime = load_runtime(&env.userdata())?;
-        require_protocol(&runtime.origin)?;
+        require_server(&runtime.origin)?;
         let cli = Cli::resolve(env, runtime.pid)?;
         let token = cli.issue_token()?;
         let ticket = issue_ticket(&runtime.origin, &token.value)?;
@@ -274,7 +280,8 @@ fn authority(origin: &str) -> Option<&str> {
     plain.then_some(authority)
 }
 
-fn require_protocol(origin: &str) -> Result<(), String> {
+/// Require a server whose `thread.delete` this pass knows and that purges
+fn require_server(origin: &str) -> Result<(), String> {
     let response = curl::send(&CurlRequest {
         method: CurlMethod::Get,
         url: &format!("{origin}/.well-known/t3/environment"),
@@ -288,15 +295,55 @@ fn require_protocol(origin: &str) -> Result<(), String> {
             response.status
         ));
     }
-    let version = serde_json::from_str::<Value>(&response.body)
-        .ok()
-        .and_then(|value| value.get("orchestrationProtocolVersion")?.as_u64());
-    match version {
-        Some(ORCHESTRATION_PROTOCOL) => Ok(()),
+    let descriptor = serde_json::from_str::<Value>(&response.body).ok();
+    let field = |name: &str| descriptor.as_ref().and_then(|value| value.get(name));
+    match field("orchestrationProtocolVersion").and_then(Value::as_u64) {
+        Some(ORCHESTRATION_PROTOCOL) => {}
+        Some(version) => {
+            return Err(format!(
+                "T3 speaks orchestration protocol {version}, not {ORCHESTRATION_PROTOCOL}"
+            ));
+        }
+        None => return Err("T3 older than 0.1.0 has no thread.delete this pass knows".into()),
+    }
+    let (major, minor, patch) = PURGING_SERVER;
+    match field("serverVersion").and_then(Value::as_str) {
+        Some(version) if purges(version) => Ok(()),
         Some(version) => Err(format!(
-            "T3 speaks orchestration protocol {version}, not {ORCHESTRATION_PROTOCOL}"
+            "T3 {version} does not purge a deleted thread; {major}.{minor}.{patch} or later does"
         )),
-        None => Err("T3 older than 0.1.0 has no thread.delete this pass knows".into()),
+        None => Err(format!(
+            "T3 reports no server version; {major}.{minor}.{patch} or later purges a deleted thread"
+        )),
+    }
+}
+
+/// Whether the T3 release `version` is [`PURGING_SERVER`] or later
+///
+/// A pre-release of that very release may predate the purge, and a version
+/// that does not parse proves nothing, so neither counts
+fn purges(version: &str) -> bool {
+    let core = version.split_once('+').map_or(version, |(core, _)| core);
+    let (release, pre) = match core.split_once('-') {
+        Some((release, pre)) => (release, Some(pre)),
+        None => (core, None),
+    };
+    let parts: Vec<Option<u64>> = release
+        .split('.')
+        .map(|part| {
+            part.bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| part.parse().ok())
+                .flatten()
+        })
+        .collect();
+    let [Some(major), Some(minor), Some(patch)] = parts[..] else {
+        return false;
+    };
+    match (major, minor, patch).cmp(&PURGING_SERVER) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => pre.is_none(),
+        std::cmp::Ordering::Less => false,
     }
 }
 

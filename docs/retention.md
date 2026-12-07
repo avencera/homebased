@@ -105,13 +105,16 @@ A pass never deletes a thread that:
   is owed a finished task's result that T3 has not delivered yet, or is that
   task's child, or runs a task another machine delegated to this one, whose
   parent reads the result from here whenever that machine is back (T3 before
-  0.1.13 keeps no delivery state, so there only the first applies)
+  0.1.13 keeps the delivery state only in the task's payload, which the pass
+  reads there)
 - has effects T3 has not run yet
+- is the source or the target of a merge-back its target has not consumed
 - has background work T3 keeps going after a run ends: a command, monitor,
   tool, or subagent still running (not idle, and not from a run T3 rolled
   back), a provider background task, or a pull request watch
 - homebased still uses: an open child-thread link that has not reported, a
-  live watch, a sleeping thread, a live service, or a task or job that has not
+  live watch, a watch whose last event has not reached its caller, a sleeping
+  thread, a live service, or a task or job that has not
   ended and been reported, including one running on another Fleet machine or
   held here, and including threads imported from an agent session
 - was active within `max_age`, or is one of its project's newest `keep_last`
@@ -122,17 +125,19 @@ A pass never deletes a thread that:
 Subagents and side chats are deleted before the thread they came from, oldest
 first. Right before each delete the pass reads the thread again and skips it if
 it woke, was pinned or snoozed, gained a child, a schedule, or a link request
-since the pass planned, or gained a result to deliver or background work. A
-run, request, task, item, or delivery status that a later T3 adds counts as
-busy. T3 has no conditional delete, so a pin or run that lands in the moment
-between that read and the delete is still lost, and the pass reads what
-homebased uses once, when it plans.
+since the pass planned, gained a result to deliver, background work, or a
+merge-back, or homebased started using it, such as with a new watch or task. A
+run, request, task, item, transfer, or delivery status that a later T3 adds
+counts as busy. T3 has no conditional delete, so a pin or run that lands in the
+moment between that read and the delete is still lost.
 
 Without `statev2.sqlite`, T3 Code is not installed and the pass has no T3
 part. If something else is at that path, including a link to a missing file,
 or the file cannot be read or lacks the tables the pass reads, the pass skips
 T3 threads and says why. If T3's server is not running or cannot be
-reached when there are threads to delete, it deletes nothing and says so.
+reached when there are threads to delete, or is older than 0.1.12, whose
+`thread.delete` hides a thread without purging its history, it deletes nothing
+and says so.
 Neither stops the rest of the pass. A delete T3 refuses is listed, and the pass
 goes on with threads that do not depend on it. Each pass sends its deletes
 under command ids of its own, since T3 answers a command id it has seen with
@@ -164,6 +169,6 @@ by reason, lists the deleted threads, and shows `statev2.sqlite`'s size and
 free space. `--json` lists every pruned entry and deleted thread. A vacuum holds the database while it
 runs, so other daemon work waits for it; run it only when the report shows
 free space worth returning. `gc` exits non-zero when it could not remove
-something, could not read `statev2.sqlite`, could not reach T3's server with
-threads to delete, or T3 refused a delete, and the next pass tries again. A
+something, could not read `statev2.sqlite`, could not reach T3's server, or
+found one older than 0.1.12, with threads to delete, or T3 refused a delete, and the next pass tries again. A
 machine without T3 Code does not make it fail.

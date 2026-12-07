@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 use super::session::{DeleteError, command_id};
 use super::{
-    Deleter, References, T3KeepReason, T3Pass, T3Report, T3Rule, apply, plan, read_snapshot, run,
+    Deleter, Guard, References, T3KeepReason, T3Pass, T3Report, T3Rule, apply, plan, read_snapshot,
+    run,
 };
 use crate::child_thread::{Lineage, LinkEnd, LinkId};
 use crate::domain::{TaskEnv, TaskId, ThreadId};
@@ -26,13 +27,15 @@ use crate::queue::delivery::{JobRoute, JobSubmission};
 use crate::queue::spec::JobSpec;
 use crate::retention::PassMode;
 use crate::spec::NormalizedSpec;
-use crate::store::Store;
+use crate::store::{Store, WatchUpdate};
 use crate::submission::{
     CallbackContext, CallbackExecutable, OriginRoute, RequestId, SubmissionState,
 };
 use crate::t3::T3Env;
 use crate::t3::test_support::{Fixture as T3Fixture, live_pid, write_runtime};
-use crate::thread_watch::{ThreadWatch, WatchAction, WatchCondition, WatchId, WatchTarget};
+use crate::thread_watch::{
+    ThreadWatch, WatchAction, WatchCondition, WatchEndReason, WatchEventKind, WatchId, WatchTarget,
+};
 
 fn curl_available() -> bool {
     std::process::Command::new("curl")
@@ -295,10 +298,12 @@ struct Server {
     /// receipt, refusal included, for a command id it has seen
     receipts: Mutex<HashMap<String, bool>>,
     seen: Arc<Mutex<Seen>>,
+    /// `serverVersion` of the environment descriptor, omitted when `None`
+    version: Option<String>,
 }
 
 impl MockT3 {
-    fn start(state: PathBuf, refuse: &[&str]) -> Self {
+    fn start(state: PathBuf, refuse: &[&str], version: Option<&str>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -312,6 +317,7 @@ impl MockT3 {
             refuse: Arc::clone(&refuse),
             receipts: Mutex::new(HashMap::new()),
             seen: Arc::clone(&seen),
+            version: version.map(str::to_owned),
         };
         let stopped = Arc::clone(&stop);
         let worker = thread::spawn(move || {
@@ -385,7 +391,11 @@ fn serve(mut stream: TcpStream, server: &Server) {
             .map(|(_, value)| value.trim().to_owned())
     };
     if path.starts_with("/.well-known/t3/environment") {
-        respond(&mut stream, &json!({ "orchestrationProtocolVersion": 2 }));
+        let mut descriptor = json!({ "orchestrationProtocolVersion": 2 });
+        if let Some(version) = &server.version {
+            descriptor["serverVersion"] = json!(version);
+        }
+        respond(&mut stream, &descriptor);
     } else if path.starts_with("/api/auth/websocket-ticket") {
         let length = header("content-length").map_or(0, |value| value.parse().unwrap());
         let mut body = vec![0; length];
@@ -520,7 +530,12 @@ impl Setup {
     }
 
     fn serve(&self, refuse: &[&str]) -> MockT3 {
-        let server = MockT3::start(self.state_path(), refuse);
+        self.serve_version(refuse, Some("0.1.14"))
+    }
+
+    /// A server that reports `version` as its `serverVersion`
+    fn serve_version(&self, refuse: &[&str], version: Option<&str>) -> MockT3 {
+        let server = MockT3::start(self.state_path(), refuse, version);
         write_runtime(&self.t3.userdata(), &server.origin, live_pid());
         server
     }
@@ -530,11 +545,8 @@ impl Setup {
     }
 
     fn pass(&self, rule: &T3Rule, mode: PassMode) -> T3Report {
-        let facts = self
-            .store
-            .retention_facts(&self.t3.dir.path().join("checkouts"))
-            .unwrap();
-        run(self.env(), &self.store, &facts, rule, mode, &|| false)
+        let checkouts = self.t3.dir.path().join("checkouts");
+        run(self.env(), &self.store, &checkouts, rule, mode, &|| false)
     }
 
     fn running_task(&self, thread: &str) {
@@ -692,6 +704,47 @@ impl Setup {
             created_at: Utc::now(),
         };
         self.store.upsert_watch(&watch).unwrap();
+    }
+
+    /// A `--once` watch of `target` whose caller is the T3 thread `caller`,
+    /// which fired and ended in the same check; `settled` delivers its event
+    fn ended_watch(&self, caller: &str, target: &str, settled: bool) {
+        let id = WatchId::new();
+        let watch = ThreadWatch {
+            id,
+            caller: ThreadId(Uuid::now_v7()),
+            caller_t3: Some(caller.into()),
+            callback: callback(),
+            target: WatchTarget::T3 {
+                machine: MachineId::new(),
+                t3_thread: target.into(),
+            },
+            reference: format!("thread_{target}"),
+            title: None,
+            condition: WatchCondition::ContextAbove(crate::thread_watch::Threshold::Tokens(
+                100_000,
+            )),
+            action: WatchAction::Notify,
+            once: true,
+            created_at: Utc::now(),
+        };
+        self.store.upsert_watch(&watch).unwrap();
+        let update = WatchUpdate {
+            armed: false,
+            events: vec![(
+                WatchEventKind::ContextOver,
+                json!({ "event": "THREAD_CONTEXT_OVER", "watch_ended": true }),
+            )],
+            end: Some(WatchEndReason::Once),
+            caller_t3: None,
+        };
+        let added = self.store.update_watch(id, update, Utc::now()).unwrap();
+        assert_eq!(added.len(), 1);
+        if settled {
+            self.store
+                .settle_watch_event(id, 1, "delivered", Utc::now())
+                .unwrap();
+        }
     }
 
     fn open_link(&self, parent: &str, child: &str) {
@@ -1132,11 +1185,14 @@ fn a_thread_that_wakes_or_gains_a_child_schedule_or_link_card_after_the_plan_is_
     };
     let cutoff = now - chrono::Duration::days(7);
     let applied = apply(
-        &setup.state_path(),
+        &mut Guard {
+            state: &setup.state_path(),
+            cutoff,
+            homebased: &mut || Ok(References::default()),
+        },
         &snapshot,
         &plan,
         &plan.order,
-        cutoff,
         &mut recorder,
         &|| false,
     );
@@ -1440,11 +1496,14 @@ fn a_thread_owed_a_result_or_given_background_work_after_the_plan_is_not_deleted
         on_delete: &on_delete,
     };
     let applied = apply(
-        &setup.state_path(),
+        &mut Guard {
+            state: &setup.state_path(),
+            cutoff: now - chrono::Duration::days(7),
+            homebased: &mut || Ok(References::default()),
+        },
         &snapshot,
         &plan,
         &plan.order,
-        now - chrono::Duration::days(7),
         &mut recorder,
         &|| false,
     );
@@ -1552,11 +1611,14 @@ fn a_command_of_a_rolled_back_run_is_no_background_work() {
         on_delete: &on_delete,
     };
     apply(
-        &fresh.state_path(),
+        &mut Guard {
+            state: &fresh.state_path(),
+            cutoff: now - chrono::Duration::days(7),
+            homebased: &mut || Ok(References::default()),
+        },
         &snapshot,
         &plan,
         &plan.order,
-        now - chrono::Duration::days(7),
         &mut recorder,
         &|| false,
     );
@@ -1602,15 +1664,296 @@ fn an_older_t3_without_delivery_state_is_still_cleaned() {
         on_delete: &|_| {},
     };
     let applied = apply(
-        &setup.state_path(),
+        &mut Guard {
+            state: &setup.state_path(),
+            cutoff: now - chrono::Duration::days(7),
+            homebased: &mut || Ok(References::default()),
+        },
         &snapshot,
         &plan,
         &plan.order,
-        now - chrono::Duration::days(7),
         &mut recorder,
         &|| false,
     );
     assert!(applied.failures.is_empty(), "{:?}", applied.failures);
     recorder.deleted.sort_unstable();
     assert_eq!(recorder.deleted, ["done-child", "old"]);
+}
+
+/// A plan of `state`'s threads that homebased names none of
+fn plan_all(setup: &Setup) -> (super::Snapshot, super::Plan) {
+    let snapshot = read_snapshot(&setup.state_path()).unwrap();
+    let plan = plan(
+        &T3Rule::default(),
+        Utc::now(),
+        &snapshot,
+        &References::default(),
+    );
+    (snapshot, plan)
+}
+
+#[test]
+fn an_older_t3_keeps_a_result_its_payload_still_owes() {
+    let setup = Setup::new();
+    let state = setup.state();
+    // T3 before 0.1.13 keeps a task's delivery state only in its payload
+    state.sql(
+        "ALTER TABLE orchestration_v2_projection_subagents
+         DROP COLUMN completion_delivery_state",
+        &[],
+    );
+    for (name, delivery) in [
+        ("pending", Some("pending")),
+        ("claimed", Some("claimed")),
+        // a delivery state a later T3 adds counts as not delivered
+        ("future", Some("redelivering")),
+        ("delivered", Some("delivered")),
+        // a provider-native subagent has no delivery of its own
+        ("native", None),
+    ] {
+        let (parent, child) = (format!("boss-{name}"), format!("sub-{name}"));
+        let payload = delivery.map_or_else(
+            || json!({}),
+            |delivery| json!({ "completionDelivery": { "state": delivery } }),
+        );
+        state.thread(&parent, 20).subagent(&child, &parent, 20).sql(
+            "INSERT INTO orchestration_v2_projection_subagents
+             (subagent_id, thread_id, child_thread_id, status, payload_json)
+             VALUES (?1, ?2, ?3, 'completed', ?4)",
+            &[
+                &format!("task-{name}"),
+                &parent,
+                &child,
+                &payload.to_string(),
+            ],
+        );
+    }
+
+    let report = setup.pass(&T3Rule::default(), PassMode::DryRun);
+    assert!(report.completed(), "{report:?}");
+    let pass = planned(report);
+    let mut deleted = ids(&pass);
+    deleted.sort_unstable();
+    assert_eq!(
+        deleted,
+        [
+            "boss-delivered",
+            "boss-native",
+            "sub-delivered",
+            "sub-native"
+        ]
+    );
+    assert_eq!(pass.kept.get(&T3KeepReason::OpenDelegatedTask), Some(&6));
+
+    // a result owed after the plan keeps both threads at their recheck
+    state
+        .thread("first", 30)
+        .thread("late-boss", 20)
+        .subagent("late-sub", "late-boss", 20);
+    let (snapshot, plan) = plan_all(&setup);
+    let writer = Connection::open(setup.state_path()).unwrap();
+    let on_delete = |thread: &str| {
+        if thread == "first" {
+            writer
+                .execute(
+                    "INSERT INTO orchestration_v2_projection_subagents
+                     (subagent_id, thread_id, child_thread_id, status, payload_json)
+                     VALUES ('task-late', 'late-boss', 'late-sub', 'completed',
+                             json_object('completionDelivery', json_object('state', 'claimed')))",
+                    [],
+                )
+                .unwrap();
+        }
+    };
+    let mut recorder = Recorder {
+        deleted: Vec::new(),
+        on_delete: &on_delete,
+    };
+    let applied = apply(
+        &mut Guard {
+            state: &setup.state_path(),
+            cutoff: Utc::now() - chrono::Duration::days(7),
+            homebased: &mut || Ok(References::default()),
+        },
+        &snapshot,
+        &plan,
+        &plan.order,
+        &mut recorder,
+        &|| false,
+    );
+    assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+    assert_eq!(recorder.deleted.first().map(String::as_str), Some("first"));
+    assert!(
+        !recorder
+            .deleted
+            .iter()
+            .any(|thread| thread.starts_with("late-")),
+        "{:?}",
+        recorder.deleted
+    );
+}
+
+#[test]
+fn a_watch_that_ended_with_its_callback_still_owed_keeps_its_caller() {
+    let setup = Setup::new();
+    setup
+        .state()
+        .thread("owed-caller", 20)
+        .thread("settled-caller", 20)
+        .thread("target", 20);
+    setup.ended_watch("owed-caller", "target", false);
+    setup.ended_watch("settled-caller", "target", true);
+
+    let pass = planned(setup.pass(&T3Rule::default(), PassMode::DryRun));
+    let mut deleted = ids(&pass);
+    deleted.sort_unstable();
+    assert_eq!(deleted, ["settled-caller", "target"]);
+    assert_eq!(pass.kept.get(&T3KeepReason::Homebased), Some(&1));
+}
+
+#[test]
+fn a_pending_merge_back_keeps_its_source_and_target() {
+    let setup = Setup::new();
+    let state = setup.state();
+    state
+        .thread("merge-source", 20)
+        .thread("merge-target", 20)
+        .thread("merged-source", 20)
+        .thread("merged-target", 20)
+        .sql(
+            "INSERT INTO orchestration_v2_projection_context_transfers
+             (context_transfer_id, source_thread_id, target_thread_id, type, status)
+             VALUES ('t-1', 'merge-source', 'merge-target', 'merge_back', 'pending'),
+                    ('t-2', 'merged-source', 'merged-target', 'merge_back', 'consumed')",
+            &[],
+        );
+
+    let pass = planned(setup.pass(&T3Rule::default(), PassMode::DryRun));
+    let mut deleted = ids(&pass);
+    deleted.sort_unstable();
+    assert_eq!(deleted, ["merged-source", "merged-target"]);
+    assert_eq!(pass.kept.get(&T3KeepReason::PendingMergeBack), Some(&2));
+
+    // a merge-back started after the plan keeps both threads at their recheck
+    state
+        .thread("first", 30)
+        .thread("late-source", 20)
+        .thread("late-target", 20);
+    let (snapshot, plan) = plan_all(&setup);
+    let writer = Connection::open(setup.state_path()).unwrap();
+    let on_delete = |thread: &str| {
+        if thread == "first" {
+            writer
+                .execute(
+                    "INSERT INTO orchestration_v2_projection_context_transfers
+                     (context_transfer_id, source_thread_id, target_thread_id, type, status)
+                     VALUES ('t-3', 'late-source', 'late-target', 'merge_back', 'pending')",
+                    [],
+                )
+                .unwrap();
+        }
+    };
+    let mut recorder = Recorder {
+        deleted: Vec::new(),
+        on_delete: &on_delete,
+    };
+    let applied = apply(
+        &mut Guard {
+            state: &setup.state_path(),
+            cutoff: Utc::now() - chrono::Duration::days(7),
+            homebased: &mut || Ok(References::default()),
+        },
+        &snapshot,
+        &plan,
+        &plan.order,
+        &mut recorder,
+        &|| false,
+    );
+    assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+    assert_eq!(recorder.deleted.first().map(String::as_str), Some("first"));
+    assert!(
+        !recorder
+            .deleted
+            .iter()
+            .any(|thread| thread.starts_with("late-")),
+        "{:?}",
+        recorder.deleted
+    );
+}
+
+#[test]
+fn a_t3_too_old_to_purge_deletes_nothing_and_leaves_the_pass_incomplete() {
+    if !curl_available() {
+        return;
+    }
+    // T3 0.1.11 speaks protocol 2 but deletes without purging the history
+    for version in [Some("0.1.11"), Some("0.1.12-beta.1"), Some("next"), None] {
+        let setup = Setup::new();
+        let state = mixed_state(&setup);
+        let server = setup.serve_version(&[], version);
+
+        let report = setup.pass(&T3Rule::default(), PassMode::Apply);
+        assert!(!report.completed(), "{version:?}: {report:?}");
+        let pass = planned(report);
+        assert!(pass.deleted.is_empty(), "{version:?}");
+        assert!(pass.unavailable.is_some(), "{version:?}");
+        assert_eq!(server.seen().sockets, 0, "{version:?}");
+        assert_eq!(state.deleted(), HashSet::from(["gone".to_owned()]));
+    }
+
+    for version in ["0.1.12", "0.2.0"] {
+        let setup = Setup::new();
+        let _state = mixed_state(&setup);
+        let _server = setup.serve_version(&[], Some(version));
+        let report = setup.pass(&T3Rule::default(), PassMode::Apply);
+        assert!(report.completed(), "{version}: {report:?}");
+        assert_eq!(planned(report).deleted.len(), 5, "{version}");
+    }
+}
+
+#[test]
+fn a_thread_homebased_names_after_the_plan_is_not_deleted() {
+    let setup = Setup::new();
+    setup
+        .state()
+        .thread("first", 30)
+        .thread("watched-later", 25)
+        .thread("tasked-later", 24)
+        .session("tasked-later", TASK_SESSION)
+        .thread("last", 20);
+    let (snapshot, plan) = plan_all(&setup);
+    assert_eq!(plan.order.len(), 4);
+
+    // a watch and a task submitted while the pass deletes
+    let on_delete = |thread: &str| {
+        if thread == "first" {
+            setup.watch("watched-later");
+            setup.running_task(TASK_SESSION);
+        }
+    };
+    let mut recorder = Recorder {
+        deleted: Vec::new(),
+        on_delete: &on_delete,
+    };
+    let checkouts = setup.t3.dir.path().join("checkouts");
+    let applied = apply(
+        &mut Guard {
+            state: &setup.state_path(),
+            cutoff: Utc::now() - chrono::Duration::days(7),
+            homebased: &mut || {
+                let facts = setup
+                    .store
+                    .retention_facts(&checkouts)
+                    .map_err(|error| error.to_string())?;
+                References::read(&setup.store, &facts)
+            },
+        },
+        &snapshot,
+        &plan,
+        &plan.order,
+        &mut recorder,
+        &|| false,
+    );
+    assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+    assert_eq!(recorder.deleted, ["first", "last"]);
 }

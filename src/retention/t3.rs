@@ -19,7 +19,9 @@
 //!   dependents it keeps, deletes dependents first, and rechecks each thread
 //!   right before its delete
 //! - The purge skips a deleted thread that a live run fork still inherits
-//!   from, or whose open delegated task a live parent still reads
+//!   from, or whose open delegated task a live parent still reads, or that a
+//!   `merge_back` context transfer into a live thread still reads, so a pass
+//!   keeps both ends of a merge-back not yet consumed
 //! - Freed pages go to SQLite's freelist. T3 returns them to the filesystem
 //!   only when the file has `auto_vacuum = INCREMENTAL`; an older file needs
 //!   one `t3 doctor --fix` with T3 stopped, which the report points out
@@ -33,7 +35,8 @@
 //! - A finished subagent's result reaches its parent later:
 //!   `orchestration_v2_projection_subagents.completion_delivery_state` stays
 //!   `pending` or `claimed` until then. A provider-native subagent has none,
-//!   and T3 before `0.1.13` has no such column
+//!   and T3 before `0.1.13` keeps it only at `$.completionDelivery.state` of
+//!   the row's `payload_json`
 //! - A thread with `delegatedFrom` runs a task another machine delegated; that
 //!   machine reads its result from here later and leaves no receipt here
 //! - Background work outlives the run that started it: a command, monitor,
@@ -234,9 +237,12 @@ pub enum T3KeepReason {
     /// monitor, tool, or subagent, a provider background task, or a pull
     /// request watch
     BackgroundWork,
-    /// homebased still names it: an open child-thread link, a live watch, a
-    /// sleeping thread, a live service, or a task or job not yet ended and
-    /// reported
+    /// A merge-back from it or into it has not been consumed: its target
+    /// still reads the source's history
+    PendingMergeBack,
+    /// homebased still names it: an open child-thread link, a live watch or
+    /// one whose last event has not reached its caller, a sleeping thread, a
+    /// live service, or a task or job not yet ended and reported
     Homebased,
     /// It was active within `max_age`
     Recent,
@@ -261,6 +267,7 @@ impl T3KeepReason {
             Self::OpenDelegatedTask => "open_delegated_task",
             Self::PendingEffects => "pending_effects",
             Self::BackgroundWork => "background_work",
+            Self::PendingMergeBack => "pending_merge_back",
             Self::Homebased => "homebased",
             Self::Recent => "recent",
             Self::KeptLast => "kept_last",
@@ -277,7 +284,7 @@ impl T3KeepReason {
 pub(super) fn run(
     env: &T3Env,
     store: &Store,
-    facts: &RetentionFacts,
+    checkout_root: &Path,
     rule: &T3Rule,
     mode: PassMode,
     stop: &dyn Fn() -> bool,
@@ -311,7 +318,15 @@ pub(super) fn run(
         Ok(snapshot) => snapshot,
         Err(reason) => return T3Report::Skipped { reason },
     };
-    let references = match References::read(store, facts) {
+    // work submitted while homebased's own output was scanned can name an
+    // old thread, so the facts are read here, after that scan
+    let mut homebased = || -> Result<References, String> {
+        let facts = store
+            .retention_facts(checkout_root)
+            .map_err(|error| error.to_string())?;
+        References::read(store, &facts)
+    };
+    let references = match homebased() {
         Ok(references) => references,
         Err(error) => {
             return T3Report::Skipped {
@@ -335,15 +350,12 @@ pub(super) fn run(
         PassMode::Apply => {
             let cutoff = now - chrono::Duration::from_std(rule.max_age).unwrap_or_default();
             let mut deleter = RpcDeleter::new(env);
-            outcome = apply(
-                &state,
-                &snapshot,
-                &plan,
-                &selected,
+            let mut guard = Guard {
+                state: &state,
                 cutoff,
-                &mut deleter,
-                stop,
-            );
+                homebased: &mut homebased,
+            };
+            outcome = apply(&mut guard, &snapshot, &plan, &selected, &mut deleter, stop);
             deleter.finish();
         }
     }
@@ -434,6 +446,17 @@ impl References {
                 WatchTarget::Session { session, .. } => references.add(&session.to_string()),
             }
         }
+        // a `--once` watch ends in the check that queues its last event, which
+        // still goes to its caller
+        for (watch, _) in store
+            .pending_watch_events()
+            .map_err(|error| error.to_string())?
+        {
+            references.add(&watch.caller.to_string());
+            if let Some(caller) = &watch.caller_t3 {
+                references.add(caller);
+            }
+        }
         for link in store.thread_links().map_err(|error| error.to_string())? {
             // a child that has reported, or was put away, waits on nothing
             let reported = link.report_received
@@ -460,6 +483,15 @@ impl References {
 
     fn names(&self, id: &str) -> bool {
         self.0.contains(&id.to_ascii_lowercase())
+    }
+
+    /// Whether homebased names the T3 thread `id` or an agent session of it
+    fn names_thread(&self, snapshot: &Snapshot, id: &str) -> bool {
+        self.names(id)
+            || snapshot
+                .sessions
+                .get(id)
+                .is_some_and(|sessions| sessions.iter().any(|session| self.names(session)))
     }
 }
 
@@ -495,6 +527,8 @@ struct Snapshot {
     open_tasks: HashSet<String>,
     pending_effects: HashSet<String>,
     background_work: HashSet<String>,
+    /// Sources and targets of merge-backs not yet consumed
+    merging: HashSet<String>,
     /// Agent session ids of each thread's provider threads
     sessions: HashMap<String, Vec<String>>,
     storage: T3Storage,
@@ -503,17 +537,12 @@ struct Snapshot {
 const RUN_DONE: &str = "('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')";
 const REQUEST_DONE: &str = "('resolved', 'expired', 'cancelled')";
 const TASK_DONE: &str = "('completed', 'failed', 'cancelled', 'interrupted')";
-// T3 settles a task only once its result reached the parent; a provider-native
-// subagent has no delivery state, and one a later T3 adds counts as owed
-const DELIVERY_OWED: &str = "(completion_delivery_state IS NOT NULL
-     AND completion_delivery_state NOT IN ('acknowledged', 'delivered', 'disposed'))";
 
 /// What a pass reads differently across the T3 versions it supports
 #[derive(Debug, Clone, Copy)]
 struct Schema {
-    /// T3 `0.1.13` records whether a finished task's result reached its
-    /// parent; an older T3 has no such record, so it owes no result a pass
-    /// could see
+    /// T3 `0.1.13` copies whether a finished task's result reached its parent
+    /// into its own column; an older T3 keeps it only in the payload
     delivery_state: bool,
 }
 
@@ -528,13 +557,25 @@ impl Schema {
         Ok(Self { delivery_state })
     }
 
-    /// SQL true for a subagent row whose result T3 still owes its parent
-    const fn delivery_owed(self) -> &'static str {
-        if self.delivery_state {
-            DELIVERY_OWED
+    /// SQL true for a subagent row, aliased `row`, whose result T3 still owes
+    /// its parent
+    ///
+    /// T3 settles a task only once its result reached the parent; a
+    /// provider-native subagent has no delivery state, and one a later T3 adds
+    /// counts as owed. The payload path is the one T3's migration `075` copies
+    /// into the column
+    fn delivery_owed(self, row: &str) -> String {
+        let state = if self.delivery_state {
+            format!("{row}.completion_delivery_state")
         } else {
-            "0"
-        }
+            format!(
+                "(CASE WHEN json_valid({row}.payload_json)
+                  THEN json_extract({row}.payload_json, '$.completionDelivery.state') END)"
+            )
+        };
+        format!(
+            "({state} IS NOT NULL AND {state} NOT IN ('acknowledged', 'delivered', 'disposed'))"
+        )
     }
 }
 // the first two lines match the predicate of T3's
@@ -595,6 +636,21 @@ const WATCHED: &str = "(CASE WHEN json_valid(t.payload_json)
      AND json_type(link.value, '$.watch') IS NOT NULL
      AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'";
 
+// a merge-back still to reach its target reads its source; T3's purge keeps
+// a deleted source only while the transfer is `pending`, and a resolved one
+// its target has not consumed, or a status a later T3 adds, counts as pending
+const MERGE_PENDING: &str = "type = 'merge_back' AND target_thread_id IS NOT NULL
+     AND status NOT IN ('consumed', 'failed', 'superseded')";
+
+fn merging_sql() -> String {
+    format!(
+        "SELECT source_thread_id FROM orchestration_v2_projection_context_transfers
+         WHERE {MERGE_PENDING}
+         UNION SELECT target_thread_id FROM orchestration_v2_projection_context_transfers
+         WHERE {MERGE_PENDING}"
+    )
+}
+
 const FORKS_SQL: &str = "SELECT source_thread_id, target_thread_id
      FROM orchestration_v2_projection_context_transfers WHERE type = 'fork'";
 
@@ -645,13 +701,13 @@ fn pending_requests_sql() -> String {
 // reads the result from here whenever it is back, with no receipt here; T3
 // sets `delegatedFrom` at launch, so the plan alone sees it
 fn open_tasks_sql(schema: Schema) -> String {
-    let owed = schema.delivery_owed();
+    let owed = schema.delivery_owed("s");
     format!(
         "SELECT s.child_thread_id FROM orchestration_v2_projection_subagents s
          JOIN orchestration_v2_projection_threads p ON p.thread_id = s.thread_id
          WHERE s.child_thread_id IS NOT NULL AND p.deleted_at IS NULL
            AND (s.status NOT IN {TASK_DONE} OR {owed})
-         UNION SELECT thread_id FROM orchestration_v2_projection_subagents
+         UNION SELECT s.thread_id FROM orchestration_v2_projection_subagents s
          WHERE {owed}
          UNION SELECT thread_id FROM orchestration_v2_projection_threads
          WHERE deleted_at IS NULL AND CASE WHEN json_valid(payload_json)
@@ -746,6 +802,7 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
     let open_tasks = ids(&open_tasks_sql(schema), "subagents")?;
     let pending_effects = ids(&pending_effects_sql(), "effect outbox")?;
     let background_work = ids(&background_work_sql(), "background work")?;
+    let merging = ids(&merging_sql(), "context transfers")?;
     let storage = read_storage(&db).map_err(|error| failed("page counts", error))?;
 
     Ok(Snapshot {
@@ -757,6 +814,7 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
         open_tasks,
         pending_effects,
         background_work,
+        merging,
         sessions,
         storage,
     })
@@ -961,11 +1019,7 @@ fn own_reason(
         return Some(T3KeepReason::Unreadable);
     };
     let id = thread.id.as_str();
-    let named = references.names(id)
-        || snapshot
-            .sessions
-            .get(id)
-            .is_some_and(|sessions| sessions.iter().any(|session| references.names(session)));
+    let named = references.names_thread(snapshot, id);
     let reason = if activity.pinned {
         T3KeepReason::Pinned
     } else if activity.snoozed_until.is_some_and(|until| until > now) {
@@ -982,6 +1036,8 @@ fn own_reason(
         T3KeepReason::PendingEffects
     } else if snapshot.background_work.contains(id) {
         T3KeepReason::BackgroundWork
+    } else if snapshot.merging.contains(id) {
+        T3KeepReason::PendingMergeBack
     } else if named {
         T3KeepReason::Homebased
     } else if age(now, activity.last) < rule.max_age {
@@ -1068,13 +1124,22 @@ impl Deleter for RpcDeleter<'_> {
     }
 }
 
+/// What each delete is rechecked against right before it is sent
+struct Guard<'a> {
+    /// T3's `statev2.sqlite`
+    state: &'a Path,
+    /// A thread active after this is not idle enough to delete
+    cutoff: DateTime<Utc>,
+    /// Reads what homebased names now
+    homebased: &'a mut dyn FnMut() -> Result<References, String>,
+}
+
 /// Delete `selected` in order, rechecking each right before its delete
 fn apply(
-    state: &Path,
+    guard: &mut Guard<'_>,
     snapshot: &Snapshot,
     plan: &Plan,
     selected: &[usize],
-    cutoff: DateTime<Utc>,
     deleter: &mut dyn Deleter,
     stop: &dyn Fn() -> bool,
 ) -> Applied {
@@ -1083,7 +1148,7 @@ fn apply(
         applied.unavailable = Some(reason);
         return applied;
     }
-    let (db, schema) = match connect(state) {
+    let (db, schema) = match connect(guard.state) {
         Ok(connected) => connected,
         Err(reason) => {
             applied.unavailable = Some(reason);
@@ -1103,7 +1168,17 @@ fn apply(
         {
             continue;
         }
-        match recheck(&db, schema, &thread.id, cutoff, &gone) {
+        // work submitted to homebased since the plan can name this thread
+        let named =
+            (guard.homebased)().map(|references| references.names_thread(snapshot, &thread.id));
+        let fresh = named.and_then(|named| {
+            if named {
+                Ok(false)
+            } else {
+                recheck(&db, schema, &thread.id, guard.cutoff, &gone)
+            }
+        });
+        match fresh {
             Ok(true) => {}
             Ok(false) => continue,
             Err(error) => {
@@ -1160,7 +1235,7 @@ const DEPENDENTS_SQL: &str = concat!(
 );
 
 fn busy_sql(schema: Schema) -> String {
-    let owed = schema.delivery_owed();
+    let owed = schema.delivery_owed("s");
     format!(
         "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
                         WHERE thread_id = ?1 AND status NOT IN {RUN_DONE})
@@ -1173,8 +1248,10 @@ fn busy_sql(schema: Schema) -> String {
                         JOIN orchestration_v2_projection_threads p ON p.thread_id = s.thread_id
                         WHERE s.child_thread_id = ?1 AND p.deleted_at IS NULL
                           AND (s.status NOT IN {TASK_DONE} OR {owed}))
-             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents
-                        WHERE thread_id = ?1 AND {owed})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
+                        WHERE s.thread_id = ?1 AND {owed})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers
+                        WHERE {MERGE_PENDING} AND (source_thread_id = ?1 OR target_thread_id = ?1))
              OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
                         WHERE thread_id = ?1 AND {EFFECT_BUSY})
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items item

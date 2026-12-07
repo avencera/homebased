@@ -27,11 +27,11 @@ const LISTED: usize = 15;
 /// T3 threads idle longer than `retention.t3.max_age` (7 days by default) are
 /// deleted through T3's own `thread.delete`, at most `retention.t3.batch_limit`
 /// per pass, so T3 purges their history. Pinned, snoozed, running, waiting, and
-/// recent threads, threads with background work or an undelivered subagent
-/// result, threads homebased still uses, and threads whose subagents or side
-/// chats are kept are never deleted. `gc` exits non-zero when T3's state is
-/// unreadable or T3 is unreachable with threads to delete, but not on a machine
-/// without T3 Code
+/// recent threads, threads with background work, an undelivered subagent
+/// result, or an unconsumed merge-back, threads homebased still uses, and
+/// threads whose subagents or side chats are kept are never deleted. `gc` exits
+/// non-zero when T3's state is unreadable, or T3 is unreachable or older than
+/// 0.1.12 with threads to delete, but not on a machine without T3 Code
 #[derive(Debug, Args)]
 #[command(after_help = crate::cli::AFTER_HELP)]
 pub struct GcArgs {
