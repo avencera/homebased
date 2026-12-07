@@ -298,12 +298,9 @@ fn configure_curl_proxies(
             .filter(|value| !value.is_empty())
     };
     let no_proxy_raw = read("no_proxy").or_else(|| read("NO_PROXY"));
-    if no_proxy_raw
-        .as_deref()
-        .is_some_and(|raw| raw.split(',').any(|entry| entry.trim() == "*"))
-    {
+    if no_proxy_raw.as_deref().is_some_and(|raw| raw.trim() == "*") {
         // reqwest's NoProxy `*` only matches hostnames, not IP literals; curl
-        // treats `*` as bypassing proxies for every host and IP address
+        // treats exact `*` as bypassing proxies for every host and IP address
         return builder;
     }
     let no_proxy = no_proxy_raw.and_then(|value| NoProxy::from_string(&value));
@@ -875,15 +872,17 @@ mod tests {
         let proxy_hits = Arc::new(AtomicUsize::new(0));
         let proxy_hits_srv = Arc::clone(&proxy_hits);
         let proxy_server = thread::spawn(move || {
-            let (mut stream, _) = proxy_listener.accept().unwrap();
-            proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy",
-                )
-                .unwrap();
+            for _ in 0..2 {
+                let (mut stream, _) = proxy_listener.accept().unwrap();
+                proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy",
+                    )
+                    .unwrap();
+            }
         });
 
         let proxy_url = format!("http://{proxy_addr}");
@@ -946,6 +945,19 @@ mod tests {
             .unwrap();
         assert_eq!(res.body, "origin");
 
+        // NO_PROXY=*,localhost must not disable proxies for unmatched IPs (matches curl)
+        let list_wildcard_client =
+            super::build_client_with_env(false, super::ProxyMode::Env, |key| match key {
+                "http_proxy" => Some(proxy_url.clone()),
+                "NO_PROXY" => Some("*,localhost".into()),
+                _ => None,
+            })
+            .unwrap();
+        let res = super::execute_request(&list_wildcard_client, &make_req(&origin_url))
+            .await
+            .unwrap();
+        assert_eq!(res.body, "proxy");
+
         // lowercase http_proxy without no_proxy routes through the proxy
         let lower_client =
             super::build_client_with_env(false, super::ProxyMode::Env, |key| match key {
@@ -961,7 +973,7 @@ mod tests {
         origin_server.join().unwrap();
         proxy_server.join().unwrap();
         assert_eq!(origin_hits.load(Ordering::SeqCst), 4);
-        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
     }
 
     fn closed_addr() -> std::net::SocketAddr {

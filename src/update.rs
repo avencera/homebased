@@ -706,7 +706,9 @@ mod tests {
                     .unwrap();
                 builder.finish().unwrap();
             }
-            let mid = raw_tar.len() / 2;
+            // split inside the 512-byte-header + file payload so bytes from both
+            // gzip members are required to reconstruct the executable
+            let mid = 520;
             let mut combined = Vec::new();
             for part in [&raw_tar[..mid], &raw_tar[mid..]] {
                 let mut enc =
