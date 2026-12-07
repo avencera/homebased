@@ -14,9 +14,7 @@ use super::{
     DatabaseReport, Entry, EntryState, GcReport, KeepReason, KindReport, OutputKind, Owner,
     PruneFailure, PruneReason, PrunedEntry, RetentionConfig, Verdict, plan,
 };
-use crate::daemon::compaction_log::{
-    MAX_LOG_BYTES, rotate_compaction_log, rotate_if_oversized, rotated_path,
-};
+use crate::daemon::compaction_log::{MAX_LOG_BYTES, rotate_if_oversized, rotated_path};
 use crate::error::AppError;
 use crate::home::{Home, MESSAGE_DELIVERY_LOCK, RUNNER_LOCK_FILE};
 use crate::machine::MachineId;
@@ -456,7 +454,7 @@ fn maintain_logs(
     failures: &mut Vec<PruneFailure>,
 ) {
     let compaction = home.compaction_log_path();
-    if let Err(error) = rotate_compaction_log(&compaction, MAX_LOG_BYTES) {
+    if let Err(error) = rotate_if_oversized(&compaction, MAX_LOG_BYTES) {
         failures.push(PruneFailure {
             path: compaction.clone(),
             error: error.to_string(),

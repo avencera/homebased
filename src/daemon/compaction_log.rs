@@ -8,10 +8,12 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
+use nix::fcntl::{Flock, FlockArg};
 use serde::Serialize;
 use tracing::warn;
 
@@ -21,10 +23,6 @@ use crate::t3::{ProviderThread, WakeOutcome};
 
 /// Maximum size of an append-only log file before rotating it to `<file>.1`
 pub(crate) const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
-
-/// Serializes rotation and appends to `compactions.jsonl` within one process so
-/// concurrent writers never double-rotate a fresh file
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Path of the single rotated backup kept beside `path` (`<name>.1`)
 #[must_use]
@@ -36,27 +34,46 @@ pub(crate) fn rotated_path(path: &Path) -> PathBuf {
 
 /// Rotate `path` to `<path>.1` when it is a regular file of at least `max_bytes`
 ///
-/// POSIX rename is atomic, so a concurrent `O_APPEND` writer that already opened
-/// `path` finishes writing into the rotated file and the next open starts fresh
+/// Takes an advisory exclusive `flock` on the file inode and re-checks the path's
+/// `(dev, ino)` before renaming, so concurrent writers or CLI `gc` passes never
+/// double-rotate a newly created log. POSIX rename is atomic, so an `O_APPEND`
+/// writer that already opened `path` finishes writing into the rotated file and
+/// the next open starts fresh
 pub(crate) fn rotate_if_oversized(path: &Path, max_bytes: u64) -> io::Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
+    let initial = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    if !meta.is_file() || meta.len() < max_bytes {
+    if !initial.is_file() || initial.len() < max_bytes {
+        return Ok(false);
+    }
+    let file = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.dev() != initial.dev() || opened.ino() != initial.ino() {
+        return Ok(false);
+    }
+    let locked = Flock::lock(file, FlockArg::LockExclusive)
+        .map_err(|(_, errno)| io::Error::from_raw_os_error(errno as i32))?;
+    let current = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !current.is_file()
+        || current.dev() != opened.dev()
+        || current.ino() != opened.ino()
+        || current.len() < max_bytes
+    {
         return Ok(false);
     }
     fs::rename(path, rotated_path(path))?;
+    drop(locked);
     Ok(true)
-}
-
-/// Rotate `compactions.jsonl` under the writer lock when it reaches `max_bytes`
-pub(crate) fn rotate_compaction_log(path: &Path, max_bytes: u64) -> io::Result<bool> {
-    let _guard = WRITE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    rotate_if_oversized(path, max_bytes)
 }
 
 /// What asked for a compaction
@@ -165,9 +182,6 @@ fn append_record(path: &Path, line: &Record<'_>, max_bytes: u64) {
         .map_err(io::Error::other)
         .and_then(|mut json| {
             json.push('\n');
-            let _guard = WRITE_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = rotate_if_oversized(path, max_bytes);
             // one append-mode write per line, so the scan and the dashboard never interleave
             OpenOptions::new()
