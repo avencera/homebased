@@ -48,7 +48,9 @@ use self::session::{DeleteError, Session};
 use super::{DAY, PassMode, age};
 use crate::domain::TaskId;
 use crate::queue::JobId;
+use crate::queue::delivery::JobSubmission;
 use crate::store::{RetentionFacts, ServiceState, Standing, Store};
+use crate::submission::SubmissionState;
 use crate::t3::T3Env;
 use crate::thread_watch::WatchTarget;
 
@@ -308,29 +310,38 @@ impl References {
             }
         }
         // work running on another machine, or held here, has only its route,
-        // which still owes its thread a callback
-        let live = |standing: &Standing| matches!(standing, Standing::Live(_));
-        for (&task, _) in facts
-            .task_routes
-            .iter()
-            .filter(|(_, standing)| live(standing))
-        {
+        // which still owes its thread a callback; an executor's refusal went
+        // back to the caller, and nothing follows it
+        for (&task, standing) in &facts.task_routes {
+            if !matches!(standing, Standing::Live(_)) {
+                continue;
+            }
             let route = store
                 .origin_route_by_task(TaskId(task))
                 .map_err(|error| error.to_string())?;
-            if let Some(route) = route {
+            if let Some(route) = route
+                && !matches!(route.submission, SubmissionState::Rejected { .. })
+            {
                 references.add(&route.thread.to_string());
             }
         }
-        for (&job, _) in facts
-            .job_routes
-            .iter()
-            .filter(|(_, standing)| live(standing))
-        {
-            if let Some(route) = store
-                .job_route(JobId::from_uuid(job))
-                .map_err(|error| error.to_string())?
-            {
+        // a job route's standing follows its delivered events, which can all
+        // be settled while the job still runs, so only its final event or a
+        // refusal ends it
+        for &job in facts.job_routes.keys() {
+            let job = JobId::from_uuid(job);
+            let Some(route) = store.job_route(job).map_err(|error| error.to_string())? else {
+                continue;
+            };
+            let open = match route.submission {
+                JobSubmission::Held | JobSubmission::Unknown => true,
+                JobSubmission::Accepted => store
+                    .job_final_event(job)
+                    .map_err(|error| error.to_string())?
+                    .is_none(),
+                JobSubmission::Rejected { .. } | JobSubmission::Ended { .. } => false,
+            };
+            if open {
                 references.add(&route.thread.to_string());
             }
         }

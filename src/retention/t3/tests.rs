@@ -21,6 +21,9 @@ use super::{
 use crate::child_thread::{Lineage, LinkEnd, LinkId};
 use crate::domain::{TaskEnv, TaskId, ThreadId};
 use crate::machine::MachineId;
+use crate::queue::JobId;
+use crate::queue::delivery::{JobRoute, JobSubmission};
+use crate::queue::spec::JobSpec;
 use crate::retention::PassMode;
 use crate::spec::NormalizedSpec;
 use crate::store::Store;
@@ -436,6 +439,10 @@ impl Setup {
 
     /// A task running on another machine, which has only its route here
     fn remote_task(&self, thread: &str) {
+        self.remote_task_as(thread, SubmissionState::AcceptanceUnknown);
+    }
+
+    fn remote_task_as(&self, thread: &str, submission: SubmissionState) {
         let spec: NormalizedSpec = serde_json::from_value(json!({
             "api_version": 1,
             "thread": thread,
@@ -453,7 +460,7 @@ impl Setup {
             thread: spec.thread,
             callback: callback(),
             spec,
-            submission: SubmissionState::AcceptanceUnknown,
+            submission,
             last_execution_state: None,
             last_updated_at: Utc::now(),
             last_accepted_seq: 0,
@@ -469,6 +476,59 @@ impl Setup {
                 ],
             )
             .unwrap();
+    }
+
+    /// A job accepted by a queue on another machine, whose events so far are
+    /// all delivered; `finished` stores its final event in the inbox
+    fn remote_job(&self, thread: &str, finished: bool) {
+        let spec = JobSpec::parse_value(&json!({
+            "api_version": 1, "thread": thread,
+            "name": "remote job", "cwd": "/tmp", "priority": "low", "preempt": { "mode": "wait" },
+            "workload": { "type": "task", "command": ["/bin/true"] }
+        }))
+        .unwrap();
+        let route = JobRoute {
+            job: JobId::new(),
+            origin: MachineId::new(),
+            authority: MachineId::new(),
+            thread: spec.thread,
+            digest: spec.digest().unwrap(),
+            spec,
+            callback: callback(),
+            target: None,
+            submission: JobSubmission::Accepted,
+            after: None,
+            owes_final_event: false,
+            submitted_at: None,
+            placement: None,
+            rerun: None,
+            cancel_requested: false,
+        };
+        let seq = i64::from(finished);
+        self.store_conn
+            .execute(
+                "INSERT INTO resource_job_routes (job_id, route_json, accepted_seq, settled_seq)
+                 VALUES (?1, ?2, ?3, ?3)",
+                params![
+                    route.job.to_string(),
+                    serde_json::to_string(&route).unwrap(),
+                    seq
+                ],
+            )
+            .unwrap();
+        if finished {
+            let event = json!({
+                "origin": route.origin, "authority": route.authority, "digest": route.digest,
+                "event": { "job": route.job, "seq": 1, "event": "JOB_SUCCEEDED",
+                           "at": stamp(days_ago(15)) }
+            });
+            self.store_conn
+                .execute(
+                    "INSERT INTO resource_job_inbox (job_id, seq, event_json) VALUES (?1, 1, ?2)",
+                    params![route.job.to_string(), event.to_string()],
+                )
+                .unwrap();
+        }
     }
 
     fn live_service(&self, owner: &str) {
@@ -976,4 +1036,34 @@ fn every_status_t3_may_add_keeps_its_thread_busy() {
     };
     assert_eq!(reason("new-run-status"), Some(T3KeepReason::ActiveRun));
     assert_eq!(reason("done"), None);
+}
+
+#[test]
+fn remote_work_keeps_its_thread_until_it_ends_or_is_refused() {
+    let setup = Setup::new();
+    let sessions = [
+        ("running-job", "11111111-1111-4111-8111-111111111111"),
+        ("finished-job", "22222222-2222-4222-8222-222222222222"),
+        ("accepted-task", "33333333-3333-4333-8333-333333333333"),
+        ("refused-task", "44444444-4444-4444-8444-444444444444"),
+    ];
+    let state = setup.state();
+    for (thread, session) in sessions {
+        state.thread(thread, 20).session(thread, session);
+    }
+    setup.remote_job(sessions[0].1, false);
+    setup.remote_job(sessions[1].1, true);
+    setup.remote_task_as(sessions[2].1, SubmissionState::Accepted);
+    setup.remote_task_as(
+        sessions[3].1,
+        SubmissionState::Rejected {
+            reason: "invalid_spec".into(),
+        },
+    );
+
+    let pass = planned(setup.pass(&T3Rule::default(), PassMode::DryRun));
+    let mut deleted = ids(&pass);
+    deleted.sort_unstable();
+    assert_eq!(deleted, ["finished-job", "refused-task"]);
+    assert_eq!(pass.kept.get(&T3KeepReason::Homebased), Some(&2));
 }
