@@ -1408,7 +1408,7 @@ fn connect(userdata: &Path) -> Result<Server, ApiFailure> {
 
 /// Fail unless the server at `origin` speaks [`ORCHESTRATION_PROTOCOL`]
 fn require_protocol(origin: &str) -> Result<(), ApiFailure> {
-    let response = crate::http::send(&HttpRequest {
+    let response = crate::http::send_direct(&HttpRequest {
         method: HttpMethod::Get,
         url: &format!("{origin}/.well-known/t3/environment"),
         bearer: None,

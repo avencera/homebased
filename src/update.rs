@@ -194,80 +194,131 @@ fn map_download_error(url: &str, error: DownloadError) -> AppError {
 }
 
 fn extract_archive(archive: &Path, dest: &Path) -> Result<(), AppError> {
-    let file = std::fs::File::open(archive)?;
-    let decoder = GzDecoder::new(file);
-    let mut tar = Archive::new(decoder);
-    let entries = tar.entries().map_err(|error| AppError::Internal {
-        message: format!("could not read release archive: {error}"),
-    })?;
+    extract_archive_with_limit(archive, dest, MAX_EXTRACTED_BYTES)
+}
 
-    let mut total_extracted = 0_u64;
-    for entry in entries {
-        let entry = entry.map_err(|error| AppError::Internal {
-            message: format!("invalid release archive entry: {error}"),
-        })?;
-        let raw_path = entry.path().map_err(|error| AppError::Internal {
-            message: format!("invalid path in release archive: {error}"),
-        })?;
-        let relative = sanitize_archive_path(&raw_path)?;
-        let entry_type = entry.header().entry_type();
+/// Bounds total decompressed bytes read from the gzip stream, covering tar
+/// headers, PAX/GNU extended metadata, file payloads, and trailing padding
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
 
-        match entry_type {
-            EntryType::Directory => {
-                if !relative.as_os_str().is_empty() {
-                    std::fs::create_dir_all(dest.join(&relative))?;
-                }
-            }
-            EntryType::Regular => {
-                if relative.as_os_str().is_empty() {
-                    return Err(AppError::Internal {
-                        message: "release archive contains a file with an empty path".into(),
-                    });
-                }
-                let size = entry.header().size().map_err(|error| AppError::Internal {
-                    message: format!("invalid entry size in release archive: {error}"),
-                })?;
-                let next_total = total_extracted
-                    .checked_add(size)
-                    .filter(|total| *total <= MAX_EXTRACTED_BYTES)
-                    .ok_or_else(|| AppError::Internal {
-                        message: format!(
-                            "release archive exceeds the {MAX_EXTRACTED_BYTES}-byte extracted size limit"
-                        ),
-                    })?;
-                let mode = entry.header().mode().map_err(|error| AppError::Internal {
-                    message: format!("invalid entry permissions in release archive: {error}"),
-                })?;
-                let target = dest.join(&relative);
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut out = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)?;
-                let remaining = MAX_EXTRACTED_BYTES.saturating_sub(total_extracted);
-                let copied = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out)?;
-                if copied > remaining {
-                    return Err(AppError::Internal {
-                        message: format!(
-                            "release archive exceeds the {MAX_EXTRACTED_BYTES}-byte extracted size limit"
-                        ),
-                    });
-                }
-                out.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
-                total_extracted = next_total.max(total_extracted.saturating_add(copied));
-            }
-            other => {
-                return Err(AppError::Internal {
-                    message: format!(
-                        "release archive contains unsupported entry type {other:?} for {}",
-                        raw_path.display()
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.limit.saturating_sub(self.read);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "release archive exceeds the {}-byte decompressed size limit",
+                        self.limit
                     ),
-                });
+                )),
+            };
+        }
+        let cap = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.read = self.read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+fn extract_archive_with_limit(archive: &Path, dest: &Path, limit: u64) -> Result<(), AppError> {
+    let file = std::fs::File::open(archive)?;
+    let decoder = BoundedReader::new(GzDecoder::new(file), limit);
+    let mut tar = Archive::new(decoder);
+
+    {
+        let entries = tar.entries().map_err(|error| AppError::Internal {
+            message: format!("could not read release archive: {error}"),
+        })?;
+
+        for entry in entries {
+            let mut entry = entry.map_err(|error| AppError::Internal {
+                message: format!("invalid release archive entry: {error}"),
+            })?;
+            let raw_path = entry.path().map_err(|error| AppError::Internal {
+                message: format!("invalid path in release archive: {error}"),
+            })?;
+            let relative = sanitize_archive_path(&raw_path)?;
+            let entry_type = entry.header().entry_type();
+
+            match entry_type {
+                EntryType::Directory => {
+                    if !relative.as_os_str().is_empty() {
+                        std::fs::create_dir_all(dest.join(&relative))?;
+                    }
+                }
+                EntryType::Regular => {
+                    if relative.as_os_str().is_empty() {
+                        return Err(AppError::Internal {
+                            message: "release archive contains a file with an empty path".into(),
+                        });
+                    }
+                    let size = entry.header().size().map_err(|error| AppError::Internal {
+                        message: format!("invalid entry size in release archive: {error}"),
+                    })?;
+                    if size > limit {
+                        return Err(AppError::Internal {
+                            message: format!(
+                                "release archive exceeds the {limit}-byte decompressed size limit"
+                            ),
+                        });
+                    }
+                    let mode = entry.header().mode().map_err(|error| AppError::Internal {
+                        message: format!("invalid entry permissions in release archive: {error}"),
+                    })?;
+                    let target = dest.join(&relative);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let mut out = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)?;
+                    std::io::copy(&mut entry, &mut out).map_err(|error| AppError::Internal {
+                        message: format!("could not extract release archive: {error}"),
+                    })?;
+                    out.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+                }
+                other => {
+                    return Err(AppError::Internal {
+                        message: format!(
+                            "release archive contains unsupported entry type {other:?} for {}",
+                            raw_path.display()
+                        ),
+                    });
+                }
             }
         }
     }
+
+    // tar stops at its end-of-archive marker; drain through gzip EOF so CRC32
+    // and ISIZE trailers are verified while still respecting the byte limit
+    let mut reader = tar.into_inner();
+    std::io::copy(&mut reader, &mut std::io::sink()).map_err(|error| AppError::Internal {
+        message: format!("release archive failed gzip integrity check: {error}"),
+    })?;
 
     Ok(())
 }
@@ -590,6 +641,54 @@ mod tests {
         }
         let err = extract_archive(&symlink, out.path()).unwrap_err();
         assert!(err.to_string().contains("unsupported entry type"), "{err}");
+    }
+
+    #[test]
+    fn extract_archive_verifies_gzip_trailer_and_bounds_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("valid.tar.gz");
+        write_tar_gz(&valid, &[("homebased", b"#!/bin/sh\necho ok\n", 0o755)]);
+        let bytes = fs::read(&valid).unwrap();
+
+        // damaged gzip CRC32 checksum in the 8-byte trailer
+        let mut bad_crc = bytes.clone();
+        let crc_idx = bad_crc.len() - 6;
+        bad_crc[crc_idx] ^= 0xff;
+        let bad_crc_path = dir.path().join("bad-crc.tar.gz");
+        fs::write(&bad_crc_path, &bad_crc).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = extract_archive(&bad_crc_path, out.path()).unwrap_err();
+        assert!(err.to_string().contains("gzip integrity"), "{err}");
+
+        // truncated gzip trailer
+        let truncated_path = dir.path().join("truncated.tar.gz");
+        fs::write(&truncated_path, &bytes[..bytes.len() - 4]).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = extract_archive(&truncated_path, out.path()).unwrap_err();
+        assert!(err.to_string().contains("gzip integrity"), "{err}");
+
+        // oversized PAX extended metadata header must hit the decompressed stream limit
+        let pax_path = dir.path().join("big-pax.tar.gz");
+        {
+            let file = fs::File::create(&pax_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let big_comment = "x".repeat(16 * 1024);
+            builder
+                .append_pax_extensions([("comment", big_comment.as_bytes())])
+                .unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "homebased", b"tiny".as_slice())
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let err = super::extract_archive_with_limit(&pax_path, out.path(), 4096).unwrap_err();
+        assert!(err.to_string().contains("decompressed size limit"), "{err}");
     }
 
     #[test]

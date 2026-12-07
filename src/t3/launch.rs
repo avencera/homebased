@@ -676,7 +676,7 @@ fn set_icon(env: &T3Env, project_id: &str, change: &IconChange) -> Result<(), La
         "projectId": project_id,
         "projectIcon": icon,
     });
-    let response = http::send(&HttpRequest {
+    let response = http::send_direct(&HttpRequest {
         method: HttpMethod::Post,
         url: &format!("{}{PROJECT_MUTATE_PATH}", server.origin),
         bearer: Some(&token.value),

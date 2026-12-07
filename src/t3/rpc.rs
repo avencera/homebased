@@ -138,7 +138,7 @@ impl Write for DeadlineStream {
 }
 
 fn issue_ticket(origin: &str, token: &str, timeout: Duration) -> Result<String, ApiFailure> {
-    let response = http::send(&HttpRequest {
+    let response = http::send_direct(&HttpRequest {
         method: HttpMethod::Post,
         url: &format!("{origin}/api/auth/websocket-ticket"),
         bearer: Some(token),

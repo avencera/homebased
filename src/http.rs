@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
+use reqwest::{NoProxy, Proxy};
 use tokio::io::AsyncWriteExt;
 
 /// Maximum response body captured by [`send`] and [`send_async`]
@@ -159,20 +160,31 @@ impl BlockingBridge {
     }
 }
 
+/// Proxy behavior for a pooled client
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyMode {
+    /// Follow curl-compatible environment proxy variables (ignoring uppercase `HTTP_PROXY`)
+    Env,
+    /// Connect directly without any proxy (for local daemons such as T3)
+    Direct,
+}
+
 /// Per-runtime pool cache so production keeps one lock-free shared client and
 /// parallel `#[tokio::test]` runtimes never share idle pools across dropped reactors
 struct ClientCache {
     primary: OnceLock<(tokio::runtime::Id, reqwest::Client)>,
     overflow: RwLock<HashMap<tokio::runtime::Id, reqwest::Client>>,
     follow_redirects: bool,
+    proxy_mode: ProxyMode,
 }
 
 impl ClientCache {
-    fn new(follow_redirects: bool) -> Self {
+    fn new(follow_redirects: bool, proxy_mode: ProxyMode) -> Self {
         Self {
             primary: OnceLock::new(),
             overflow: RwLock::new(HashMap::new()),
             follow_redirects,
+            proxy_mode,
         }
     }
 
@@ -181,7 +193,7 @@ impl ClientCache {
             .ok()
             .map(|handle| handle.id())
         else {
-            return build_client(self.follow_redirects);
+            return build_client(self.follow_redirects, self.proxy_mode);
         };
 
         if let Some((primary_id, primary_client)) = self.primary.get() {
@@ -189,7 +201,7 @@ impl ClientCache {
                 return Ok(primary_client.clone());
             }
         } else {
-            let client = build_client(self.follow_redirects)?;
+            let client = build_client(self.follow_redirects, self.proxy_mode)?;
             let (primary_id, primary_client) = self.primary.get_or_init(|| (id, client));
             if *primary_id == id {
                 return Ok(primary_client.clone());
@@ -203,7 +215,7 @@ impl ClientCache {
             }
         }
 
-        let client = build_client(self.follow_redirects)?;
+        let client = build_client(self.follow_redirects, self.proxy_mode)?;
         let mut guard = self
             .overflow
             .write()
@@ -217,12 +229,23 @@ impl ClientCache {
 
 fn api_client() -> Result<reqwest::Client, String> {
     static CACHE: OnceLock<ClientCache> = OnceLock::new();
-    CACHE.get_or_init(|| ClientCache::new(false)).client()
+    CACHE
+        .get_or_init(|| ClientCache::new(false, ProxyMode::Env))
+        .client()
+}
+
+fn direct_api_client() -> Result<reqwest::Client, String> {
+    static CACHE: OnceLock<ClientCache> = OnceLock::new();
+    CACHE
+        .get_or_init(|| ClientCache::new(false, ProxyMode::Direct))
+        .client()
 }
 
 fn redirect_client() -> Result<reqwest::Client, String> {
     static CACHE: OnceLock<ClientCache> = OnceLock::new();
-    CACHE.get_or_init(|| ClientCache::new(true)).client()
+    CACHE
+        .get_or_init(|| ClientCache::new(true, ProxyMode::Env))
+        .client()
 }
 
 fn ensure_rustls_provider() {
@@ -230,7 +253,15 @@ fn ensure_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn build_client(follow_redirects: bool) -> Result<reqwest::Client, String> {
+fn build_client(follow_redirects: bool, proxy_mode: ProxyMode) -> Result<reqwest::Client, String> {
+    build_client_with_env(follow_redirects, proxy_mode, |key| std::env::var(key).ok())
+}
+
+fn build_client_with_env(
+    follow_redirects: bool,
+    proxy_mode: ProxyMode,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<reqwest::Client, String> {
     ensure_rustls_provider();
     let policy = if follow_redirects {
         Policy::limited(MAX_REDIRECTS)
@@ -238,53 +269,110 @@ fn build_client(follow_redirects: bool) -> Result<reqwest::Client, String> {
         // API calls carry bearer tokens and must not silently follow redirects
         Policy::none()
     };
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
+        // disable reqwest's default env matcher so uppercase HTTP_PROXY cannot hijack plain HTTP
+        .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
         .redirect(policy)
-        .user_agent(USER_AGENT)
+        .user_agent(USER_AGENT);
+    if proxy_mode == ProxyMode::Env {
+        builder = configure_curl_proxies(builder, env);
+    }
+    builder
         .build()
         .map_err(|error| format!("could not initialize HTTP client: {error}"))
 }
 
+/// Apply curl's environment proxy rules: lowercase `http_proxy` only (ignoring
+/// CGI `HTTP_PROXY`), `https_proxy`/`HTTPS_PROXY`, `all_proxy`/`ALL_PROXY`, and
+/// `no_proxy`/`NO_PROXY`
+fn configure_curl_proxies(
+    mut builder: reqwest::ClientBuilder,
+    env: impl Fn(&str) -> Option<String>,
+) -> reqwest::ClientBuilder {
+    let read = |key: &str| {
+        env(key)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let no_proxy = read("no_proxy")
+        .or_else(|| read("NO_PROXY"))
+        .and_then(|value| NoProxy::from_string(&value));
+
+    if let Some(url) = read("http_proxy").map(normalize_proxy_url)
+        && let Ok(proxy) = Proxy::http(url)
+    {
+        builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+    }
+    if let Some(url) = read("https_proxy")
+        .or_else(|| read("HTTPS_PROXY"))
+        .map(normalize_proxy_url)
+        && let Ok(proxy) = Proxy::https(url)
+    {
+        builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+    }
+    if let Some(url) = read("all_proxy")
+        .or_else(|| read("ALL_PROXY"))
+        .map(normalize_proxy_url)
+        && let Ok(proxy) = Proxy::all(url)
+    {
+        builder = builder.proxy(proxy.no_proxy(no_proxy));
+    }
+    builder
+}
+
+fn normalize_proxy_url(raw: String) -> String {
+    if raw.contains("://") {
+        raw
+    } else {
+        format!("http://{raw}")
+    }
+}
+
 /// Send an async HTTP request using the shared pooled `reqwest::Client`
 pub(crate) async fn send_async(request: &HttpRequest<'_>) -> Result<HttpResponse, String> {
-    let json_bytes = request
-        .json_body
-        .map(serde_json::to_vec)
-        .transpose()
-        .map_err(|error| format!("could not encode JSON request body: {error}"))?;
-    let owned = OwnedRequest {
-        method: request.method,
-        url: request.url.to_owned(),
-        bearer: request.bearer.map(str::to_owned),
-        json_bytes,
-        timeout: request.timeout,
-    };
+    let owned = own_request(request)?;
     let client = api_client()?;
     execute_request(&client, &owned).await
 }
 
 /// Send a blocking HTTP request backed by the shared pooled `reqwest::Client`
 pub(crate) fn send(request: &HttpRequest<'_>) -> Result<HttpResponse, String> {
+    send_blocking(request, ProxyMode::Env)
+}
+
+/// Send a blocking HTTP request directly, bypassing all proxy environment variables
+pub(crate) fn send_direct(request: &HttpRequest<'_>) -> Result<HttpResponse, String> {
+    send_blocking(request, ProxyMode::Direct)
+}
+
+fn send_blocking(request: &HttpRequest<'_>, proxy_mode: ProxyMode) -> Result<HttpResponse, String> {
+    let owned = own_request(request)?;
+    let bridge = BlockingBridge::get()?;
+    bridge.run(async move {
+        let client = match proxy_mode {
+            ProxyMode::Env => api_client()?,
+            ProxyMode::Direct => direct_api_client()?,
+        };
+        execute_request(&client, &owned).await
+    })?
+}
+
+fn own_request(request: &HttpRequest<'_>) -> Result<OwnedRequest, String> {
     let json_bytes = request
         .json_body
         .map(serde_json::to_vec)
         .transpose()
         .map_err(|error| format!("could not encode JSON request body: {error}"))?;
-    let owned = OwnedRequest {
+    Ok(OwnedRequest {
         method: request.method,
         url: request.url.to_owned(),
         bearer: request.bearer.map(str::to_owned),
         json_bytes,
         timeout: request.timeout,
-    };
-    let bridge = BlockingBridge::get()?;
-    bridge.run(async move {
-        let client = api_client()?;
-        execute_request(&client, &owned).await
-    })?
+    })
 }
 
 /// Follow redirects on `url` and return the final effective URL
@@ -742,7 +830,7 @@ mod tests {
     #[test]
     fn format_reqwest_error_redacts_token_when_present() {
         let closed = closed_addr();
-        let client = super::build_client(false).unwrap();
+        let client = super::build_client(false, super::ProxyMode::Direct).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -753,6 +841,107 @@ mod tests {
         let formatted = format_reqwest_error("HTTP request", &err, Some("tok_secret_99"));
         assert!(!formatted.contains("tok_secret_99"), "{formatted}");
         assert!(formatted.contains("[redacted]"), "{formatted}");
+    }
+
+    #[tokio::test]
+    async fn env_proxy_ignores_uppercase_http_proxy_and_honors_lowercase_and_no_proxy() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_hits_srv = Arc::clone(&origin_hits);
+        let origin_server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = origin_listener.accept().unwrap();
+                origin_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\norigin",
+                    )
+                    .unwrap();
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let proxy_server = thread::spawn(move || {
+            let (mut stream, _) = proxy_listener.accept().unwrap();
+            proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy",
+                )
+                .unwrap();
+        });
+
+        let proxy_url = format!("http://{proxy_addr}");
+        let origin_url = format!("http://{origin_addr}/check");
+        let make_req = |url: &str| super::OwnedRequest {
+            method: HttpMethod::Get,
+            url: url.to_owned(),
+            bearer: Some("bearer-secret".into()),
+            json_bytes: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        // uppercase HTTP_PROXY must be ignored for plain HTTP (matches curl)
+        let upper_client =
+            super::build_client_with_env(false, super::ProxyMode::Env, |key| match key {
+                "HTTP_PROXY" => Some(proxy_url.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let res = super::execute_request(&upper_client, &make_req(&origin_url))
+            .await
+            .unwrap();
+        assert_eq!(res.body, "origin");
+
+        // Direct mode ignores even lowercase http_proxy and ALL_PROXY
+        let direct_client =
+            super::build_client_with_env(false, super::ProxyMode::Direct, |key| match key {
+                "http_proxy" | "ALL_PROXY" => Some(proxy_url.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let res = super::execute_request(&direct_client, &make_req(&origin_url))
+            .await
+            .unwrap();
+        assert_eq!(res.body, "origin");
+
+        // lowercase http_proxy with matching no_proxy bypasses the proxy
+        let no_proxy_client =
+            super::build_client_with_env(false, super::ProxyMode::Env, |key| match key {
+                "http_proxy" => Some(proxy_url.clone()),
+                "no_proxy" => Some("127.0.0.1".into()),
+                _ => None,
+            })
+            .unwrap();
+        let res = super::execute_request(&no_proxy_client, &make_req(&origin_url))
+            .await
+            .unwrap();
+        assert_eq!(res.body, "origin");
+
+        // lowercase http_proxy without no_proxy routes through the proxy
+        let lower_client =
+            super::build_client_with_env(false, super::ProxyMode::Env, |key| match key {
+                "http_proxy" => Some(proxy_url.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let res = super::execute_request(&lower_client, &make_req(&origin_url))
+            .await
+            .unwrap();
+        assert_eq!(res.body, "proxy");
+
+        origin_server.join().unwrap();
+        proxy_server.join().unwrap();
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
     }
 
     fn closed_addr() -> std::net::SocketAddr {

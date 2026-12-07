@@ -282,7 +282,7 @@ fn authority(origin: &str) -> Option<&str> {
 
 /// Require a server whose `thread.delete` this pass knows and that purges
 fn require_server(origin: &str) -> Result<(), String> {
-    let response = http::send(&HttpRequest {
+    let response = http::send_direct(&HttpRequest {
         method: HttpMethod::Get,
         url: &format!("{origin}/.well-known/t3/environment"),
         bearer: None,
@@ -518,7 +518,7 @@ impl Drop for Revoker {
 }
 
 fn issue_ticket(origin: &str, token: &str) -> Result<String, String> {
-    let response = http::send(&HttpRequest {
+    let response = http::send_direct(&HttpRequest {
         method: HttpMethod::Post,
         url: &format!("{origin}/api/auth/websocket-ticket"),
         bearer: Some(token),
