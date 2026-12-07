@@ -706,11 +706,15 @@ struct RawRetention {
     #[serde(default)]
     min_age: Option<String>,
     #[serde(default)]
+    history_max_age: Option<String>,
+    #[serde(default)]
     tasks: RawRecordRule,
     #[serde(default)]
     jobs: RawRecordRule,
     #[serde(default)]
     services: RawRecordRule,
+    #[serde(default)]
+    messages: RawLimits,
     #[serde(default)]
     ci: RawLimits,
     #[serde(default)]
@@ -768,6 +772,24 @@ impl RawRetention {
                 humantime::format_duration(crate::retention::MIN_AGE_FLOOR)
             ));
         }
+        match self.history_max_age {
+            Some(raw) if raw.eq_ignore_ascii_case("off") => {
+                config.history_max_age = None;
+            }
+            Some(raw) => {
+                let max_age = positive_duration("retention.history_max_age", &raw)?;
+                if max_age < config.min_age {
+                    return Err(format!(
+                        "retention.history_max_age must be at least retention.min_age ({})",
+                        humantime::format_duration(config.min_age)
+                    ));
+                }
+                config.history_max_age = Some(max_age);
+            }
+            None => {
+                config.history_max_age = config.history_max_age.map(|d| d.max(config.min_age));
+            }
+        }
         self.tasks.apply("retention.tasks", &mut config.tasks)?;
         self.jobs.apply("retention.jobs", &mut config.jobs)?;
         // a section added after a config set min_age above its default
@@ -778,6 +800,11 @@ impl RawRetention {
         }
         self.services
             .apply("retention.services", &mut config.services)?;
+        if self.messages.max_age.is_none() {
+            config.messages.max_age = config.messages.max_age.max(config.min_age);
+        }
+        self.messages
+            .apply("retention.messages", &mut config.messages)?;
         self.ci.apply("retention.ci", &mut config.ci)?;
         // like services, an unset t3 max_age follows a raised min_age up
         if self.t3.max_age.is_none() {
@@ -794,6 +821,7 @@ impl RawRetention {
             ("tasks", config.tasks.limits),
             ("jobs", config.jobs.limits),
             ("services", config.services.limits),
+            ("messages", config.messages),
             ("ci", config.ci),
         ] {
             // min_age is the floor under every limit, so a lower max_age
@@ -1676,6 +1704,62 @@ mod tests {
             below.is_err_and(|error| error.to_string().contains("retention.t3.max_age")),
             "a t3 max_age below min_age is refused for itself"
         );
+    }
+
+    #[test]
+    fn history_and_message_retention_settings_parse_and_validate() {
+        use std::time::Duration;
+
+        let defaults = Config::parse("").unwrap().retention;
+        assert_eq!(
+            defaults.history_max_age,
+            Some(Duration::from_secs(90 * 86_400))
+        );
+        assert_eq!(defaults.messages.max_age, Duration::from_secs(14 * 86_400));
+        assert_eq!(defaults.messages.max_size, None);
+
+        let custom = Config::parse(
+            "[retention]\nhistory_max_age = \"30d\"\n\
+             [retention.messages]\nmax_age = \"5d\"\nmax_size_gib = 1\n",
+        )
+        .unwrap()
+        .retention;
+        assert_eq!(
+            custom.history_max_age,
+            Some(Duration::from_secs(30 * 86_400))
+        );
+        assert_eq!(custom.messages.max_age, Duration::from_secs(5 * 86_400));
+        assert_eq!(custom.messages.max_size, Some(1024 * 1024 * 1024));
+
+        let off = Config::parse("[retention]\nhistory_max_age = \"off\"\n")
+            .unwrap()
+            .retention;
+        assert_eq!(off.history_max_age, None);
+
+        // raising min_age past 90d raises unset history_max_age and messages.max_age too
+        let raised = Config::parse(
+            "[retention]\nmin_age = \"100d\"\n\
+             [retention.tasks]\nmax_age = \"100d\"\n\
+             [retention.jobs]\nmax_age = \"100d\"\n\
+             [retention.ci]\nmax_age = \"100d\"\n",
+        )
+        .unwrap()
+        .retention;
+        assert_eq!(
+            raised.history_max_age,
+            Some(Duration::from_secs(100 * 86_400))
+        );
+        assert_eq!(raised.messages.max_age, Duration::from_secs(100 * 86_400));
+
+        for bad in [
+            "[retention]\nhistory_max_age = \"2d\"\n",
+            "[retention]\nhistory_max_age = \"0s\"\n",
+            "[retention]\nhistory_max_age = \"never\"\n",
+            "[retention.messages]\nmax_age = \"2d\"\n",
+            "[retention.messages]\nmax_size_gib = 0\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

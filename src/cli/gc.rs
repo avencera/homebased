@@ -14,15 +14,20 @@ use crate::retention::{GcReport, OutputKind, T3Pass, T3Report};
 /// Largest pruned entries a human report lists
 const LISTED: usize = 15;
 
-/// Prune the output of finished tasks, jobs, service runs, and idle CI slot
-/// clones now, and delete idle T3 Code threads
+/// Prune the output of finished tasks, jobs, service runs, direct-message
+/// delivery directories, and idle CI slot clones now, rotate oversized
+/// append-only logs, prune old terminal database history, and delete idle T3
+/// Code threads
 ///
 /// The daemon also does this on `retention.interval`. Only output whose task,
-/// job, or service run has ended, whose events are settled, and that no
-/// waiting task, job, chain, or sleeping thread still needs is pruned. A
-/// pruned task keeps its row, events, and reports, and `task log` says when
-/// its output went. A pruned service run loses its row and log together, and
-/// each standing service keeps its newest 32 runs.
+/// job, service run, or message has ended, whose events are settled, and that
+/// no waiting task, job, chain, or sleeping thread still needs is pruned. A
+/// task whose output was pruned keeps its row, events, and reports until
+/// `retention.history_max_age` (90 days by default; `"off"` keeps rows
+/// indefinitely), while `task log` says when its output went. A pruned service
+/// run loses its row and log together, and each standing service keeps its
+/// newest 32 runs. Each applied pass also runs bounded incremental vacuum,
+/// passive WAL checkpoint, and `PRAGMA optimize`.
 ///
 /// T3 threads idle longer than `retention.t3.max_age` (7 days by default) are
 /// deleted through T3's own `thread.delete`, at most `retention.t3.batch_limit`
@@ -90,14 +95,37 @@ fn print_human(report: &GcReport) {
     }
 
     let database = report.database;
+    let history_note = if database.history_pruned > 0 {
+        let verb = if report.dry_run {
+            "would prune"
+        } else {
+            "pruned"
+        };
+        format!(", {verb} {} old history rows", database.history_pruned)
+    } else {
+        String::new()
+    };
+    let reclaimed_note = if database.reclaimed_bytes > 0 {
+        format!(
+            ", reclaimed {} via incremental vacuum",
+            size(database.reclaimed_bytes)
+        )
+    } else {
+        String::new()
+    };
     match database.vacuumed_bytes {
         Some(after) => println!(
-            "\ndatabase {} -> {} after vacuum",
+            "\ndatabase {} -> {} after vacuum{history_note}",
             size(database.bytes),
             size(after)
         ),
+        None if database.incremental_vacuum => println!(
+            "\ndatabase {}, {} free (incremental vacuum on){history_note}{reclaimed_note}",
+            size(database.bytes),
+            size(database.free_bytes)
+        ),
         None => println!(
-            "\ndatabase {}, {} free (`homebased gc --vacuum` returns it)",
+            "\ndatabase {}, {} free (`homebased gc --vacuum` compacts and enables incremental vacuum){history_note}",
             size(database.bytes),
             size(database.free_bytes)
         ),
@@ -215,6 +243,7 @@ const fn kind_label(kind: OutputKind) -> &'static str {
         OutputKind::Job => "jobs",
         OutputKind::Service => "services",
         OutputKind::Checkout => "ci",
+        OutputKind::Message => "messages",
     }
 }
 

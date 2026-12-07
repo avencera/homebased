@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::disk::{self, Usage};
 use super::{Entry, EntryState, LiveReason, OutputKind, Owner, Sibling};
 use crate::error::AppError;
-use crate::home::RUNNER_LOCK_FILE;
+use crate::home::{MESSAGE_DELIVERY_LOCK, RUNNER_LOCK_FILE};
 use crate::store::{RecordFact, RetentionFacts, ServiceFact, ServiceState, Standing};
 
 /// Where a pass looks
@@ -20,38 +20,66 @@ pub(super) struct Roots {
     pub(super) jobs: PathBuf,
     /// `services/`
     pub(super) services: PathBuf,
+    /// `messages/`
+    pub(super) messages: PathBuf,
     /// CI slot clone root
     pub(super) checkouts: PathBuf,
 }
 
+/// Measured entries plus directories skipped during inventory whose database
+/// rows must still be protected from history pruning
+#[derive(Debug, Default)]
+pub(super) struct Inventory {
+    /// Measured entries ready for planning
+    pub(super) entries: Vec<Entry>,
+    /// Task and job ids whose output directories exist on disk but could not be
+    /// measured or were left to event retention
+    pub(super) skipped_records: HashSet<Uuid>,
+    /// CI slot clones on disk whose directory could not be measured
+    pub(super) skipped_clones: Vec<PathBuf>,
+    /// Message ids whose directory exists on disk but could not be measured
+    pub(super) skipped_messages: HashSet<Uuid>,
+}
+
 /// Every entry under `roots`, measured, with its state from `facts`
 ///
-/// An entry that cannot be measured is skipped: it is never pruned blind
+/// An entry that cannot be measured is skipped: it is never pruned blind, and
+/// its id or clone path is recorded so history pruning keeps its database row
 pub(super) fn entries(
     roots: &Roots,
     facts: &RetentionFacts,
     stop: &dyn Fn() -> bool,
-) -> Result<Vec<Entry>, AppError> {
-    let mut entries = Vec::new();
+) -> Result<Inventory, AppError> {
+    let mut inventory = Inventory::default();
     for (id, path) in disk::uuid_dirs(&roots.tasks)? {
         if stop() {
-            return Ok(entries);
+            return Ok(inventory);
         }
-        entries.extend(task_entry(facts, id, path));
+        match task_entry(facts, id, path) {
+            Some(entry) => inventory.entries.push(entry),
+            None => {
+                inventory.skipped_records.insert(id);
+            }
+        }
     }
     for (id, path) in disk::uuid_dirs(&roots.jobs)? {
         if stop() {
-            return Ok(entries);
+            return Ok(inventory);
         }
-        entries.extend(job_entry(facts, id, path));
+        match job_entry(facts, id, path) {
+            Some(entry) => inventory.entries.push(entry),
+            None => {
+                inventory.skipped_records.insert(id);
+            }
+        }
     }
     let mut seen = HashSet::new();
     for (id, path) in disk::uuid_dirs(&roots.services)? {
         if stop() {
-            return Ok(entries);
+            return Ok(inventory);
         }
         seen.insert(id);
-        entries.extend(service_entry(facts, id, path));
+        inventory.entries.extend(service_entry(facts, id, path));
     }
     // a run whose worker never started has a row and no directory
     let mut bare: Vec<(&Uuid, &ServiceFact)> = facts
@@ -61,7 +89,7 @@ pub(super) fn entries(
         .collect();
     bare.sort_by_key(|(id, _)| **id);
     for (&id, fact) in bare {
-        entries.push(Entry {
+        inventory.entries.push(Entry {
             kind: OutputKind::Service,
             path: roots.services.join(id.to_string()),
             owner: Owner::Service { id },
@@ -71,12 +99,28 @@ pub(super) fn entries(
     }
     for (lane, path) in disk::slot_clones(&roots.checkouts)? {
         if stop() {
-            return Ok(entries);
+            return Ok(inventory);
         }
-        entries.extend(clone_entry(facts, lane, path));
+        let known_clone = facts.clones.contains_key(&path);
+        match clone_entry(facts, lane, path.clone()) {
+            Some(entry) => inventory.entries.push(entry),
+            None if known_clone => inventory.skipped_clones.push(path),
+            None => {}
+        }
+    }
+    for (id, path) in disk::uuid_dirs(&roots.messages)? {
+        if stop() {
+            return Ok(inventory);
+        }
+        match message_entry(facts, id, path) {
+            Some(entry) => inventory.entries.push(entry),
+            None => {
+                inventory.skipped_messages.insert(id);
+            }
+        }
     }
 
-    Ok(entries)
+    Ok(inventory)
 }
 
 fn task_entry(facts: &RetentionFacts, id: Uuid, path: PathBuf) -> Option<Entry> {
@@ -165,6 +209,45 @@ fn service_state(fact: &ServiceFact) -> EntryState {
             thread: fact.owner.map(|thread| Sibling { thread, ended }),
         },
     }
+}
+
+fn message_entry(facts: &RetentionFacts, id: Uuid, path: PathBuf) -> Option<Entry> {
+    let usage = disk::measure(&path).ok()?;
+    let state = if disk::lock_held(&path.join(MESSAGE_DELIVERY_LOCK)) {
+        EntryState::Live {
+            reason: LiveReason::Locked,
+        }
+    } else if path.join("t3-pending").exists() {
+        // durable record of an uncertain T3 send; removing it would let a retry fall back and duplicate
+        EntryState::Live {
+            reason: LiveReason::UnsettledEvents,
+        }
+    } else {
+        match facts.messages.get(&id).copied() {
+            Some(Standing::Live(reason)) => EntryState::Live { reason },
+            Some(Standing::Ended(at)) => EntryState::Ended {
+                at: at.max(usage.newest),
+                thread: None,
+            },
+            None => EntryState::Ended {
+                at: usage.newest,
+                thread: None,
+            },
+        }
+    };
+    let owner = if facts.messages.contains_key(&id) {
+        Owner::Message { id }
+    } else {
+        Owner::Unreferenced
+    };
+
+    Some(Entry {
+        kind: OutputKind::Message,
+        path,
+        owner,
+        bytes: usage.bytes,
+        state,
+    })
 }
 
 fn record_state(

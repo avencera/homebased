@@ -3,6 +3,8 @@
 //! The pass reads every fact in one read transaction, so a task cannot look
 //! ended in one query and running in another
 
+mod history;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +12,8 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use uuid::Uuid;
+
+pub(crate) use history::{HistoryGuards, HistoryPruneReport};
 
 use super::{Store, fmt_time, parse_time};
 use crate::domain::ThreadId;
@@ -113,6 +117,8 @@ pub(crate) struct RetentionFacts {
     pub(crate) needed: HashMap<Uuid, LiveReason>,
     /// Service rows
     pub(crate) services: HashMap<Uuid, ServiceFact>,
+    /// Direct-message delivery records (`messages/<id>`)
+    pub(crate) messages: HashMap<Uuid, Standing>,
     /// Tombstones
     pub(crate) pruned: HashSet<(OutputKind, Uuid)>,
     /// CI slot lanes by name
@@ -153,6 +159,17 @@ pub(crate) struct Tombstone {
 }
 
 const TERMINAL_TASK: &str = "status NOT IN ('queued', 'running')";
+
+/// Result of a passive WAL checkpoint
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WalCheckpoint {
+    /// Whether any frames could not be checkpointed due to concurrent readers or writers
+    pub(crate) busy: bool,
+    /// Total frames currently in the WAL file
+    pub(crate) log_frames: u64,
+    /// Frames copied back to the main database file
+    pub(crate) checkpointed_frames: u64,
+}
 
 /// Service rows with whether each has ended, owes an unsettled event, or is
 /// among its standing service's newest [`HISTORY`] runs, ranked the way
@@ -386,6 +403,16 @@ impl Store {
         })
     }
 
+    /// Whether message `id` is still scheduled for delivery (`waiting` or `sending`)
+    pub(crate) fn message_active(&self, id: Uuid) -> Result<bool, AppError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM scheduled_messages
+                 WHERE message_id = ?1 AND state IN ('waiting', 'sending'))",
+            [id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The database file's allocated and free bytes
     pub(crate) fn database_usage(&self) -> Result<(u64, u64), AppError> {
         let page_size: i64 = self
@@ -401,12 +428,61 @@ impl Store {
         Ok((bytes(pages), bytes(free)))
     }
 
-    /// Rebuild the database to return free pages to the filesystem, then
-    /// truncate the WAL; returns the new size in bytes
+    /// Whether `PRAGMA auto_vacuum` is set to `INCREMENTAL` (`2`)
+    pub(crate) fn auto_vacuum_incremental(&self) -> Result<bool, AppError> {
+        let mode: i64 = self
+            .conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+        Ok(mode == 2)
+    }
+
+    /// Reclaim up to `pages` free pages when `auto_vacuum = INCREMENTAL` is active,
+    /// returning the bytes returned to the filesystem
+    pub(crate) fn incremental_vacuum(&self, pages: u32) -> Result<u64, AppError> {
+        if pages == 0 || !self.auto_vacuum_incremental()? {
+            return Ok(0);
+        }
+        let before = self.database_usage()?.0;
+        // SQLite yields one step per reclaimed page, so step until done rather than using execute_batch
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+        drop(rows);
+        drop(stmt);
+        let after = self.database_usage()?.0;
+        Ok(before.saturating_sub(after))
+    }
+
+    /// Checkpoint WAL frames without blocking concurrent readers or writers
+    pub(crate) fn wal_checkpoint_passive(&self) -> Result<WalCheckpoint, AppError> {
+        let (busy, log, checkpointed): (i64, i64, i64) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+        Ok(WalCheckpoint {
+            busy: busy != 0,
+            log_frames: u64::try_from(log).unwrap_or(0),
+            checkpointed_frames: u64::try_from(checkpointed).unwrap_or(0),
+        })
+    }
+
+    /// Refresh SQLite query planner statistics for tables queried on this connection
+    pub(crate) fn optimize(&self) -> Result<(), AppError> {
+        self.conn.execute_batch("PRAGMA optimize;")?;
+        Ok(())
+    }
+
+    /// Rebuild the database with incremental auto-vacuum enabled to return free
+    /// pages to the filesystem, then truncate the WAL; returns the new size in bytes
     ///
-    /// It holds the database for the whole rebuild, so the daemon runs it only
-    /// on request, on its own store connection
+    /// Setting `auto_vacuum = INCREMENTAL` before `VACUUM` upgrades legacy
+    /// databases created with `auto_vacuum = NONE` on their next vacuum
     pub(crate) fn vacuum(&self) -> Result<u64, AppError> {
+        self.conn
+            .pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         self.conn.execute_batch("VACUUM")?;
         self.conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
@@ -425,6 +501,7 @@ fn read_facts(conn: &Connection, checkout_root: &Path) -> Result<RetentionFacts,
         job_routes,
         needed: needs.0,
         services: service_facts(conn)?,
+        messages: message_facts(conn)?,
         pruned: tombstones(conn)?,
         lanes: lane_facts(conn)?,
         clones: clone_uses(conn, checkout_root)?,
@@ -792,6 +869,55 @@ fn service_facts(conn: &Connection) -> Result<HashMap<Uuid, ServiceFact>, AppErr
             Ok((uuid(&id)?, ServiceFact { owner, state }))
         })
         .collect()
+}
+
+fn message_facts(conn: &Connection) -> Result<HashMap<Uuid, Standing>, AppError> {
+    let mut facts = HashMap::new();
+
+    let mut receipt_stmt = conn.prepare(
+        "SELECT message_id,
+                CASE WHEN json_valid(receipt_json)
+                     THEN json_extract(receipt_json, '$.delivered_at') END
+         FROM message_receipts",
+    )?;
+    let receipts = receipt_stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, delivered_at) in receipts {
+        let id = uuid(&id)?;
+        let at = delivered_at
+            .as_deref()
+            .and_then(|raw| parse_time(raw).ok())
+            .unwrap_or(DateTime::UNIX_EPOCH);
+        facts.insert(id, Standing::Ended(at));
+    }
+
+    let mut attempt_stmt = conn.prepare("SELECT message_id FROM message_attempts")?;
+    let attempts = attempt_stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in attempts {
+        let id = uuid(&id)?;
+        // unreceipted attempts are dated by their newest file on disk and
+        // protected while `delivery.lock` is held or within `max_age`
+        facts
+            .entry(id)
+            .or_insert(Standing::Ended(DateTime::UNIX_EPOCH));
+    }
+
+    let mut scheduled_stmt = conn.prepare(
+        "SELECT message_id FROM scheduled_messages WHERE state IN ('waiting', 'sending')",
+    )?;
+    let active = scheduled_stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in active {
+        facts.insert(uuid(&id)?, Standing::Live(LiveReason::UnsettledEvents));
+    }
+
+    Ok(facts)
 }
 
 fn tombstones(conn: &Connection) -> Result<HashSet<(OutputKind, Uuid)>, AppError> {
