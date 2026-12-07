@@ -516,7 +516,7 @@ fn reference(owned: &Owned) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use chrono::Utc;
@@ -600,8 +600,11 @@ mod tests {
         };
 
         let passes = Arc::new(AtomicUsize::new(0));
+        let last_live = Arc::new(AtomicBool::new(false));
         let passes_ref = Arc::clone(&passes);
-        let loop_task = tokio::spawn(run_with_observer(state.clone(), move |_| {
+        let live_ref = Arc::clone(&last_live);
+        let loop_task = tokio::spawn(run_with_observer(state.clone(), move |has_live| {
+            live_ref.store(has_live, Ordering::SeqCst);
             passes_ref.fetch_add(1, Ordering::SeqCst);
         }));
 
@@ -676,6 +679,15 @@ mod tests {
         .await
         .unwrap();
 
+        // wait until the liveness loop sees zero live services and drops back to idle
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while last_live.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
         // while a live service holds its lock, unrelated store writes must not
         // accelerate liveness scans past the 2s cadence
         let live_id = ServiceId::new();
@@ -723,8 +735,14 @@ mod tests {
         })
         .await
         .unwrap();
-        // wait until the active tick loop has observed the live service
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // wait until the liveness loop explicitly observes the live service
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !last_live.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
         let before_writes = passes.load(Ordering::SeqCst);
         for _ in 0..10 {
             call(&store, |reply| StoreMsg::SetServiceWorker {
@@ -736,8 +754,9 @@ mod tests {
             .unwrap();
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(
-            passes.load(Ordering::SeqCst) - before_writes <= 1,
+        assert_eq!(
+            passes.load(Ordering::SeqCst),
+            before_writes,
             "unrelated store writes accelerated liveness scans"
         );
 

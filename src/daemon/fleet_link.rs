@@ -679,14 +679,24 @@ impl FleetLink {
     pub fn dial(&self, state: &AppState, peer: EndpointAddr, longest_wait: Duration) {
         let (link, state) = (self.clone(), state.clone());
         tokio::spawn(async move {
+            let mut shutdown = state.shutdown.clone();
             let mut wait = RECONNECT;
             loop {
-                link.wait_until_unconnected(peer.id).await;
+                if *shutdown.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|requested| *requested) => return,
+                    () = link.wait_until_unconnected(peer.id) => {}
+                }
                 let connect = link.0.endpoint.connect(peer.clone(), FLEET_ALPN);
                 // a handshake begun while the peer was down can finish long
                 // after the peer dialed in; once its connection is attached
                 // this dial is only a second connection to settle
                 let attempt = tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|requested| *requested) => return,
                     attempt = connect => attempt,
                     () = link.wait_until_connected(peer.id) => continue,
                 };
@@ -697,6 +707,9 @@ impl FleetLink {
                         // that held resets the backoff
                         let opened = Instant::now();
                         serve_connection(&state, &link, connection.clone()).await;
+                        if *shutdown.borrow() {
+                            return;
+                        }
                         if opened.elapsed() >= SETTLE {
                             wait = RECONNECT;
                         }
@@ -709,7 +722,11 @@ impl FleetLink {
                     }
                     Err(error) => debug!("fleet link to {}: {error}", peer.id.fmt_short()),
                 }
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|requested| *requested) => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
                 if link.connected(peer.id) {
                     wait = RECONNECT;
                 } else {
@@ -967,9 +984,18 @@ async fn bind_endpoint(
         })
 }
 
-/// Accept connections until the endpoint closes
+/// Accept connections until shutdown or the endpoint closes
 pub(super) async fn serve(state: AppState, link: FleetLink) {
-    while let Some(incoming) = link.0.endpoint.accept().await {
+    let mut shutdown = state.shutdown.clone();
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|requested| *requested) => break,
+            incoming = link.0.endpoint.accept() => incoming,
+        };
+        let Some(incoming) = incoming else {
+            break;
+        };
         let (state, link) = (state.clone(), link.clone());
         tokio::spawn(async move {
             match incoming.await {
@@ -980,12 +1006,29 @@ pub(super) async fn serve(state: AppState, link: FleetLink) {
     }
 }
 
+async fn accept_stream(
+    connection: &Connection,
+    grant: Option<Grant>,
+) -> Option<(SendStream, RecvStream)> {
+    match grant {
+        Some(_) => connection.accept_bi().await.ok(),
+        None => tokio::time::timeout(ENROLL_WINDOW, connection.accept_bi())
+            .await
+            .ok()
+            .and_then(Result::ok),
+    }
+}
+
 /// Serve the streams a peer opens on `connection`, each by the peer's grant
 /// at the time it arrives
 async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connection) {
     let endpoint = connection.remote_id();
     let mut peer_api: Option<Router> = None;
+    let mut shutdown = state.shutdown.clone();
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         let grant = link.grant_of(endpoint);
         if grant.is_some() {
             if !link.attach(&connection) {
@@ -996,16 +1039,18 @@ async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connec
             break;
         }
 
-        let next = match grant {
-            Some(_) => connection.accept_bi().await.ok(),
-            None => tokio::time::timeout(ENROLL_WINDOW, connection.accept_bi())
-                .await
-                .ok()
-                .and_then(Result::ok),
+        // stop admitting new streams as soon as daemon shutdown begins
+        let next = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|requested| *requested) => break,
+            accepted = accept_stream(&connection, grant) => accepted,
         };
         let Some((send, recv)) = next else {
             break;
         };
+        if *shutdown.borrow() {
+            break;
+        }
         // the grant may have been revoked while this connection waited
         let current = link.grant_of(endpoint);
         if grant.is_some() && current.is_none() {
@@ -1084,26 +1129,37 @@ async fn serve_stream(
     mut shutdown: watch::Receiver<bool>,
     _guard: InFlightGuard,
 ) {
-    let io = TokioIo::new(tokio::io::join(recv, send));
-    let service = TowerToHyperService::new(router);
-    // a forwarded client may finish its side once the request is sent, and
-    // still waits for the answer
-    let conn = http1::Builder::new()
-        .half_close(true)
-        .serve_connection(io, service);
-    tokio::pin!(conn);
-    let wait_shutdown = async { shutdown.wait_for(|requested| *requested).await.is_ok() };
-    let served = tokio::select! {
-        result = &mut conn => result,
-        shutting_down = wait_shutdown => {
-            if shutting_down {
-                conn.as_mut().graceful_shutdown();
+    // created before moving `send` into hyper; resolves once the peer
+    // acknowledges all queued reply bytes or the stream is reset/lost
+    let acked = send.stopped();
+    let served = {
+        let io = TokioIo::new(tokio::io::join(recv, send));
+        let service = TowerToHyperService::new(router);
+        // a forwarded client may finish its side once the request is sent, and
+        // still waits for the answer
+        let conn = http1::Builder::new()
+            .half_close(true)
+            .serve_connection(io, service);
+        tokio::pin!(conn);
+        let wait_shutdown = async { shutdown.wait_for(|requested| *requested).await.is_ok() };
+        tokio::select! {
+            biased;
+            shutting_down = wait_shutdown => {
+                if shutting_down {
+                    conn.as_mut().graceful_shutdown();
+                }
+                conn.await
             }
-            conn.await
+            result = &mut conn => result,
         }
     };
-    if let Err(error) = served {
-        debug!("fleet link stream: {error}");
+    match served {
+        Ok(()) => {
+            // keep `_guard` alive until the peer acknowledges the queued reply
+            // bytes so `FleetLink::close` cannot discard an unread answer
+            let _ = tokio::time::timeout(CLOSE_WAIT, acked).await;
+        }
+        Err(error) => debug!("fleet link stream: {error}"),
     }
 }
 
@@ -1206,6 +1262,7 @@ mod tests {
     async fn grant_peer_serves_own_api_directly_without_web_listener() {
         use std::collections::BTreeSet;
         use std::net::SocketAddr;
+        use std::time::Duration;
 
         use ractor::Actor;
         use serde_json::Value;
@@ -1253,6 +1310,7 @@ mod tests {
             .await
             .unwrap();
         let (_tx, shutdown) = watch::channel(false);
+        let shutdown_tx = _tx;
         let (retention_handle, _rx) = retention::Retention::new(RetentionConfig::default());
 
         let config = IrohConfig {
@@ -1364,6 +1422,24 @@ mod tests {
                 reply.is_empty(),
                 "stranger got reply: {:?}",
                 String::from_utf8_lossy(&reply)
+            );
+        }
+
+        // once daemon shutdown starts, existing connections stop admitting new streams
+        let _ = shutdown_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok((mut send, mut recv)) = connection.open_bi().await {
+            let _ = send
+                .write_all(
+                    b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let reply =
+                tokio::time::timeout(Duration::from_millis(250), recv.read_to_end(64 * 1024)).await;
+            assert!(
+                matches!(reply, Err(_) | Ok(Err(_)))
+                    || matches!(reply, Ok(Ok(ref bytes)) if bytes.is_empty()),
+                "stream opened after shutdown should not receive a reply: {reply:?}"
             );
         }
 

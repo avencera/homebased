@@ -183,18 +183,24 @@ impl WakeMemory {
 }
 
 /// Signal sent to `watch_claude_sessions` when waiting Claude inbox items change
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct ClaudeWatchSignal {
     active: bool,
     generation: u64,
-    baseline: Option<RegistrySnapshot>,
+}
+
+#[derive(Default)]
+struct ClaudeWatchInner {
+    waiting: HashSet<TaskId>,
+    /// Intersected pre-lookup baselines not yet consumed by `watch_claude_sessions`
+    pending_baseline: Option<RegistrySnapshot>,
 }
 
 /// Shared gate enabling `watch_claude_sessions` only while Claude inbox items wait
 #[derive(Clone)]
 struct ClaudeWatchControl {
     sessions: PathBuf,
-    waiting: Arc<Mutex<HashSet<TaskId>>>,
+    inner: Arc<Mutex<ClaudeWatchInner>>,
     signal: watch::Sender<ClaudeWatchSignal>,
 }
 
@@ -204,7 +210,7 @@ impl ClaudeWatchControl {
         (
             Self {
                 sessions,
-                waiting: Arc::new(Mutex::new(HashSet::new())),
+                inner: Arc::new(Mutex::new(ClaudeWatchInner::default())),
                 signal,
             },
             rx,
@@ -216,54 +222,70 @@ impl ClaudeWatchControl {
     }
 
     fn mark_waiting(&self, id: TaskId, baseline: Option<RegistrySnapshot>) {
-        let mut waiting = self
-            .waiting
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        waiting.insert(id);
+        inner.waiting.insert(id);
+        // intersect concurrent baselines published before the watcher wakes so
+        // a later worker's newer snapshot cannot hide an earlier worker's restart
+        match (&mut inner.pending_baseline, baseline) {
+            (Some(existing), Some(next)) => {
+                existing.retain(|name, modified| next.get(name) == Some(modified));
+            }
+            (slot, Some(next)) => *slot = Some(next),
+            (_, None) => {}
+        }
         self.signal.send_modify(|state| {
             state.active = true;
             state.generation = state.generation.wrapping_add(1);
-            state.baseline = baseline;
         });
     }
 
+    fn take_baseline(&self) -> Option<RegistrySnapshot> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_baseline
+            .take()
+    }
+
     fn clear(&self, id: TaskId) {
-        let mut waiting = self
-            .waiting
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !waiting.remove(&id) {
+        if !inner.waiting.remove(&id) {
             return;
         }
-        let active = !waiting.is_empty();
+        let active = !inner.waiting.is_empty();
+        if !active {
+            inner.pending_baseline = None;
+        }
         self.signal.send_if_modified(|state| {
             if state.active == active {
                 return false;
             }
             state.active = active;
-            if !active {
-                state.baseline = None;
-            }
             true
         });
     }
 
     fn retain(&self, pending: &HashSet<TaskId>) {
-        let mut waiting = self
-            .waiting
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        waiting.retain(|id| pending.contains(id));
-        let active = !waiting.is_empty();
+        inner.waiting.retain(|id| pending.contains(id));
+        let active = !inner.waiting.is_empty();
+        if !active {
+            inner.pending_baseline = None;
+        }
         self.signal.send_if_modified(|state| {
             if state.active == active {
                 return false;
             }
             state.active = active;
-            if !active {
-                state.baseline = None;
-            }
             true
         });
     }
@@ -377,6 +399,7 @@ impl Actor for CallbackActor {
                 let handle = tokio::spawn(watch_claude_sessions(
                     sessions,
                     myself.clone(),
+                    control.clone(),
                     rx,
                     CLAUDE_REGISTRY_POLL,
                     CLAUDE_REGISTRY_SETTLE,
@@ -492,17 +515,18 @@ fn registry_snapshot(sessions: &Path) -> RegistrySnapshot {
 async fn watch_claude_sessions(
     sessions: PathBuf,
     callback: ActorRef<CallbackMsg>,
+    control: ClaudeWatchControl,
     mut signal: watch::Receiver<ClaudeWatchSignal>,
     poll_interval: Duration,
     settle: Duration,
 ) {
     loop {
         let initial = match signal.wait_for(|state| state.active).await {
-            Ok(state) => state.clone(),
+            Ok(state) => *state,
             Err(_) => return,
         };
         let mut generation = initial.generation;
-        let mut last = match initial.baseline {
+        let mut last = match control.take_baseline() {
             Some(snapshot) => snapshot,
             None => {
                 let dir = sessions.clone();
@@ -521,13 +545,13 @@ async fn watch_claude_sessions(
                     if changed.is_err() {
                         return;
                     }
-                    let state = signal.borrow_and_update().clone();
+                    let state = *signal.borrow_and_update();
                     if !state.active {
                         break;
                     }
                     if state.generation != generation {
                         generation = state.generation;
-                        if let Some(baseline) = state.baseline {
+                        if let Some(baseline) = control.take_baseline() {
                             // keep only entries identical in both views so neither an earlier
                             // waiting task's new session nor the new task's concurrent session
                             // can be hidden on the next poll
@@ -1461,6 +1485,7 @@ mod tests {
         let watcher = tokio::spawn(watch_claude_sessions(
             sessions.clone(),
             actor.clone(),
+            control.clone(),
             rx,
             Duration::from_millis(25),
             Duration::from_millis(10),
@@ -1522,6 +1547,27 @@ mod tests {
         fs::write(sessions.join("after-drain.json"), "{}").unwrap();
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(retries.load(Ordering::SeqCst), drained);
+
+        // two workers publishing mark_waiting back-to-back while the watcher is
+        // parked intersect their baselines so the earlier worker's session start
+        // is not hidden by the later worker's newer snapshot
+        let before_concurrent = retries.load(Ordering::SeqCst);
+        let task_d = TaskId::new();
+        let task_e = TaskId::new();
+        let snap_d = registry_snapshot(&sessions);
+        fs::write(sessions.join("session-for-d.json"), "{}").unwrap();
+        let snap_e = registry_snapshot(&sessions);
+        control.mark_waiting(task_d, Some(snap_d));
+        control.mark_waiting(task_e, Some(snap_e));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while retries.load(Ordering::SeqCst) <= before_concurrent {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        control.clear(task_d);
+        control.clear(task_e);
 
         watcher.abort();
         actor.stop(None);
