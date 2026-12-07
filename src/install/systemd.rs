@@ -10,6 +10,7 @@ use crate::install::{
     HostUnitState, WEB_LISTEN_ENV, agent_paths, binary_path, classify_configured_home,
     installer_path, web_listen_env,
 };
+use crate::pool::boot::{SYSTEMD_SERVICE_LIFETIME, SYSTEMD_UNIT_START_LIMITS};
 
 /// Unit file path.
 #[must_use]
@@ -114,20 +115,15 @@ fn render_with(
             quote_systemd_environment(CONFIG_ENV, &path.display().to_string())?
         ));
     }
-    // `OOMPolicy=stop`, the default, stops the daemon whenever the kernel
-    // OOM-kills any task in its cgroup, and every running task then waits for a
-    // restart to be adopted again; the task that was killed already ends alone
     Ok(format!(
         "[Unit]\n\
          Description=homebased task supervisor\n\
          After=default.target\n\
+         {SYSTEMD_UNIT_START_LIMITS}\
          \n\
          [Service]\n\
          ExecStart={} daemon serve --home {}\n\
-         KillMode=process\n\
-         OOMPolicy=continue\n\
-         Restart=on-failure\n\
-         TimeoutStopSec=15\n\
+         {SYSTEMD_SERVICE_LIFETIME}\
          {env_lines}\
          \n\
          [Install]\n\
@@ -416,6 +412,9 @@ mod tests {
         );
         assert!(text.contains("WantedBy=default.target"), "{text}");
         assert!(text.contains("Restart=on-failure"), "{text}");
+        assert!(text.contains("RestartSec=2"), "{text}");
+        assert!(text.contains("StartLimitIntervalSec=60"), "{text}");
+        assert!(text.contains("StartLimitBurst=10"), "{text}");
         assert!(text.contains("TimeoutStopSec=15"), "{text}");
         let exec = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
         assert!(exec.contains("/homebased") || exec.starts_with("ExecStart=/"));

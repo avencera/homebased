@@ -24,7 +24,7 @@ address = "http://training:7677"
 - `machine_name`: optional (defaults to hostname); must be unique across live machines.
 - Discovery defaults: `mdns = true`, `tailscale = false`, `tailscale_port = 7677` (setting `tailscale_port` requires `tailscale = true`).
 - `address`: HTTP base URL only (no HTTPS, path, query, or userinfo; default port `7677`). Accepted HTTP `Host` headers: `localhost`, single-label LAN names, `*.local`, `*.ts.net`, LAN/tailnet IPs, and the bind IP.
-- Every Fleet machine needs `HOMEBASED_WEB_LISTEN` set ([setup.md](setup.md#dashboard-listener)). Plain Fleet HTTP has no authentication (exposes Fleet routes and the dashboard file browser) — use only on a trusted LAN/tailnet, or use the iroh link below.
+- Every plain HTTP Fleet machine needs `HOMEBASED_WEB_LISTEN` set ([setup.md](setup.md#dashboard-listener)). Plain Fleet HTTP has no authentication (exposes Fleet routes and the dashboard file browser) — use only on a trusted LAN/tailnet, or use the iroh link below (which does not require a TCP listener).
 
 Validate and apply changes:
 
@@ -57,7 +57,7 @@ transports = ["http", "iroh"] # omitted: entry's configured transports, HTTP fir
 - Every `transports` entry requires its matching key (`address` or `iroh`) and vice versa (`config validate` enforces this).
 - Only endpoint ids in `[[fleet.machines]]` or `[fleet.iroh].peers` are allowed. List each peer on both sides so callbacks return over the link.
 - An entry without `http` is link-only once a probe confirms its `iroh` id (`fleet machines`); confirm with both transports before dropping `http`.
-- To disable LAN HTTP on a link-only machine, set `HOMEBASED_WEB_LISTEN=127.0.0.1:7677` (not `off` — link streams forward to that listener).
+- To disable LAN HTTP on a link-only machine, set `HOMEBASED_WEB_LISTEN=off` (link streams are served directly without a TCP listener), or `HOMEBASED_WEB_LISTEN=127.0.0.1:7677` to keep only the local dashboard.
 - `fleet machines` shows `local.iroh` and each peer's confirmed `iroh` id. Restart the daemon after config edits.
 
 ### Private relay

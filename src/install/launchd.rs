@@ -16,6 +16,15 @@ use crate::install::{
 /// LaunchAgent label.
 pub const LABEL: &str = "dev.praveen.homebased";
 
+/// File name of the daemon stderr log under the state directory
+pub const DAEMON_LOG_NAME: &str = "daemon.log";
+
+/// Path to the daemon stderr log file used for launchd `StandardErrorPath`
+#[must_use]
+pub fn daemon_log_path(home: &Home) -> PathBuf {
+    home.root().join(DAEMON_LOG_NAME)
+}
+
 /// How long a bootstrap may retry while launchd finishes the bootout
 const BOOTSTRAP_WAIT: Duration = Duration::from_secs(10);
 
@@ -119,6 +128,7 @@ fn render_with(
         ));
     }
 
+    let stderr_log = home.join(DAEMON_LOG_NAME);
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -132,6 +142,8 @@ fn render_with(
   <true/>
   <key>AbandonProcessGroup</key>
   <true/>
+  <key>StandardErrorPath</key>
+  <string>{}</string>
   <key>ProgramArguments</key>
   <array>
     <string>{}</string>
@@ -146,6 +158,7 @@ fn render_with(
 </dict>
 </plist>
 "#,
+        xml_escape(&stderr_log.display().to_string()),
         xml_escape(&bin.display().to_string()),
         xml_escape(&home.display().to_string()),
     ))
@@ -170,6 +183,7 @@ fn claude_config_dir(installer: Option<OsString>, home: Option<OsString>) -> Opt
 
 /// Write, lint, and bootstrap with an optional explicit config file.
 pub fn install(home: &Home, config: Option<&Path>) -> Result<(), AppError> {
+    home.ensure()?;
     let text = render(home, config)?;
     let path = plist_path();
     if let Some(dir) = path.parent() {
@@ -403,6 +417,10 @@ mod tests {
         assert!(text.contains("daemon"), "{text}");
         assert!(text.contains("serve"), "{text}");
         assert!(text.contains("/tmp/hb-state"), "{text}");
+        assert_eq!(
+            parse_string_value(&text, "StandardErrorPath"),
+            Some("/tmp/hb-state/daemon.log".into())
+        );
         assert_eq!(parse_string_value(&text, CONFIG_ENV), None);
         assert!(
             text.contains(&format!("<key>Label</key>\n  <string>{LABEL}</string>")),

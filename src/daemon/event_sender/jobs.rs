@@ -6,13 +6,11 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use futures_util::FutureExt;
 use ractor::ActorRef;
 use serde_json::Value;
-use tokio::task::JoinSet;
 use tracing::warn;
 
-use super::{Retry, earliest};
+use super::{ActiveWorkers, Retry, earliest};
 use crate::callback::send_check::{SendCheck, SendFailure};
 use crate::daemon::AppState;
 use crate::daemon::actors::callback::{
@@ -44,18 +42,15 @@ type Key = (Stage, JobId);
 /// Most job and stage senders running at once
 const SLOTS: usize = 8;
 
-type Worker = (Key, Result<(), AppError>);
-
 /// Senders in flight, one per job and stage and at most [`SLOTS`]
 #[derive(Default)]
 struct Deliveries {
-    active: HashSet<Key>,
-    workers: JoinSet<Worker>,
+    workers: ActiveWorkers<Key, Result<(), AppError>>,
 }
 
 impl Deliveries {
     fn has_free_slot(&self) -> bool {
-        self.active.len() < SLOTS
+        self.workers.len() < SLOTS
     }
 }
 
@@ -74,9 +69,14 @@ pub(crate) async fn run(state: AppState) {
         tokio::select! {
             () = changes.changed_or(next_retry), if deliveries.has_free_slot() => {}
             result = deliveries.workers.join_next(), if !deliveries.workers.is_empty() => {
-                if let Some(Ok((key, result))) = result {
-                    deliveries.active.remove(&key);
-                    record_delivery(&mut retries, key, result);
+                if let Some((key, joined)) = result {
+                    let outcome = match joined {
+                        Ok(outcome) => outcome,
+                        Err(error) => Err(AppError::Internal {
+                            message: format!("job delivery worker exited abnormally: {error}"),
+                        }),
+                    };
+                    record_delivery(&mut retries, key, outcome);
                 }
             }
         }
@@ -114,7 +114,7 @@ async fn schedule(
         if !deliveries.has_free_slot() {
             break;
         }
-        if deliveries.active.contains(&key) {
+        if deliveries.workers.contains(&key) {
             continue;
         }
         if let Some(until) = retries
@@ -124,14 +124,13 @@ async fn schedule(
             next_retry = earliest(next_retry, Some(until));
             continue;
         }
-        deliveries.active.insert(key);
         let state = state.clone();
-        deliveries.workers.spawn(delivery_worker(key, async move {
+        deliveries.workers.spawn(key, async move {
             match route {
                 Some(route) => deliver_origin(&state, route, event).await,
                 None => deliver_authority(&state, event).await,
             }
-        }));
+        });
     }
     Ok(next_retry)
 }
@@ -481,33 +480,24 @@ async fn notice_current(state: &AppState, route: &JobRoute, seq: u64) -> Result<
         })
 }
 
-async fn delivery_worker(
-    key: Key,
-    delivery: impl std::future::Future<Output = Result<(), AppError>>,
-) -> Worker {
-    let result = std::panic::AssertUnwindSafe(delivery)
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|_| {
-            Err(AppError::Internal {
-                message: "job delivery worker panicked".into(),
-            })
-        });
-    (key, result)
-}
-
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn panicked_job_worker_returns_its_key_for_retry() {
+    async fn panicked_job_worker_clears_active_and_returns_key_for_retry() {
         let key = (super::Stage::Origin, crate::queue::JobId::new());
-        let mut workers = tokio::task::JoinSet::new();
-        workers.spawn(super::delivery_worker(key, async {
-            panic!("delivery panic")
-        }));
-        let (returned, result) = workers.join_next().await.unwrap().unwrap();
+        let mut deliveries = super::Deliveries::default();
+        assert!(
+            deliveries
+                .workers
+                .spawn(key, async { panic!("delivery panic") })
+        );
+        assert!(deliveries.workers.contains(&key));
+
+        let (returned, result) = deliveries.workers.join_next().await.unwrap();
         assert_eq!(returned, key);
-        assert!(result.is_err());
+        assert!(result.unwrap_err().is_panic());
+        assert!(!deliveries.workers.contains(&key));
+        assert!(deliveries.has_free_slot());
     }
 
     /// Counts the store reads a scan makes and answers each with nothing
@@ -555,9 +545,10 @@ mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         for _ in 0..super::SLOTS {
-            deliveries
-                .active
-                .insert((super::Stage::Authority, crate::queue::JobId::new()));
+            deliveries.workers.spawn(
+                (super::Stage::Authority, crate::queue::JobId::new()),
+                std::future::pending(),
+            );
         }
         let pending = super::pending(&store, &deliveries).await.unwrap();
         assert!(pending.is_empty());
