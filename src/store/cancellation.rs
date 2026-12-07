@@ -31,7 +31,6 @@ impl Store {
         &mut self,
         request: CancellationRequest,
     ) -> Result<(CancellationRequest, bool), AppError> {
-        let now = fmt_time(self.now());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -54,11 +53,9 @@ impl Store {
             }
             return Ok((saved, false));
         }
-        let settled_at =
-            (!matches!(request.delivery, CancellationDelivery::Pending)).then_some(now);
         tx.execute(
-            "INSERT INTO cancellation_requests (task_id,request_json,settled_at) VALUES (?1,?2,?3)",
-            params![request.task.to_string(), encode(&request)?, settled_at],
+            "INSERT INTO cancellation_requests (task_id,request_json) VALUES (?1,?2)",
+            params![request.task.to_string(), encode(&request)?],
         )?;
         tx.commit()?;
         Ok((request, true))
@@ -99,7 +96,6 @@ impl Store {
         &mut self,
         receipt: &CancellationReceipt,
     ) -> Result<CancellationRequest, AppError> {
-        let now = fmt_time(self.now());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -118,9 +114,8 @@ impl Store {
                     result: receipt.state.clone(),
                 };
                 tx.execute(
-                    "UPDATE cancellation_requests SET request_json=?1, settled_at=?3
-                     WHERE task_id=?2",
-                    params![encode(&request)?, request.task.to_string(), now],
+                    "UPDATE cancellation_requests SET request_json=?1 WHERE task_id=?2",
+                    params![encode(&request)?, request.task.to_string()],
                 )?;
                 tx.commit()?;
             }
@@ -273,32 +268,25 @@ impl Store {
         Ok(receipt)
     }
 
-    /// Delete up to `limit` cancellations of each side that settled at or
-    /// before `cutoff`, returning how many went
+    /// Delete up to `limit` executor receipts that settled at or before
+    /// `cutoff`, returning how many went
     ///
-    /// A pending one has no `settled_at`, so it always stays. A cancel of a
-    /// task whose request was pruned saves a new one, and the executor
-    /// answers it from the task's state, which identities keep
+    /// A pending one has no `settled_at`, so it always stays. A requester
+    /// still retrying a pruned receipt's delivery is answered again from the
+    /// task's executor identity, which is kept. Requester records are never
+    /// pruned, since each is the saved answer a repeated `task cancel` returns
     pub(crate) fn prune_settled_cancellations(
         &self,
         cutoff: &str,
         limit: i64,
     ) -> Result<usize, AppError> {
-        let requests = self.conn.execute(
-            "DELETE FROM cancellation_requests WHERE task_id IN (
-                 SELECT task_id FROM cancellation_requests
-                 WHERE settled_at IS NOT NULL AND settled_at <= ?1
-                 ORDER BY settled_at LIMIT ?2)",
-            params![cutoff, limit],
-        )?;
-        let receipts = self.conn.execute(
+        Ok(self.conn.execute(
             "DELETE FROM executor_cancellations WHERE cancellation_id IN (
                  SELECT cancellation_id FROM executor_cancellations
                  WHERE settled_at IS NOT NULL AND settled_at <= ?1
                  ORDER BY settled_at LIMIT ?2)",
             params![cutoff, limit],
-        )?;
-        Ok(requests + receipts)
+        )?)
     }
 }
 

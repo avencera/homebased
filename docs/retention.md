@@ -41,11 +41,11 @@ A pruned task keeps its row, events, and reports. `task show` adds
 `output_pruned_at`, and `task log` fails with `output_pruned`, which says when
 the output went.
 
-Separately from these passes, every 6 hours the daemon deletes cancellation
-records that settled more than 30 days ago: the requests it sent once their
-executor answered, and the receipts it kept once it stopped the task. A later
-`task cancel` of the same task saves a new request, which the executor
-answers from the task's state.
+Separately from these passes, every 6 hours the daemon deletes the
+cancellation receipts it kept as an executor once they settled more than 30
+days ago. A requester still retrying such a cancellation is answered again
+from the task's state. The cancellations it requested are kept, since a
+repeated `task cancel` returns the saved answer.
 
 ```toml
 [retention]

@@ -1344,20 +1344,18 @@ fn an_unchanged_pool_machine_save_writes_nothing_and_keeps_its_boot() {
 }
 
 #[test]
-fn pruning_drops_only_cancellations_settled_before_the_cutoff() {
+fn pruning_drops_only_receipts_settled_before_the_cutoff() {
     let directory = tempdir().unwrap();
     let store = Store::open(&directory.path().join("state.sqlite")).unwrap();
     store
         .conn
         .execute_batch(
-            "INSERT INTO cancellation_requests (task_id, request_json, settled_at) VALUES
-                 ('old', '{}', '2026-01-01T00:00:00Z'),
-                 ('recent', '{}', '2026-03-01T00:00:00Z'),
-                 ('pending', '{\"delivery\":{\"state\":\"pending\"}}', NULL);
+            "INSERT INTO cancellation_requests (task_id, request_json) VALUES ('old', '{}');
              INSERT INTO executor_cancellations
                  (cancellation_id, task_id, receipt_json, settled_at) VALUES
                  ('c-old', 'old', '{}', '2026-01-02T00:00:00Z'),
                  ('c-older', 'old', '{}', '2025-12-01T00:00:00Z'),
+                 ('c-recent', 'recent', '{}', '2026-03-01T00:00:00Z'),
                  ('c-pending', 'pending', '{}', NULL);",
         )
         .unwrap();
@@ -1372,16 +1370,16 @@ fn pruning_drops_only_cancellations_settled_before_the_cutoff() {
             .unwrap()
     };
 
-    // a batch limit of one takes the oldest of each table first
+    // a batch limit of one takes the oldest first
     assert_eq!(
         store
             .prune_settled_cancellations("2026-02-01T00:00:00Z", 1)
             .unwrap(),
-        2
+        1
     );
     assert_eq!(
         ids("SELECT cancellation_id FROM executor_cancellations ORDER BY cancellation_id"),
-        ["c-old", "c-pending"]
+        ["c-old", "c-pending", "c-recent"]
     );
     assert_eq!(
         store
@@ -1390,11 +1388,9 @@ fn pruning_drops_only_cancellations_settled_before_the_cutoff() {
         1
     );
     assert_eq!(
-        ids("SELECT task_id FROM cancellation_requests ORDER BY task_id"),
-        ["pending", "recent"]
+        ids("SELECT cancellation_id FROM executor_cancellations ORDER BY cancellation_id"),
+        ["c-pending", "c-recent"]
     );
-    assert_eq!(
-        ids("SELECT cancellation_id FROM executor_cancellations"),
-        ["c-pending"]
-    );
+    // the requester's record stays, since a repeated cancel returns it
+    assert_eq!(ids("SELECT task_id FROM cancellation_requests"), ["old"]);
 }

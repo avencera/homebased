@@ -312,13 +312,13 @@ fn add_scheduled_messages(conn: &Connection) -> Result<(), rusqlite::Error> {
 }
 
 /// Version 31: indexes and columns that let the daemon's loops read only
-/// live rows, and settle times that let event retention prune ended
-/// cancellations
+/// live rows, and settle times that let event retention prune executor
+/// cancellation receipts
 ///
 /// A job's acknowledged event moves from `resource_job_delivery` onto its
 /// `resource_jobs` row, so one partial index finds the jobs with an
-/// unacknowledged event. A cancellation that settled before this version is
-/// dated at the upgrade. Each part is skipped when already there, as in a
+/// unacknowledged event. A receipt that settled before this version is dated
+/// at the upgrade. Each part is skipped when already there, as in a
 /// database a test built at the current schema and then marked older
 fn add_wakeup_indexes(conn: &Connection) -> Result<(), rusqlite::Error> {
     if !has_column(conn, "resource_jobs", "acknowledged_seq")? {
@@ -335,17 +335,13 @@ fn add_wakeup_indexes(conn: &Connection) -> Result<(), rusqlite::Error> {
              DROP TABLE resource_job_delivery;",
         )?;
     }
-    for (table, pending) in [
-        ("cancellation_requests", PENDING_CANCELLATION_REQUEST),
-        ("executor_cancellations", PENDING_EXECUTOR_CANCELLATION),
-    ] {
-        if !has_column(conn, table, "settled_at")? {
-            conn.execute_batch(&format!(
-                "ALTER TABLE {table} ADD COLUMN {CANCELLATION_SETTLED_AT};
-                 UPDATE {table} SET settled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                 WHERE NOT ({pending});"
-            ))?;
-        }
+    if !has_column(conn, "executor_cancellations", "settled_at")? {
+        conn.execute_batch(&format!(
+            "ALTER TABLE executor_cancellations ADD COLUMN {CANCELLATION_SETTLED_AT};
+             UPDATE executor_cancellations
+             SET settled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE NOT ({PENDING_EXECUTOR_CANCELLATION});"
+        ))?;
     }
     conn.execute_batch(&wakeup_indexes())
 }
@@ -373,7 +369,7 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
 const JOB_ACKNOWLEDGED_SEQ: &str =
     "acknowledged_seq INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged_seq >= 0)";
 
-/// When a cancellation stopped being pending, which event retention prunes it by
+/// When an executor receipt stopped being pending, which event retention prunes it by
 const CANCELLATION_SETTLED_AT: &str = "settled_at TEXT";
 
 /// A job with an event its origin has not acknowledged
@@ -427,8 +423,6 @@ fn wakeup_indexes() -> String {
              WHERE {UNACKNOWLEDGED_JOB};
          CREATE INDEX IF NOT EXISTS cancellation_requests_pending
              ON cancellation_requests (task_id) WHERE {PENDING_CANCELLATION_REQUEST};
-         CREATE INDEX IF NOT EXISTS cancellation_requests_settled
-             ON cancellation_requests (settled_at) WHERE settled_at IS NOT NULL;
          CREATE INDEX IF NOT EXISTS executor_cancellations_pending
              ON executor_cancellations (cancellation_id) WHERE {PENDING_EXECUTOR_CANCELLATION};
          CREATE INDEX IF NOT EXISTS executor_cancellations_settled
@@ -1227,8 +1221,7 @@ CREATE TABLE origin_event_receipts (
 
 CREATE TABLE cancellation_requests (
     task_id TEXT PRIMARY KEY,
-    request_json TEXT NOT NULL,
-    {CANCELLATION_SETTLED_AT}
+    request_json TEXT NOT NULL
 );
 
 CREATE TABLE executor_cancellations (
@@ -1882,7 +1875,6 @@ CREATE TABLE resource_job_delivery (
         conn.execute_batch(
             "DROP INDEX resource_jobs_outbox;
              DROP INDEX cancellation_requests_pending;
-             DROP INDEX cancellation_requests_settled;
              DROP INDEX executor_cancellations_pending;
              DROP INDEX executor_cancellations_settled;
              DROP INDEX origin_inbox_unsettled;
@@ -1891,7 +1883,6 @@ CREATE TABLE resource_job_delivery (
              DROP INDEX resource_job_routes_created;
              DROP INDEX tasks_worker_threads;
              ALTER TABLE resource_jobs DROP COLUMN acknowledged_seq;
-             ALTER TABLE cancellation_requests DROP COLUMN settled_at;
              ALTER TABLE executor_cancellations DROP COLUMN settled_at;",
         )
         .unwrap();
@@ -1971,7 +1962,7 @@ CREATE TABLE resource_job_delivery (
     }
 
     #[test]
-    fn version_31_moves_job_acknowledgements_and_dates_settled_cancellations() {
+    fn version_31_moves_job_acknowledgements_and_dates_settled_receipts() {
         let conn = version_30();
         conn.execute_batch(
             "INSERT INTO cancellation_requests (task_id, request_json) VALUES
@@ -2014,22 +2005,20 @@ CREATE TABLE resource_job_delivery (
         assert_eq!(owing, ["j2"]);
 
         let settled: Vec<(String, Option<String>)> = conn
-            .prepare("SELECT task_id, settled_at FROM cancellation_requests ORDER BY task_id")
+            .prepare(
+                "SELECT cancellation_id, settled_at FROM executor_cancellations
+                 ORDER BY cancellation_id",
+            )
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(settled[0], ("t1".into(), None));
-        assert_eq!(settled[1].0, "t2");
+        assert_eq!(settled[0], ("c1".into(), None));
+        assert_eq!(settled[1].0, "c2");
         assert!(settled[1].1.as_deref().is_some_and(|at| at.ends_with('Z')));
-        let unsettled: Vec<String> = conn
-            .prepare("SELECT cancellation_id FROM executor_cancellations WHERE settled_at IS NULL")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(unsettled, ["c1"]);
+        // a requester's record is the saved answer to a repeated cancel, so
+        // nothing dates it for pruning
+        assert!(!columns(&conn, "cancellation_requests").contains(&"settled_at".to_string()));
     }
 }
