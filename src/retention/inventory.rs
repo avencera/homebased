@@ -26,34 +26,60 @@ pub(super) struct Roots {
     pub(super) checkouts: PathBuf,
 }
 
+/// Measured entries plus directories skipped during inventory whose database
+/// rows must still be protected from history pruning
+#[derive(Debug, Default)]
+pub(super) struct Inventory {
+    /// Measured entries ready for planning
+    pub(super) entries: Vec<Entry>,
+    /// Task and job ids whose output directories exist on disk but could not be
+    /// measured or were left to event retention
+    pub(super) skipped_records: HashSet<Uuid>,
+    /// CI slot clones on disk whose directory could not be measured
+    pub(super) skipped_clones: Vec<PathBuf>,
+    /// Message ids whose directory exists on disk but could not be measured
+    pub(super) skipped_messages: HashSet<Uuid>,
+}
+
 /// Every entry under `roots`, measured, with its state from `facts`
 ///
-/// An entry that cannot be measured is skipped: it is never pruned blind
+/// An entry that cannot be measured is skipped: it is never pruned blind, and
+/// its id or clone path is recorded so history pruning keeps its database row
 pub(super) fn entries(
     roots: &Roots,
     facts: &RetentionFacts,
     stop: &dyn Fn() -> bool,
-) -> Result<Vec<Entry>, AppError> {
-    let mut entries = Vec::new();
+) -> Result<Inventory, AppError> {
+    let mut inventory = Inventory::default();
     for (id, path) in disk::uuid_dirs(&roots.tasks)? {
         if stop() {
-            return Ok(entries);
+            return Ok(inventory);
         }
-        entries.extend(task_entry(facts, id, path));
+        match task_entry(facts, id, path) {
+            Some(entry) => inventory.entries.push(entry),
+            None => {
+                inventory.skipped_records.insert(id);
+            }
+        }
     }
     for (id, path) in disk::uuid_dirs(&roots.jobs)? {
         if stop() {
-            return Ok(entries);
+            return Ok(inventory);
         }
-        entries.extend(job_entry(facts, id, path));
+        match job_entry(facts, id, path) {
+            Some(entry) => inventory.entries.push(entry),
+            None => {
+                inventory.skipped_records.insert(id);
+            }
+        }
     }
     let mut seen = HashSet::new();
     for (id, path) in disk::uuid_dirs(&roots.services)? {
         if stop() {
-            return Ok(entries);
+            return Ok(inventory);
         }
         seen.insert(id);
-        entries.extend(service_entry(facts, id, path));
+        inventory.entries.extend(service_entry(facts, id, path));
     }
     // a run whose worker never started has a row and no directory
     let mut bare: Vec<(&Uuid, &ServiceFact)> = facts
@@ -63,7 +89,7 @@ pub(super) fn entries(
         .collect();
     bare.sort_by_key(|(id, _)| **id);
     for (&id, fact) in bare {
-        entries.push(Entry {
+        inventory.entries.push(Entry {
             kind: OutputKind::Service,
             path: roots.services.join(id.to_string()),
             owner: Owner::Service { id },
@@ -73,18 +99,28 @@ pub(super) fn entries(
     }
     for (lane, path) in disk::slot_clones(&roots.checkouts)? {
         if stop() {
-            return Ok(entries);
+            return Ok(inventory);
         }
-        entries.extend(clone_entry(facts, lane, path));
+        let known_clone = facts.clones.contains_key(&path);
+        match clone_entry(facts, lane, path.clone()) {
+            Some(entry) => inventory.entries.push(entry),
+            None if known_clone => inventory.skipped_clones.push(path),
+            None => {}
+        }
     }
     for (id, path) in disk::uuid_dirs(&roots.messages)? {
         if stop() {
-            return Ok(entries);
+            return Ok(inventory);
         }
-        entries.extend(message_entry(facts, id, path));
+        match message_entry(facts, id, path) {
+            Some(entry) => inventory.entries.push(entry),
+            None => {
+                inventory.skipped_messages.insert(id);
+            }
+        }
     }
 
-    Ok(entries)
+    Ok(inventory)
 }
 
 fn task_entry(facts: &RetentionFacts, id: Uuid, path: PathBuf) -> Option<Entry> {

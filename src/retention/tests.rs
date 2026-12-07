@@ -1255,7 +1255,8 @@ fn history_pruning_deletes_old_terminal_rows_and_preserves_live_referenced_and_r
     assert!(!exists("message_receipts", "message_id", old_msg));
     assert!(!exists("message_attempts", "message_id", old_msg));
     assert!(!exists("message_receipts", "message_id", old_link_msg));
-    assert!(!exists(
+    // unreceipted message_attempts stay until settled so a late retry can never lose its attempt
+    assert!(exists(
         "message_attempts",
         "message_id",
         old_unreceipted_msg
@@ -1490,24 +1491,62 @@ fn history_retention_guards_remote_jobs_lineage_keep_last_clones_pagination_and_
         )
         .unwrap();
 
-    // 2. Attached reported child-thread link keeps its link and latest report for follow-ups,
-    //    while pruning superseded older settled reports; detached link with unfinished report IS pruned
+    // 2. Write local machine_id with NO T3 statev2.sqlite on disk: an absent T3 DB
+    //    must NEVER erase an attached local child link. Keep seq=0 (for thread_links)
+    //    and latest seq=2 while pruning superseded intermediate seq=1 and its remote
+    //    UUIDv8 outbound binding; detached link + its remote bindings ARE pruned.
+    fs::write(fixture.home.machine_id_path(), machine.to_string()).unwrap();
     let attached_link = Uuid::now_v7();
     let detached_link = Uuid::now_v7();
+    let mk_lineage = |id: Uuid, p: &str, c: &str| crate::child_thread::Lineage {
+        id: crate::child_thread::LinkId::from_launch(id),
+        parent: crate::child_thread::LinkEnd {
+            machine: crate::machine::MachineId::from_uuid(machine),
+            t3_thread: p.into(),
+        },
+        child: crate::child_thread::LinkEnd {
+            machine: crate::machine::MachineId::from_uuid(machine),
+            t3_thread: c.into(),
+        },
+        created_at: old,
+    };
+    let attached_lineage = mk_lineage(attached_link, "p1", "c1");
+    let detached_lineage = mk_lineage(detached_link, "p2", "c2");
+    let attached_msg_0 = attached_lineage
+        .report_message(crate::child_thread::ReportSeq::from_stored(0))
+        .as_uuid();
+    let attached_msg_1 = attached_lineage
+        .report_message(crate::child_thread::ReportSeq::from_stored(1))
+        .as_uuid();
+    let attached_msg_2 = attached_lineage
+        .report_message(crate::child_thread::ReportSeq::from_stored(2))
+        .as_uuid();
+    let detached_msg_0 = detached_lineage
+        .report_message(crate::child_thread::ReportSeq::from_stored(0))
+        .as_uuid();
+    let detached_notice_msg = detached_lineage
+        .detach_notice(crate::domain::ThreadId(thread))
+        .message_id
+        .as_uuid();
     fixture
         .conn
         .execute_batch(&format!(
             "INSERT INTO thread_lineage
                  (id, parent_machine, parent_thread, child_machine, child_thread, report_message_id, created_at, detached_at)
-                 VALUES ('{attached_link}', '{machine}', 'p1', '{machine}', 'c1', '{}', '{old_s}', NULL),
-                        ('{detached_link}', '{machine}', 'p2', '{machine}', 'c2', '{}', '{old_s}', '{old_s}');
+                 VALUES ('{attached_link}', '{machine}', 'p1', '{machine}', 'c1', '{attached_msg_0}', '{old_s}', NULL),
+                        ('{detached_link}', '{machine}', 'p2', '{machine}', 'c2', '{detached_msg_0}', '{old_s}', '{old_s}');
              INSERT INTO thread_reports
                  (link_id, seq, body, source_session, run_id, stage, created_at, sent_at, settled_at)
                  VALUES ('{attached_link}', 0, 'first', '{thread}', 'run-0', 'settled', '{old_s}', '{old_s}', '{old_s}'),
-                        ('{attached_link}', 1, 'follow-up', '{thread}', 'run-1', 'settled', '{old_s}', '{old_s}', '{old_s}'),
-                        ('{detached_link}', 0, 'aborted', '{thread}', 'run-2', 'sending', '{old_s}', NULL, NULL);",
-            uuidv7_at(old, 100),
-            uuidv7_at(old, 101),
+                        ('{attached_link}', 1, 'middle', '{thread}', 'run-1', 'settled', '{old_s}', '{old_s}', '{old_s}'),
+                        ('{attached_link}', 2, 'latest', '{thread}', 'run-2', 'settled', '{old_s}', '{old_s}', '{old_s}'),
+                        ('{detached_link}', 0, 'aborted', '{thread}', 'run-3', 'sending', '{old_s}', NULL, NULL);
+             INSERT INTO outbound_message_bindings (message_id, binding_json)
+                 VALUES ('{attached_msg_0}', '{{}}'),
+                        ('{attached_msg_1}', '{{}}'),
+                        ('{attached_msg_2}', '{{}}'),
+                        ('{detached_msg_0}', '{{}}'),
+                        ('{detached_notice_msg}', '{{}}');"
         ))
         .unwrap();
 
@@ -1516,7 +1555,8 @@ fn history_retention_guards_remote_jobs_lineage_keep_last_clones_pagination_and_
     let older_same_thread = fixture.ended_task(keep_thread, old);
     let newest_same_thread = fixture.ended_task(keep_thread, old + chrono::Duration::hours(1));
 
-    // 4. CI slot clone with ci.max_age > history_max_age keeps its task row so clone stays tracked
+    // 4. CI slot clone with ci.max_age > history_max_age keeps its exact-cwd task row even
+    //    when a newer task ran inside a subdirectory of that clone
     let kept_clone = fixture
         .checkouts()
         .join("repo-0011223344556677")
@@ -1524,6 +1564,24 @@ fn history_retention_guards_remote_jobs_lineage_keep_last_clones_pagination_and_
     write_dated(&kept_clone.join("Cargo.toml"), 128, days_ago(60));
     let clone_task = fixture.task(Uuid::now_v7(), "succeeded", days_ago(60), &kept_clone);
     let _ = fs::remove_dir_all(fixture.task_dir(clone_task));
+    let clone_subdir_task = fixture.task(
+        Uuid::now_v7(),
+        "succeeded",
+        days_ago(45),
+        &kept_clone.join("crates/sub"),
+    );
+    let _ = fs::remove_dir_all(fixture.task_dir(clone_subdir_task));
+
+    // 4b. Unreadable task output dir (skipped by inventory) still protects its DB row
+    //     (placed on `keep_thread` older than `newest_same_thread` so `keep_last = 1` does not save it)
+    let unreadable_task = fixture.ended_task(keep_thread, old - chrono::Duration::hours(2));
+    let unreadable_sub = fixture.task_dir(unreadable_task).join("locked-sub");
+    write_dated(&unreadable_sub.join("out.log"), 64, old);
+    let enforce_chmod = !nix::unistd::Uid::effective().is_root();
+    if enforce_chmod {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&unreadable_sub, fs::Permissions::from_mode(0o000)).unwrap();
+    }
 
     // 5. 140 protected old tasks (> HISTORY_BATCH_SIZE = 128) must NOT starve 5 slightly newer eligible tasks
     let dep_holder = Uuid::now_v7();
@@ -1579,7 +1637,8 @@ fn history_retention_guards_remote_jobs_lineage_keep_last_clones_pagination_and_
     assert!(exists("resource_job_routes", "job_id", running_remote_job));
     assert!(exists("tasks", "id", remote_job_dep));
 
-    // Attached link kept its link and seq=1 report, while superseded seq=0 went
+    // Attached link kept its link, seq=0 (for thread_links), and latest seq=2,
+    // while superseded intermediate seq=1 and its remote UUIDv8 outbound binding went
     assert!(exists("thread_lineage", "id", attached_link));
     let remaining_seqs: Vec<i64> = fixture
         .conn
@@ -1589,10 +1648,48 @@ fn history_retention_guards_remote_jobs_lineage_keep_last_clones_pagination_and_
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(remaining_seqs, vec![1]);
-    // Detached link with unfinished report was pruned
+    assert_eq!(remaining_seqs, vec![0, 2]);
+    let links = Store::open(&fixture.home.db_path())
+        .unwrap()
+        .thread_links()
+        .unwrap();
+    let attached_view = links
+        .iter()
+        .find(|link| link.lineage.id.as_uuid() == attached_link)
+        .expect("attached link must remain visible in thread_links");
+    assert_eq!(
+        attached_view.report,
+        Some(crate::child_thread::ReportStageKind::Settled),
+        "keeping seq=0 must preserve reported status in thread_links"
+    );
+    assert!(exists(
+        "outbound_message_bindings",
+        "message_id",
+        attached_msg_0
+    ));
+    assert!(!exists(
+        "outbound_message_bindings",
+        "message_id",
+        attached_msg_1
+    ));
+    assert!(exists(
+        "outbound_message_bindings",
+        "message_id",
+        attached_msg_2
+    ));
+    // Detached link with unfinished report AND its remote UUIDv8 bindings were pruned
     assert!(!exists("thread_lineage", "id", detached_link));
     assert!(!exists("thread_reports", "link_id", detached_link));
+    assert!(!exists(
+        "outbound_message_bindings",
+        "message_id",
+        detached_msg_0
+    ));
+    assert!(!exists(
+        "outbound_message_bindings",
+        "message_id",
+        detached_notice_msg
+    ));
 
     // keep_last preserved newest_same_thread's disk dir AND DB row; older_same_thread went
     assert!(fixture.task_dir(newest_same_thread).exists());
@@ -1600,9 +1697,17 @@ fn history_retention_guards_remote_jobs_lineage_keep_last_clones_pagination_and_
     assert!(!fixture.task_dir(older_same_thread).exists());
     assert!(!exists("tasks", "id", older_same_thread));
 
-    // Kept CI clone preserved its task row
+    // Kept CI clone preserved its exact-cwd task row (while the subdir task pruned)
     assert!(kept_clone.exists());
     assert!(exists("tasks", "id", clone_task));
+    assert!(!exists("tasks", "id", clone_subdir_task));
+
+    // Unreadable output dir kept its task row intact; restore permissions for TempDir cleanup
+    if enforce_chmod {
+        assert!(exists("tasks", "id", unreadable_task));
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&unreadable_sub, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     // Pagination did not starve the 5 eligible tasks behind 140 protected tasks
     for id in &protected_ids {

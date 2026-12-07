@@ -21,7 +21,10 @@ use serde_json::Value;
 use uuid::{Uuid, Version};
 
 use super::{OPEN_CHAINS, TERMINAL_TASK, column, uuids_in};
+use crate::child_thread::{Lineage, LinkEnd, LinkId, ReportSeq};
+use crate::domain::ThreadId;
 use crate::error::AppError;
+use crate::machine::MachineId;
 use crate::queue::delivery::{JobRoute, JobSubmission};
 use crate::store::schema::{
     OWED_JOB_ROUTE, OWED_ROUTE, PENDING_CANCELLATION_REQUEST, UNACKNOWLEDGED_JOB,
@@ -97,9 +100,18 @@ impl Cutoffs {
     }
 }
 
+/// Guards after resolving kept CI clone paths to their newest exact-`cwd` task
+/// rows once outside any write transaction
+struct ResolvedGuards<'a> {
+    kept_records: HashSet<Uuid>,
+    kept_messages: &'a HashSet<Uuid>,
+    dead_local_child_links: &'a HashSet<String>,
+    planned_tombstones: &'a HashSet<(&'static str, String)>,
+}
+
 /// One batch-pruning step returning `(deleted_rows, batch_was_full)`
 type BatchPruner =
-    fn(&Connection, &Cutoffs, &HistoryGuards, usize) -> Result<(usize, bool), AppError>;
+    fn(&Connection, &Cutoffs, &ResolvedGuards<'_>, usize) -> Result<(usize, bool), AppError>;
 
 impl Store {
     /// Prune terminal, settled, unreferenced historical rows older than `cutoff`
@@ -121,6 +133,9 @@ impl Store {
 
         init_temp_tables(&self.conn)?;
         clear_planned_tables(&self.conn)?;
+        // resolve exact-cwd clone task guards once outside BEGIN IMMEDIATE so
+        // write batches never scan `tasks` per retained clone under the write lock
+        let resolved = resolve_guards(&self.conn, guards)?;
 
         let mut report = HistoryPruneReport::default();
         let steps: [BatchPruner; 9] = [
@@ -144,7 +159,7 @@ impl Store {
                     break;
                 }
                 let (deleted, filled) =
-                    self.immediate(|| step(&self.conn, &cutoffs, guards, HISTORY_BATCH_SIZE))?;
+                    self.immediate(|| step(&self.conn, &cutoffs, &resolved, HISTORY_BATCH_SIZE))?;
                 let hit_cap = filled && batch + 1 == HISTORY_MAX_BATCHES;
                 report.absorb(deleted, hit_cap);
                 if !filled {
@@ -165,7 +180,8 @@ impl Store {
         // dry-run never acquires a write lock on `homebased_v1.sqlite`
         init_temp_tables(&self.conn)?;
         self.conn.execute_batch("BEGIN DEFERRED")?;
-        let planned = count_history_prune(&self.conn, cutoffs, guards, stop);
+        let planned = resolve_guards(&self.conn, guards)
+            .and_then(|resolved| count_history_prune(&self.conn, cutoffs, &resolved, stop));
         let end = if planned.is_ok() {
             "COMMIT"
         } else {
@@ -182,6 +198,7 @@ impl Store {
 fn init_temp_tables(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _hb_prune_protected (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_kept_clones (cwd TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _hb_prune_kept_messages (id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _hb_prune_dead_links (id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _hb_planned_lineage (id TEXT PRIMARY KEY);
@@ -197,7 +214,8 @@ fn init_temp_tables(conn: &Connection) -> Result<(), AppError> {
 
 fn clear_planned_tables(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
-        "DELETE FROM _hb_planned_lineage;
+        "DELETE FROM _hb_kept_clones;
+         DELETE FROM _hb_planned_lineage;
          DELETE FROM _hb_planned_chains;
          DELETE FROM _hb_planned_jobs;
          DELETE FROM _hb_planned_tasks;
@@ -208,32 +226,52 @@ fn clear_planned_tables(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Resolve each kept CI clone path to its newest exact-`cwd` task row in one
+/// read-only scan of `tasks`, matching `clone_uses` and `clone_entry`
+fn resolve_guards<'a>(
+    conn: &Connection,
+    guards: &'a HistoryGuards,
+) -> Result<ResolvedGuards<'a>, AppError> {
+    let mut kept_records = guards.kept_records.clone();
+    if !guards.kept_clones.is_empty() {
+        conn.execute("DELETE FROM _hb_kept_clones", [])?;
+        let mut insert = conn.prepare("INSERT OR IGNORE INTO _hb_kept_clones (cwd) VALUES (?1)")?;
+        for clone in &guards.kept_clones {
+            insert.execute([clone.to_string_lossy().as_ref()])?;
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id FROM (
+                 SELECT t.id,
+                        ROW_NUMBER() OVER (PARTITION BY t.cwd ORDER BY t.updated_at DESC, t.id DESC) AS rn
+                 FROM tasks t
+                 JOIN _hb_kept_clones kc ON kc.cwd = t.cwd
+             ) WHERE rn = 1",
+        )?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for raw in ids {
+            if let Ok(id) = Uuid::parse_str(&raw) {
+                kept_records.insert(id);
+            }
+        }
+        conn.execute("DELETE FROM _hb_kept_clones", [])?;
+    }
+    Ok(ResolvedGuards {
+        kept_records,
+        kept_messages: &guards.kept_messages,
+        dead_local_child_links: &guards.dead_local_child_links,
+        planned_tombstones: &guards.planned_tombstones,
+    })
+}
+
 /// Populate `_hb_prune_protected` with every task/job ID currently needed by
-/// live work or kept on disk, plus the latest task row per kept CI slot clone
-fn refresh_protected_table(conn: &Connection, guards: &HistoryGuards) -> Result<(), AppError> {
+/// live work or kept on disk (including pre-resolved kept CI clone tasks)
+fn refresh_protected_table(conn: &Connection, guards: &ResolvedGuards<'_>) -> Result<(), AppError> {
     init_temp_tables(conn)?;
     conn.execute("DELETE FROM _hb_prune_protected", [])?;
     let mut protected = history_needed(conn)?;
     protected.extend(guards.kept_records.iter().copied());
-
-    // protect the newest task referencing each kept CI clone so later passes
-    // can still find and date the clone until `ci.max_age` expires
-    if !guards.kept_clones.is_empty() {
-        let mut clone_stmt = conn.prepare(
-            "SELECT id FROM tasks
-             WHERE cwd = ?1 OR substr(cwd, 1, length(?1) + 1) = ?1 || '/'
-             ORDER BY updated_at DESC, id DESC LIMIT 1",
-        )?;
-        for clone in &guards.kept_clones {
-            let prefix = clone.to_string_lossy();
-            if let Ok(raw_id) =
-                clone_stmt.query_row([prefix.as_ref()], |row| row.get::<_, String>(0))
-                && let Ok(id) = Uuid::parse_str(&raw_id)
-            {
-                protected.insert(id);
-            }
-        }
-    }
 
     let mut insert = conn.prepare("INSERT OR IGNORE INTO _hb_prune_protected (id) VALUES (?1)")?;
     for id in protected {
@@ -244,20 +282,20 @@ fn refresh_protected_table(conn: &Connection, guards: &HistoryGuards) -> Result<
 
 fn refresh_message_and_link_guards(
     conn: &Connection,
-    guards: &HistoryGuards,
+    guards: &ResolvedGuards<'_>,
 ) -> Result<(), AppError> {
     init_temp_tables(conn)?;
     conn.execute("DELETE FROM _hb_prune_kept_messages", [])?;
     let mut insert_msg =
         conn.prepare("INSERT OR IGNORE INTO _hb_prune_kept_messages (id) VALUES (?1)")?;
-    for id in &guards.kept_messages {
+    for id in guards.kept_messages {
         insert_msg.execute([id.to_string()])?;
     }
 
     conn.execute("DELETE FROM _hb_prune_dead_links", [])?;
     let mut insert_link =
         conn.prepare("INSERT OR IGNORE INTO _hb_prune_dead_links (id) VALUES (?1)")?;
-    for id in &guards.dead_local_child_links {
+    for id in guards.dead_local_child_links {
         insert_link.execute([id])?;
     }
     Ok(())
@@ -278,7 +316,7 @@ fn record_planned(conn: &Connection, table: &str, ids: &[String]) -> Result<(), 
 fn count_history_prune(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    guards: &HistoryGuards,
+    guards: &ResolvedGuards<'_>,
     stop: &dyn Fn() -> bool,
 ) -> Result<HistoryPruneReport, AppError> {
     let cap = HISTORY_BATCH_SIZE * HISTORY_MAX_BATCHES;
@@ -287,14 +325,17 @@ fn count_history_prune(
     refresh_message_and_link_guards(conn, guards)?;
     let mut report = HistoryPruneReport::default();
 
-    // 1. thread_lineage + thread_reports (+ superseded reports on kept attached links)
+    // 1. thread_lineage + thread_reports (+ superseded intermediate reports and
+    //    their standalone remote outbound bindings)
     if !stop() {
         let ids = eligible_lineage_ids(conn, cutoffs, cap)?;
         record_planned(conn, "_hb_planned_lineage", &ids)?;
         let superseded = eligible_superseded_thread_reports(conn, cutoffs, cap)?;
+        let remote_bindings = count_lineage_remote_bindings(conn, &ids, &superseded)?;
         let count = ids.len()
             + count_child_rows(conn, "thread_reports", "link_id", &ids)?
-            + superseded.len();
+            + superseded.len()
+            + remote_bindings;
         report.absorb(count, ids.len() >= cap || superseded.len() >= cap);
     }
 
@@ -329,7 +370,7 @@ fn count_history_prune(
         ] {
             count += count_child_rows(conn, table, col, &ids)?;
         }
-        count += count_pruned_output_rows(conn, "job", &ids, &guards.planned_tombstones)?;
+        count += count_pruned_output_rows(conn, "job", &ids, guards.planned_tombstones)?;
         report.absorb(count, ids.len() >= cap);
     }
 
@@ -338,7 +379,7 @@ fn count_history_prune(
         let ids = eligible_job_route_ids(conn, cutoffs, cap)?;
         let count = ids.len()
             + count_child_rows(conn, "resource_job_inbox", "job_id", &ids)?
-            + count_pruned_output_rows_excluding_jobs(conn, &ids, &guards.planned_tombstones)?;
+            + count_pruned_output_rows_excluding_jobs(conn, &ids, guards.planned_tombstones)?;
         report.absorb(count, ids.len() >= cap);
     }
 
@@ -381,7 +422,7 @@ fn count_history_prune(
         count += count_task_rows_not_in_planned_jobs(conn, "resource_gpu_idle_attempts", &ids)?;
         count += count_task_rows_not_in_planned_jobs(conn, "lease_idle_trips", &ids)?;
         count += count_task_rows_not_in_planned_jobs(conn, "ci_run_timeouts", &ids)?;
-        count += count_pruned_output_rows(conn, "task", &ids, &guards.planned_tombstones)?;
+        count += count_pruned_output_rows(conn, "task", &ids, guards.planned_tombstones)?;
         report.absorb(count, ids.len() >= cap);
     }
 
@@ -403,7 +444,7 @@ fn count_history_prune(
             + count_child_rows(conn, "origin_inbox", "task_id", &routes)?
             + count_child_rows(conn, "origin_event_receipts", "task_id", &routes)?
             + count_child_rows(conn, "cancellation_requests", "task_id", &routes)?
-            + count_pruned_output_rows(conn, "task", &routes, &guards.planned_tombstones)?
+            + count_pruned_output_rows(conn, "task", &routes, guards.planned_tombstones)?
             + idents.len()
             + count_child_rows(conn, "executor_outbox", "task_id", &idents)?
             + count_child_rows(conn, "executor_event_cursors", "task_id", &idents)?
@@ -429,7 +470,8 @@ fn count_history_prune(
         report.absorb(count, hit);
     }
 
-    // 9. Messages
+    // 9. Messages (unreceipted `message_attempts` stay until settled so a late
+    //    retry can never lose its attempt before committing a receipt)
     if !stop() {
         let scheduled = eligible_scheduled_messages(conn, cutoffs, cap)?;
         let receipted = eligible_receipted_messages(conn, cutoffs, cap)?;
@@ -438,18 +480,13 @@ fn count_history_prune(
             count_child_rows(conn, "message_attempts", "message_id", &receipted)?;
         let receipt_bindings =
             count_child_rows(conn, "outbound_message_bindings", "message_id", &receipted)?;
-        let attempts = eligible_unreceipted_attempts(conn, cutoffs, cap)?;
         let bindings = eligible_outbound_bindings(conn, cutoffs, cap)?;
         let count = scheduled.len()
             + receipted.len()
             + receipt_attempts
             + receipt_bindings
-            + attempts.len()
             + bindings.len();
-        let hit = scheduled.len() >= cap
-            || receipted.len() >= cap
-            || attempts.len() >= cap
-            || bindings.len() >= cap;
+        let hit = scheduled.len() >= cap || receipted.len() >= cap || bindings.len() >= cap;
         report.absorb(count, hit);
     }
 
@@ -735,8 +772,9 @@ fn eligible_lineage_ids(
     Ok(eligible)
 }
 
-/// Older settled follow-up reports (`seq < MAX(seq)`) of attached links whose
-/// link and newest report stay for future follow-ups
+/// Intermediate settled follow-up reports (`0 < seq < MAX(seq)`) of attached
+/// links whose link, initial `seq = 0` report (read by `thread_links`), and
+/// newest report stay for future follow-ups
 fn eligible_superseded_thread_reports(
     conn: &Connection,
     cutoffs: &Cutoffs,
@@ -746,6 +784,7 @@ fn eligible_superseded_thread_reports(
         "SELECT r.link_id, r.seq, COALESCE(r.settled_at, r.sent_at, r.created_at)
          FROM thread_reports r
          WHERE r.link_id NOT IN (SELECT id FROM _hb_planned_lineage)
+           AND r.seq > 0
            AND r.stage IN ('sent', 'settled')
            AND COALESCE(r.settled_at, r.sent_at, r.created_at) <= ?1
            AND r.seq < (SELECT MAX(r2.seq) FROM thread_reports r2 WHERE r2.link_id = r.link_id)
@@ -795,21 +834,111 @@ fn eligible_superseded_thread_reports(
     Ok(eligible)
 }
 
+fn lineage_stub(raw_id: &str) -> Option<Lineage> {
+    let id = raw_id.parse::<LinkId>().ok()?;
+    let end = LinkEnd {
+        machine: MachineId::from_uuid(Uuid::nil()),
+        t3_thread: String::new(),
+    };
+    Some(Lineage {
+        id,
+        parent: end.clone(),
+        child: end,
+        created_at: DateTime::UNIX_EPOCH,
+    })
+}
+
+/// Deterministic UUIDv8 message ids sent from a child's machine for `link_id`
+/// (its reports and optional detach notice) whose standalone remote
+/// `outbound_message_bindings` rows have no local receipt/attempt
+fn derived_link_message_ids(
+    link_id: &str,
+    seqs: &[i64],
+    include_link_level: bool,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Some(lineage) = lineage_stub(link_id) else {
+        return ids;
+    };
+    if include_link_level {
+        ids.insert(lineage.report_message(ReportSeq::FIRST).to_string());
+        ids.insert(
+            lineage
+                .detach_notice(ThreadId(Uuid::nil()))
+                .message_id
+                .to_string(),
+        );
+    }
+    for &seq in seqs {
+        if let Ok(n) = u32::try_from(seq) {
+            ids.insert(
+                lineage
+                    .report_message(ReportSeq::from_stored(n))
+                    .to_string(),
+            );
+        }
+    }
+    ids
+}
+
+fn count_lineage_remote_bindings(
+    conn: &Connection,
+    links: &[String],
+    superseded: &[(String, i64)],
+) -> Result<usize, AppError> {
+    let mut message_ids = HashSet::new();
+    let mut seq_stmt = conn.prepare("SELECT seq FROM thread_reports WHERE link_id = ?1")?;
+    for link_id in links {
+        let seqs = seq_stmt
+            .query_map([link_id], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        message_ids.extend(derived_link_message_ids(link_id, &seqs, true));
+    }
+    for (link_id, seq) in superseded {
+        message_ids.extend(derived_link_message_ids(link_id, &[*seq], false));
+    }
+    let mut count_stmt = conn.prepare(
+        "SELECT COUNT(*) FROM outbound_message_bindings
+         WHERE message_id = ?1
+           AND message_id NOT IN (SELECT id FROM _hb_prune_kept_messages)
+           AND NOT EXISTS (SELECT 1 FROM message_attempts a WHERE a.message_id = ?1)",
+    )?;
+    let mut total = 0usize;
+    for msg_id in message_ids {
+        let count: i64 = count_stmt.query_row([&msg_id], |row| row.get(0))?;
+        total += usize::try_from(count).unwrap_or(0);
+    }
+    Ok(total)
+}
+
 fn prune_lineage_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    guards: &HistoryGuards,
+    guards: &ResolvedGuards<'_>,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     refresh_message_and_link_guards(conn, guards)?;
     let ids = eligible_lineage_ids(conn, cutoffs, limit)?;
     let mut filled = ids.len() >= limit;
     let mut deleted = 0;
+    let mut seq_stmt = conn.prepare("SELECT seq FROM thread_reports WHERE link_id = ?1")?;
     let mut del_reports = conn.prepare("DELETE FROM thread_reports WHERE link_id = ?1")?;
     let mut del_lineage = conn.prepare("DELETE FROM thread_lineage WHERE id = ?1")?;
+    let mut del_remote_binding = conn.prepare(
+        "DELETE FROM outbound_message_bindings
+         WHERE message_id = ?1
+           AND message_id NOT IN (SELECT id FROM _hb_prune_kept_messages)
+           AND NOT EXISTS (SELECT 1 FROM message_attempts a WHERE a.message_id = ?1)",
+    )?;
     for id in &ids {
+        let seqs = seq_stmt
+            .query_map([id], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
         deleted += del_reports.execute([id])?;
         deleted += del_lineage.execute([id])?;
+        for msg_id in derived_link_message_ids(id, &seqs, true) {
+            deleted += del_remote_binding.execute([&msg_id])?;
+        }
     }
 
     let superseded = eligible_superseded_thread_reports(conn, cutoffs, limit)?;
@@ -818,6 +947,9 @@ fn prune_lineage_batch(
         conn.prepare("DELETE FROM thread_reports WHERE link_id = ?1 AND seq = ?2")?;
     for (link_id, seq) in &superseded {
         deleted += del_report_one.execute(params![link_id, seq])?;
+        for msg_id in derived_link_message_ids(link_id, &[*seq], false) {
+            deleted += del_remote_binding.execute([&msg_id])?;
+        }
     }
     Ok((deleted, filled))
 }
@@ -896,7 +1028,7 @@ fn eligible_watch_ids(
 fn prune_watches_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    _guards: &HistoryGuards,
+    _guards: &ResolvedGuards<'_>,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     let ids = eligible_watch_ids(conn, cutoffs, limit)?;
@@ -996,7 +1128,7 @@ fn eligible_chain_ids(
 fn prune_chains_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    guards: &HistoryGuards,
+    guards: &ResolvedGuards<'_>,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     refresh_protected_table(conn, guards)?;
@@ -1083,7 +1215,7 @@ fn eligible_job_ids(
 fn prune_jobs_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    guards: &HistoryGuards,
+    guards: &ResolvedGuards<'_>,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     refresh_protected_table(conn, guards)?;
@@ -1256,7 +1388,7 @@ fn eligible_job_route_ids(
 fn prune_job_routes_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    guards: &HistoryGuards,
+    guards: &ResolvedGuards<'_>,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     refresh_protected_table(conn, guards)?;
@@ -1351,7 +1483,7 @@ fn eligible_orphan_ci_timeouts(
 fn prune_operations_and_orphans_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    _guards: &HistoryGuards,
+    _guards: &ResolvedGuards<'_>,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     let ops = eligible_operation_ids(conn, cutoffs, limit)?;
@@ -1485,7 +1617,7 @@ fn eligible_task_ids(
 fn prune_tasks_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    guards: &HistoryGuards,
+    guards: &ResolvedGuards<'_>,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     refresh_protected_table(conn, guards)?;
@@ -2030,7 +2162,7 @@ fn eligible_orphan_executor_meta(
 fn prune_remote_task_orphans_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    guards: &HistoryGuards,
+    guards: &ResolvedGuards<'_>,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     refresh_protected_table(conn, guards)?;
@@ -2250,60 +2382,6 @@ fn eligible_receipted_messages(
     Ok(eligible)
 }
 
-fn eligible_unreceipted_attempts(
-    conn: &Connection,
-    cutoffs: &Cutoffs,
-    limit: usize,
-) -> Result<Vec<String>, AppError> {
-    let Some(v7_max) = cutoffs.v7_max.as_deref() else {
-        return Ok(Vec::new());
-    };
-    let mut stmt = conn.prepare(
-        "SELECT a.message_id FROM message_attempts a
-         WHERE SUBSTR(a.message_id, 15, 1) = '7' AND a.message_id <= ?1
-           AND a.message_id NOT IN (SELECT id FROM _hb_prune_kept_messages)
-           AND NOT EXISTS (SELECT 1 FROM message_receipts r WHERE r.message_id = a.message_id)
-           AND NOT EXISTS (SELECT 1 FROM thread_lineage l
-                           WHERE l.report_message_id = a.message_id
-                             AND l.id NOT IN (SELECT id FROM _hb_planned_lineage))
-           AND NOT EXISTS (SELECT 1 FROM scheduled_messages s
-                           WHERE s.message_id = a.message_id AND s.state IN ('waiting', 'sending'))
-           AND (?2 IS NULL OR a.message_id > ?2)
-         ORDER BY a.message_id
-         LIMIT ?3",
-    )?;
-    let mut eligible = Vec::new();
-    let mut cursor: Option<String> = None;
-    for _ in 0..MAX_SCAN_PAGES {
-        if eligible.len() >= limit {
-            break;
-        }
-        let page_size = limit.saturating_sub(eligible.len()).max(HISTORY_BATCH_SIZE);
-        let rows = stmt
-            .query_map(
-                params![v7_max, cursor.as_deref(), sql_limit(page_size)],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        let fetched = rows.len();
-        if let Some(last) = rows.last() {
-            cursor = Some(last.clone());
-        }
-        for id in rows {
-            if uuid_v7_time(&id).is_some_and(|ts| ts <= cutoffs.cutoff) {
-                eligible.push(id);
-                if eligible.len() >= limit {
-                    break;
-                }
-            }
-        }
-        if fetched < page_size {
-            break;
-        }
-    }
-    Ok(eligible)
-}
-
 fn eligible_outbound_bindings(
     conn: &Connection,
     cutoffs: &Cutoffs,
@@ -2362,7 +2440,7 @@ fn eligible_outbound_bindings(
 fn prune_messages_batch(
     conn: &Connection,
     cutoffs: &Cutoffs,
-    guards: &HistoryGuards,
+    guards: &ResolvedGuards<'_>,
     limit: usize,
 ) -> Result<(usize, bool), AppError> {
     refresh_message_and_link_guards(conn, guards)?;
@@ -2386,12 +2464,6 @@ fn prune_messages_batch(
         deleted += del_receipt.execute([id])?;
         deleted += del_attempt.execute([id])?;
         deleted += del_binding.execute([id])?;
-    }
-
-    let attempts = eligible_unreceipted_attempts(conn, cutoffs, limit)?;
-    filled |= attempts.len() >= limit;
-    for id in &attempts {
-        deleted += del_attempt.execute([id])?;
     }
 
     let bindings = eligible_outbound_bindings(conn, cutoffs, limit)?;

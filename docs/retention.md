@@ -63,14 +63,15 @@ indefinitely) in bounded batches across `tasks` and their dependent tables,
 `resource_operations`, `origin_routes`, `executor_identities`, event receipts,
 `cancellation_requests`, `executor_cancellations`, `scheduled_messages`,
 `message_attempts`/`message_receipts`/`outbound_message_bindings`, ended
-`thread_watches`, ended/detached `thread_lineage` (and superseded older
-`thread_reports`), closed `task_chains`, and orphaned `pruned_outputs`. Active,
-queued, running, held, or unsettled rows, accepted job routes still owing a
-final event, rows needed by open `after` dependencies (including accepted
-remote jobs that may rerun), waiting reports, open chains, sleep holds, task
-or job rows whose output directory or CI clone is still kept on disk, and
-attached child-thread links whose child thread is not confirmed deleted from
-local T3 are never pruned.
+`thread_watches`, ended/detached `thread_lineage` (and superseded intermediate
+`thread_reports`, keeping `seq = 0` and the latest report while attached),
+closed `task_chains`, and orphaned `pruned_outputs`. Active, queued, running,
+held, or unsettled rows (including unreceipted `message_attempts`), accepted
+job routes still owing a final event, rows needed by open `after` dependencies
+(including accepted remote jobs that may rerun), waiting reports, open chains,
+sleep holds, task or job rows whose output directory (even if unreadable) or CI
+clone is still kept on disk, and attached child-thread links whose child thread
+is not confirmed deleted from an existing local T3 database are never pruned.
 
 Newly created `homebased_v1.sqlite` databases start with
 `auto_vacuum = INCREMENTAL`. Each applied pass runs a bounded

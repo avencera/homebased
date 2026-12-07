@@ -1,6 +1,6 @@
 //! One retention pass: read the facts, plan, then tombstone and remove
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,7 +8,8 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use super::disk;
-use super::inventory::{self, Roots};
+use super::inventory::{self, Inventory, Roots};
+use super::t3::T3Report;
 use super::{
     DatabaseReport, Entry, EntryState, GcReport, KeepReason, KindReport, OutputKind, Owner,
     PruneFailure, PruneReason, PrunedEntry, RetentionConfig, Verdict, plan,
@@ -81,10 +82,10 @@ pub fn run_pass(
         messages: home.messages_dir(),
         checkouts: checkout_root.to_path_buf(),
     };
-    let entries = inventory::entries(&roots, &facts, stop)?;
-    let verdicts = plan(config, started_at, &entries);
+    let inventory = inventory::entries(&roots, &facts, stop)?;
+    let verdicts = plan(config, started_at, &inventory.entries);
 
-    let decided: Vec<(&Entry, Verdict)> = entries.iter().zip(verdicts).collect();
+    let decided: Vec<(&Entry, Verdict)> = inventory.entries.iter().zip(verdicts).collect();
     let done = match mode {
         PassMode::DryRun => decided
             .iter()
@@ -110,7 +111,15 @@ pub fn run_pass(
         })?;
         match started_at.checked_sub_signed(age) {
             Some(cutoff) => {
-                let guards = history_guards(home, t3, &store, mode, &decided, &done)?;
+                let guards = history_guards(
+                    home,
+                    t3,
+                    &store,
+                    mode,
+                    &inventory,
+                    &decided,
+                    (&done, &t3_report),
+                )?;
                 store.prune_history(cutoff, &guards, mode == PassMode::DryRun, stop)?
             }
             // an extreme duration whose cutoff precedes representable UTC dates matches no rows
@@ -317,10 +326,21 @@ fn history_guards(
     t3: &T3Env,
     store: &Store,
     mode: PassMode,
+    inventory: &Inventory,
     decided: &[(&Entry, Verdict)],
-    done: &[bool],
+    (done, t3_report): (&[bool], &T3Report),
 ) -> Result<HistoryGuards, AppError> {
     let mut guards = HistoryGuards::default();
+    guards
+        .kept_records
+        .extend(inventory.skipped_records.iter().copied());
+    guards
+        .kept_clones
+        .extend(inventory.skipped_clones.iter().cloned());
+    guards
+        .kept_messages
+        .extend(inventory.skipped_messages.iter().copied());
+
     for ((entry, verdict), &removed) in decided.iter().zip(done) {
         if removed {
             if mode == PassMode::DryRun
@@ -357,16 +377,25 @@ fn history_guards(
     }
 
     // mark local child-thread links whose child T3 thread is confirmed deleted
-    // from local T3 state so reported links can be cleaned up without breaking
-    // follow-up reports on live or pinned child threads
-    if let Some(local) = std::fs::read_to_string(home.machine_id_path())
-        .ok()
-        .and_then(|raw| raw.trim().parse::<MachineId>().ok())
+    // from an existing, readable local T3 database so reported links can be
+    // cleaned up without erasing links when T3 state is temporarily absent
+    let state_file = t3.userdata().join("statev2.sqlite");
+    if state_file.is_file()
+        && let Some(local) = std::fs::read_to_string(home.machine_id_path())
+            .ok()
+            .and_then(|raw| raw.trim().parse::<MachineId>().ok())
         && let Ok(snapshot) = crate::t3::thread_index(t3, Freshness::Latest)
     {
+        let planned_t3_deletes: HashSet<&str> = match (mode, t3_report) {
+            (PassMode::DryRun, T3Report::Planned(pass)) => {
+                pass.deleted.iter().map(|d| d.thread.as_str()).collect()
+            }
+            _ => HashSet::new(),
+        };
         for link in store.thread_links()? {
             if link.lineage.child.machine == local
-                && snapshot.thread(&link.lineage.child.t3_thread).is_none()
+                && (snapshot.thread(&link.lineage.child.t3_thread).is_none()
+                    || planned_t3_deletes.contains(link.lineage.child.t3_thread.as_str()))
             {
                 guards
                     .dead_local_child_links
