@@ -64,6 +64,7 @@ pub fn read_routes() -> Router<AppState> {
         .route("/v1/tasks", get(list))
         .route("/v1/tasks/{id}", get(show))
         .route("/v1/tasks/{id}/log", get(log))
+        .route("/v1/tasks/{id}/log/page", get(log_page))
         .merge(
             Router::new()
                 .route("/v1/files/resolve", post(files_resolve))
@@ -736,7 +737,8 @@ impl LogReadMode {
     /// Query parameters for forwarding this read mode to a peer daemon
     pub(super) fn query_fragment(&self) -> Option<String> {
         match *self {
-            Self::BoundedFull => None,
+            // send an explicit flag so older executors reject unpaged reads before loading the file
+            Self::BoundedFull => Some("bounded=true".into()),
             Self::Tail(tail) => Some(format!("tail={tail}")),
             Self::Chunk { offset, limit } => Some(format!("offset={offset}&limit={limit}")),
         }
@@ -777,6 +779,28 @@ async fn log(
     Query(query): Query<LogQuery>,
 ) -> Result<Json<Value>, AppError> {
     let mode = LogReadMode::from_query(query.tail, query.offset, query.limit)?;
+    crate::daemon::inspection::log(&state, id, mode)
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogPageQuery {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Dedicated cursor-paged log route so an older daemon rejects paged CLI requests
+/// with 404 before reading `output.log`
+async fn log_page(
+    State(state): State<AppState>,
+    Path(id): Path<TaskId>,
+    Query(query): Query<LogPageQuery>,
+) -> Result<Json<Value>, AppError> {
+    let mode = LogReadMode::from_query(None, Some(query.offset), query.limit)?;
     crate::daemon::inspection::log(&state, id, mode)
         .await
         .map(Json)

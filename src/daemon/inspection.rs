@@ -47,6 +47,9 @@ pub(super) struct ClusterLogQuery {
     /// Maximum byte count for a single paged log read
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Explicit marker for bounded-prefix reads so older peers reject before loading full logs
+    #[serde(default)]
+    pub bounded: bool,
 }
 
 #[derive(Default)]
@@ -308,11 +311,10 @@ async fn unlaunched_detail(state: &AppState, id: TaskId) -> Result<Option<Value>
 const LOG_OWNER_CACHE_TTL: Duration = Duration::from_secs(60);
 const LOG_OWNER_CACHE_MAX: usize = 256;
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct CachedLogOwner {
     origin: MachineId,
     execution: MachineId,
-    destination: VerifiedDestination,
     cached_at: Instant,
 }
 
@@ -330,7 +332,7 @@ fn cached_log_owner(local: MachineId, id: TaskId) -> Option<CachedLogOwner> {
         cache.remove(&(local, id));
         return None;
     }
-    Some(entry.clone())
+    Some(*entry)
 }
 
 fn remember_log_owner(local: MachineId, id: TaskId, owner: CachedLogOwner) {
@@ -375,29 +377,42 @@ pub(super) async fn log(
         annotate(&mut value, origin, local, local, "available");
         return Ok(value);
     }
-    // continuation pages (offset > 0) reuse the verified (origin, executor, destination)
-    // cached by page 0 instead of repeating a Fleet-wide task lookup on every chunk
+    // continuation pages (offset > 0) reuse the verified (origin, executor) cached
+    // by page 0 and resolve the destination through the current Fleet directory so
+    // routing updates and duplicate-identity rejections still apply without repeating
+    // a Fleet-wide task lookup
     if matches!(mode, LogReadMode::Chunk { offset, .. } if offset > 0)
         && let Some(cached) = cached_log_owner(local, id)
+        && let Some(fleet) = state.fleet.handle()
     {
-        match remote_log_read(&cached.destination, cached.execution, id, mode).await {
-            Ok(mut value) => {
-                annotate(
-                    &mut value,
-                    cached.origin,
-                    cached.execution,
-                    cached.execution,
-                    "available",
-                );
-                return Ok(value);
+        match fleet.connect(cached.execution).await {
+            Ok(destination) => {
+                match remote_log_read(&destination, cached.execution, id, mode).await {
+                    Ok(mut value) => {
+                        annotate(
+                            &mut value,
+                            cached.origin,
+                            cached.execution,
+                            cached.execution,
+                            "available",
+                        );
+                        return Ok(value);
+                    }
+                    Err(
+                        error @ (AppError::OutputPruned { .. }
+                        | AppError::Usage { .. }
+                        | AppError::Permission { .. }
+                        | AppError::Internal { .. }),
+                    ) => return Err(error),
+                    // vanished task or stale identity: evict and fall through to full lookup
+                    Err(_) => evict_log_owner(local, id),
+                }
             }
-            Err(
-                error @ (AppError::OutputPruned { .. }
-                | AppError::Usage { .. }
-                | AppError::Permission { .. }
-                | AppError::Internal { .. }),
-            ) => return Err(error),
-            // stale destination or vanished task: evict and fall through to full lookup
+            Err(error @ AppError::DuplicateMachineIdentity { .. }) => {
+                evict_log_owner(local, id);
+                return Err(error);
+            }
+            // peer forgotten or only reachable via origin hints: evict and re-run full lookup
             Err(_) => evict_log_owner(local, id),
         }
     }
@@ -425,7 +440,6 @@ pub(super) async fn log(
                 CachedLogOwner {
                     origin,
                     execution: *machine,
-                    destination,
                     cached_at: Instant::now(),
                 },
             );
@@ -1047,7 +1061,7 @@ async fn remote_get_destination(
     Ok(value)
 }
 
-/// Detect an older peer's Axum `Query` rejection of unknown `offset`/`limit` fields
+/// Detect an older peer's Axum `Query` rejection of unknown `offset`/`limit`/`bounded` fields
 fn is_unsupported_log_paging_rejection(status: StatusCode, body: &[u8]) -> bool {
     if status != StatusCode::BAD_REQUEST {
         return false;
@@ -1061,7 +1075,9 @@ fn is_unsupported_log_paging_rejection(status: StatusCode, body: &[u8]) -> bool 
         return false;
     }
     let text = String::from_utf8_lossy(body);
-    text.contains("unknown field `offset`") || text.contains("unknown field `limit`")
+    text.contains("unknown field `offset`")
+        || text.contains("unknown field `limit`")
+        || text.contains("unknown field `bounded`")
 }
 
 fn map_remote_transport_error(machine: MachineId, err: TransportError) -> AppError {
@@ -1515,10 +1531,14 @@ mod tests {
             "{disk_err:?}"
         );
 
-        // old peer query rejections for offset/limit are classified distinctly for rolling-upgrade fallback
+        // old peer query rejections for offset/limit/bounded are classified distinctly
         assert!(super::is_unsupported_log_paging_rejection(
             StatusCode::BAD_REQUEST,
             b"Failed to deserialize query string: unknown field `offset`, expected `api_version` or `destination_machine` or `tail`"
+        ));
+        assert!(super::is_unsupported_log_paging_rejection(
+            StatusCode::BAD_REQUEST,
+            b"Failed to deserialize query string: unknown field `bounded`, expected `api_version` or `destination_machine` or `tail`"
         ));
         assert!(!super::is_unsupported_log_paging_rejection(
             StatusCode::BAD_REQUEST,

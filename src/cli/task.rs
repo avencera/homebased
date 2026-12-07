@@ -1158,33 +1158,25 @@ async fn log_cmd(
         return print_single_log_page(ctx, value, true);
     }
     if offset.is_some() || limit.is_some() {
-        let mut query = format!("/v1/tasks/{id}/log?offset={}", offset.unwrap_or(0));
+        let mut query = format!("/v1/tasks/{id}/log/page?offset={}", offset.unwrap_or(0));
         if let Some(limit) = limit {
             query.push_str(&format!("&limit={limit}"));
         }
-        let value = client.get(&query).await?;
-        // an older local daemon or remote executor ignores/falls back past `offset`/`limit`
-        // and omits `offset` from its response
-        if value.get("offset").is_none() {
-            return Err(AppError::Usage {
-                message: "daemon or execution machine is on an older release that does not support --offset/--limit; update and restart the daemon, or use --tail".into(),
-            });
-        }
+        let value = fetch_log_page(&client, &query).await?;
+        validate_log_page(&value)?;
         // preserve exact byte slices when callers concatenate explicit pages
         return print_single_log_page(ctx, value, false);
     }
     if ctx.output == super::OutputMode::Json {
-        let value = client
-            .get(&format!(
-                "/v1/tasks/{id}/log?offset=0&limit={}",
+        let value = fetch_log_page(
+            &client,
+            &format!(
+                "/v1/tasks/{id}/log/page?offset=0&limit={}",
                 crate::home::MAX_LOG_CHUNK_BYTES
-            ))
-            .await?;
-        if value.get("offset").is_none() {
-            return Err(AppError::Usage {
-                message: "local daemon is on an older release that does not support paged log reads; restart the daemon after updating, or use --tail".into(),
-            });
-        }
+            ),
+        )
+        .await?;
+        validate_log_page(&value)?;
         ctx.print_json(value)?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -1194,15 +1186,11 @@ async fn log_cmd(
     let mut ends_with_newline = false;
     loop {
         let path = format!(
-            "/v1/tasks/{id}/log?offset={cursor}&limit={}",
+            "/v1/tasks/{id}/log/page?offset={cursor}&limit={}",
             crate::home::MAX_LOG_CHUNK_BYTES
         );
-        let value = client.get(&path).await?;
-        if cursor == 0 && value.get("offset").is_none() {
-            return Err(AppError::Usage {
-                message: "local daemon is on an older release that does not support paged log reads; restart the daemon after updating, or use --tail".into(),
-            });
-        }
+        let value = fetch_log_page(&client, &path).await?;
+        let (next, has_more) = validate_log_page(&value)?;
         let text = value
             .get("log")
             .and_then(Value::as_str)
@@ -1213,14 +1201,6 @@ async fn log_cmd(
             stdout.write_all(text.as_bytes())?;
             ends_with_newline = text.ends_with('\n');
         }
-        let has_more = value
-            .get("has_more")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let next = value
-            .get("next_offset")
-            .and_then(Value::as_u64)
-            .unwrap_or(cursor);
         if !has_more || next <= cursor {
             break;
         }
@@ -1231,6 +1211,30 @@ async fn log_cmd(
     }
     stdout.flush()?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Request a paged log slice from the dedicated `/log/page` route; an older local daemon
+/// has no such route and returns 404 immediately without reading `output.log`
+async fn fetch_log_page(client: &Client, path: &str) -> Result<Value, AppError> {
+    client.get(path).await.map_err(|error| match error {
+        AppError::Internal { ref message } if message.starts_with("http 404 ") => AppError::Usage {
+            message: "local daemon is on an older release that does not support paged log reads; restart the daemon after updating, or use --tail".into(),
+        },
+        other => other,
+    })
+}
+
+/// Verify required paging metadata is present before writing or forwarding a page
+fn validate_log_page(value: &Value) -> Result<(u64, bool), AppError> {
+    let offset = value.get("offset").and_then(Value::as_u64);
+    let next_offset = value.get("next_offset").and_then(Value::as_u64);
+    let has_more = value.get("has_more").and_then(Value::as_bool);
+    match (offset, next_offset, has_more) {
+        (Some(_), Some(next), Some(more)) => Ok((next, more)),
+        _ => Err(AppError::Usage {
+            message: "daemon response is missing log paging fields; restart the daemon after updating, or use --tail".into(),
+        }),
+    }
 }
 
 fn print_single_log_page(

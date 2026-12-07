@@ -421,6 +421,11 @@ async fn task_log(
             destination_machine: query.destination_machine,
         },
     )?;
+    if query.bounded && (query.tail.is_some() || query.offset.is_some() || query.limit.is_some()) {
+        return Err(AppError::Usage {
+            message: "cannot combine `bounded` with `tail`, `offset`, or `limit`".into(),
+        });
+    }
     let mode = LogReadMode::from_query(query.tail, query.offset, query.limit)?;
     crate::daemon::api::local_log_page(&state, id, mode)
         .await
