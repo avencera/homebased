@@ -442,7 +442,11 @@ async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<Pace, AppEr
     .await?
     .drain;
     let root = checkout_root(&args.home, &args.ci);
-    let gauge = read_gauge(&root);
+    let gauge = tokio::task::spawn_blocking(move || read_gauge(&root))
+        .await
+        .map_err(|error| AppError::Internal {
+            message: format!("CI gauge thread: {error}"),
+        })?;
     let admission = Admission::decide(drain.as_ref(), &gauge, &args.ci);
     if !admission.is_open() {
         tracing::debug!("CI admission closed: {}", admission.describe());

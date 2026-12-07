@@ -703,7 +703,12 @@ pub(super) async fn local_log(
     {
         return Err(AppError::OutputPruned { id, pruned_at });
     }
-    let tail = state.home.task_paths(id).read_output(tail)?;
+    let paths = state.home.task_paths(id);
+    let tail = tokio::task::spawn_blocking(move || paths.read_output(tail))
+        .await
+        .map_err(|error| AppError::Internal {
+            message: format!("read task log join: {error}"),
+        })??;
     let (log, truncated) = match tail {
         Some(output) => (output.text, output.truncated),
         None => {
@@ -725,12 +730,22 @@ pub(super) async fn local_log(
 }
 
 async fn files_resolve(Json(body): Json<ResolveBody>) -> Result<Json<ResolvedPath>, AppError> {
-    Ok(Json(resolve_absolute_path(&body.path)?))
+    let resolved = tokio::task::spawn_blocking(move || resolve_absolute_path(&body.path))
+        .await
+        .map_err(|error| AppError::Internal {
+            message: format!("resolve path join: {error}"),
+        })??;
+    Ok(Json(resolved))
 }
 
 async fn files_list(Path(token): Path<String>) -> Result<Json<DirectoryListing>, AppError> {
     let token = PathToken::from_encoded(token);
-    Ok(Json(list_directory(&token)?))
+    let listing = tokio::task::spawn_blocking(move || list_directory(&token))
+        .await
+        .map_err(|error| AppError::Internal {
+            message: format!("list directory join: {error}"),
+        })??;
+    Ok(Json(listing))
 }
 
 async fn files_origin(State(state): State<AppState>) -> Result<Json<ContentOriginBody>, AppError> {
@@ -1074,5 +1089,166 @@ mod tests {
         let err = SpecBody::from_request(req, &()).await.err().unwrap();
         assert_eq!(err.code(), "invalid_spec");
         assert_eq!(err.http_status(), http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn files_resolve_and_list_run_off_the_async_worker() {
+        use std::fs;
+
+        use axum::Json;
+        use axum::extract::Path;
+        use tempfile::tempdir;
+
+        use super::{files_list, files_resolve};
+        use crate::files::{EntryKind, ResolveBody};
+
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("alpha.txt"), "hello").unwrap();
+        fs::create_dir(dir.path().join("subdir")).unwrap();
+
+        let Json(resolved) = files_resolve(Json(ResolveBody {
+            path: dir.path().to_string_lossy().into_owned(),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(resolved.kind, EntryKind::Directory);
+
+        let Json(listing) = files_list(Path(resolved.token.as_str().to_owned()))
+            .await
+            .unwrap();
+        let names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(names.contains(&"alpha.txt"), "{names:?}");
+        assert!(names.contains(&"subdir"), "{names:?}");
+
+        let missing = files_resolve(Json(ResolveBody {
+            path: dir.path().join("missing").to_string_lossy().into_owned(),
+        }))
+        .await;
+        assert!(missing.is_err());
+    }
+
+    #[tokio::test]
+    async fn local_log_reads_tailed_output_via_spawn_blocking() {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        use ractor::Actor;
+        use tempfile::tempdir;
+        use tokio::sync::watch;
+
+        use super::local_log;
+        use crate::config::MemoryConfig;
+        use crate::daemon::actors::memory::MemoryLimits;
+        use crate::daemon::actors::{SupervisorActor, SupervisorArgs, SupervisorMsg, call};
+        use crate::daemon::{
+            AppState, DaemonLocks, message_receiver, retention, standing, temporary,
+        };
+        use crate::domain::{TaskEnv, TaskName, TaskWorkload, ThreadId, Workload};
+        use crate::envrc::EnvrcPolicy;
+        use crate::files::StreamSlots;
+        use crate::fleet::FleetState;
+        use crate::fleet::directory::LocalMachine;
+        use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
+        use crate::home::Home;
+        use crate::invocation::CommandLine;
+        use crate::machine::{LocalIdentity, MachineName};
+        use crate::power::Presence;
+        use crate::retention::RetentionConfig;
+        use crate::store::{NewTask, Store, new_queued_task};
+
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        let id = TaskId::new();
+        home.prepare_task(id).unwrap();
+        let store_conn = Store::open(&home.db_path()).unwrap();
+        let row = new_queued_task(NewTask {
+            id,
+            thread: ThreadId(uuid::Uuid::now_v7()),
+            name: TaskName::parse("log-test").unwrap(),
+            cwd: dir.path().to_path_buf(),
+            workload: Workload::Task(TaskWorkload {
+                command: CommandLine::try_from_argv(vec!["true".into()]).unwrap(),
+                envrc: EnvrcPolicy::Ignore,
+            }),
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            binary: PathBuf::from("/bin/true"),
+        });
+        store_conn.insert_task(&row).unwrap();
+        drop(store_conn);
+        fs::write(home.task_paths(id).output, "line1\nline2\nline3\nline4\n").unwrap();
+
+        let limits = MemoryLimits::new(&MemoryConfig::default());
+        let (supervisor, sup_handle) = Actor::spawn(
+            None,
+            SupervisorActor,
+            SupervisorArgs::new(home.clone(), None).with_memory(limits.clone()),
+        )
+        .await
+        .unwrap();
+        let store = call(&supervisor, |reply| SupervisorMsg::GetStore { reply })
+            .await
+            .unwrap();
+        let waiters = call(&supervisor, |reply| SupervisorMsg::GetWaiters { reply })
+            .await
+            .unwrap();
+        let memory = call(&supervisor, |reply| SupervisorMsg::GetMemory { reply })
+            .await
+            .unwrap();
+        let (_tx, shutdown) = watch::channel(false);
+        let (retention_handle, _rx) = retention::Retention::new(RetentionConfig::default());
+        let state = AppState {
+            home: home.clone(),
+            store,
+            supervisor: supervisor.clone(),
+            web: None,
+            content: None,
+            content_https_port: None,
+            stream_slots: StreamSlots::new(),
+            machine: LocalMachine {
+                identity: LocalIdentity::start(&home).unwrap(),
+                name: MachineName::parse("test").unwrap(),
+                protocol: SUPPORTED_PROTOCOLS,
+            },
+            fleet: FleetState::Disabled,
+            presence: Presence::start(Default::default()),
+            message_receiver: message_receiver::MessageReceiver::default(),
+            locks: DaemonLocks::default(),
+            thread_titles: None,
+            waiters,
+            shutdown,
+            ci: Default::default(),
+            memory,
+            memory_limits: limits,
+            retention: retention_handle,
+            pools: None,
+            fleet_link: None,
+            temporary: temporary::Member::new(false),
+            standing: standing::StandingServices::default(),
+            _t3_state: crate::t3::T3State::install(&dir.path().join("t3")),
+        };
+
+        let tail = local_log(&state, id, Some(2)).await.unwrap();
+        assert_eq!(tail.id, id);
+        assert_eq!(tail.log, "line3\nline4");
+        assert!(tail.truncated);
+
+        let missing = local_log(&state, TaskId::new(), None).await;
+        assert!(matches!(missing, Err(AppError::TaskNotFound { .. })));
+
+        supervisor.stop(None);
+        sup_handle.await.unwrap();
     }
 }

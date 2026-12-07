@@ -1392,3 +1392,142 @@ fn an_idle_queue_sleeps_until_its_next_deadline_and_a_waiting_one_polls() {
         RECONCILE_INTERVAL
     );
 }
+
+#[tokio::test]
+async fn schedule_ci_offloads_gauge_read_and_launches_admitted_job() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    use ractor::Actor;
+
+    use super::{Pace, QueueArgs, RunProcesses, schedule_ci};
+    use crate::clock::Clock;
+    use crate::config::MemoryConfig;
+    use crate::daemon::actors::StoreActor;
+    use crate::daemon::actors::memory::{MemoryActor, MemoryArgs, MemoryLimits};
+    use crate::error::AppError;
+    use crate::fleet::protocol::ClusterProtocolVersion;
+    use crate::queue::CleanupFailure;
+    use crate::queue::checkpoint::Checkpoint;
+    use crate::queue::ci::{CiConfig, CommitFrom, CommitOrigin, JobClass, LoadLimit, SlotCapacity};
+    use crate::queue::schedule::NoticeThresholds;
+    use crate::store::CancelResult;
+
+    #[derive(Default)]
+    struct RecordingProcesses {
+        launched: Mutex<Vec<TaskId>>,
+    }
+
+    impl RunProcesses for RecordingProcesses {
+        async fn launch(
+            &self,
+            task: TaskId,
+            prepared: Result<(), AppError>,
+        ) -> Result<(), AppError> {
+            prepared?;
+            self.launched.lock().unwrap().push(task);
+            Ok(())
+        }
+
+        async fn observe(&self, _task: TaskId) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn signal_stop(&self, _task: TaskId, _result: &CancelResult) {}
+
+        fn request_yield(&self, _checkpoint: &Checkpoint) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        async fn cleanup(
+            &self,
+            _row: crate::domain::TaskRow,
+            _protected: BTreeSet<Pid>,
+        ) -> Result<(), CleanupFailure> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+    home.ensure().unwrap();
+    let machine = MachineId::new();
+    let class = JobClass::parse("cpu").unwrap();
+    let store_conn = Store::open(&home.db_path()).unwrap();
+    store_conn
+        .set_ci_capacity(machine, &class, SlotCapacity::try_from(1).unwrap())
+        .unwrap();
+    let job_id = JobId::new();
+    let spec = JobSpec::parse_value(&json!({
+        "api_version": 1,
+        "thread": uuid::Uuid::now_v7(),
+        "name": "ci-gauge-test",
+        "cwd": dir.path(),
+        "priority": "medium",
+        "preempt": { "mode": "wait" },
+        "ci": { "class": "cpu", "kill_after": "10m" },
+        "steps": [
+            { "type": "task", "command": ["true"] }
+        ]
+    }))
+    .unwrap();
+    store_conn
+        .submit_job(&NewJob {
+            id: job_id,
+            machine,
+            origin: machine,
+            spec,
+            env: TaskEnv {
+                path: "/bin:/usr/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            origin_protocol: ClusterProtocolVersion(1),
+            submitted_at: Some(Utc::now()),
+            placement: None,
+        })
+        .unwrap();
+    drop(store_conn);
+
+    let (store, store_handle) = Actor::spawn(None, StoreActor, home.db_path().into())
+        .await
+        .unwrap();
+    let (memory, memory_handle) = Actor::spawn(
+        None,
+        MemoryActor,
+        MemoryArgs {
+            limits: MemoryLimits::new(&MemoryConfig::default()),
+            store: store.clone(),
+            machine,
+        },
+    )
+    .await
+    .unwrap();
+    let processes = Arc::new(RecordingProcesses::default());
+    let args = QueueArgs {
+        home: home.clone(),
+        machine,
+        store: store.clone(),
+        processes: Arc::clone(&processes),
+        thresholds: NoticeThresholds::default(),
+        ci: CiConfig {
+            checkout_root: Some(dir.path().join("checkouts")),
+            max_load_per_core: LoadLimit::parse(1000.0).unwrap(),
+            min_free_disk: 0,
+        },
+        commits: CommitOrigin {
+            from: CommitFrom::Remote,
+            program: PathBuf::from("/bin/true"),
+        },
+        memory: memory.clone(),
+        clock: Clock::System,
+    };
+
+    let pace = schedule_ci(&args).await.unwrap();
+    assert_eq!(pace, Pace::Poll);
+    assert_eq!(processes.launched.lock().unwrap().len(), 1);
+
+    memory.stop(None);
+    memory_handle.await.unwrap();
+    store.stop(None);
+    store_handle.await.unwrap();
+}

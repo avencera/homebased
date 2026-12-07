@@ -335,6 +335,23 @@ struct PrivateLink {
     dropped: OnceLock<DroppedRelay>,
 }
 
+/// Tracks one in-flight stream handler so [`FleetLink::close`] can let active
+/// requests finish before closing the QUIC endpoint
+struct InFlightGuard(watch::Sender<usize>);
+
+impl InFlightGuard {
+    fn enter(in_flight: &watch::Sender<usize>) -> Self {
+        in_flight.send_modify(|count| *count += 1);
+        Self(in_flight.clone())
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 struct Shared {
     endpoint: Endpoint,
     relays: LinkRelays<PrivateLink>,
@@ -343,6 +360,8 @@ struct Shared {
     // a watch rather than a lock, since the daemon holds no shared lock;
     // grants, revocations, and connection changes write it
     allowed: watch::Sender<HashMap<EndpointId, Allowed>>,
+    /// Active HTTP exchanges currently running on inbound QUIC streams
+    in_flight: watch::Sender<usize>,
 }
 
 impl FleetLink {
@@ -378,6 +397,7 @@ impl FleetLink {
             }),
             enroll,
             allowed: watch::Sender::new(HashMap::new()),
+            in_flight: watch::Sender::new(0),
         }));
         if link.0.relays.private().is_some() {
             let grace = std::env::var(PRIVATE_RELAY_GRACE_ENV)
@@ -659,14 +679,24 @@ impl FleetLink {
     pub fn dial(&self, state: &AppState, peer: EndpointAddr, longest_wait: Duration) {
         let (link, state) = (self.clone(), state.clone());
         tokio::spawn(async move {
+            let mut shutdown = state.shutdown.clone();
             let mut wait = RECONNECT;
             loop {
-                link.wait_until_unconnected(peer.id).await;
+                if *shutdown.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|requested| *requested) => return,
+                    () = link.wait_until_unconnected(peer.id) => {}
+                }
                 let connect = link.0.endpoint.connect(peer.clone(), FLEET_ALPN);
                 // a handshake begun while the peer was down can finish long
                 // after the peer dialed in; once its connection is attached
                 // this dial is only a second connection to settle
                 let attempt = tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|requested| *requested) => return,
                     attempt = connect => attempt,
                     () = link.wait_until_connected(peer.id) => continue,
                 };
@@ -677,6 +707,9 @@ impl FleetLink {
                         // that held resets the backoff
                         let opened = Instant::now();
                         serve_connection(&state, &link, connection.clone()).await;
+                        if *shutdown.borrow() {
+                            return;
+                        }
                         if opened.elapsed() >= SETTLE {
                             wait = RECONNECT;
                         }
@@ -689,7 +722,11 @@ impl FleetLink {
                     }
                     Err(error) => debug!("fleet link to {}: {error}", peer.id.fmt_short()),
                 }
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|requested| *requested) => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
                 if link.connected(peer.id) {
                     wait = RECONNECT;
                 } else {
@@ -699,10 +736,16 @@ impl FleetLink {
         });
     }
 
-    /// Tell connected peers this endpoint is going away, so they reconnect
-    /// as soon as it is back rather than at their idle timeout
+    /// Drain active stream replies and tell connected peers this endpoint is
+    /// going away, so in-flight requests finish and peers reconnect promptly
     pub(super) async fn close(&self) {
-        let _ = tokio::time::timeout(CLOSE_WAIT, self.0.endpoint.close()).await;
+        let deadline = tokio::time::Instant::now() + CLOSE_WAIT;
+        let mut in_flight = self.0.in_flight.subscribe();
+        let _ = tokio::time::timeout_at(deadline, in_flight.wait_for(|count| *count == 0)).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // always leave a brief window to emit the QUIC close frame
+        let close_wait = remaining.max(Duration::from_millis(250));
+        let _ = tokio::time::timeout(close_wait, self.0.endpoint.close()).await;
     }
 
     fn grant_of(&self, endpoint: EndpointId) -> Option<Grant> {
@@ -941,9 +984,18 @@ async fn bind_endpoint(
         })
 }
 
-/// Accept connections until the endpoint closes
+/// Accept connections until shutdown or the endpoint closes
 pub(super) async fn serve(state: AppState, link: FleetLink) {
-    while let Some(incoming) = link.0.endpoint.accept().await {
+    let mut shutdown = state.shutdown.clone();
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|requested| *requested) => break,
+            incoming = link.0.endpoint.accept() => incoming,
+        };
+        let Some(incoming) = incoming else {
+            break;
+        };
         let (state, link) = (state.clone(), link.clone());
         tokio::spawn(async move {
             match incoming.await {
@@ -954,11 +1006,29 @@ pub(super) async fn serve(state: AppState, link: FleetLink) {
     }
 }
 
+async fn accept_stream(
+    connection: &Connection,
+    grant: Option<Grant>,
+) -> Option<(SendStream, RecvStream)> {
+    match grant {
+        Some(_) => connection.accept_bi().await.ok(),
+        None => tokio::time::timeout(ENROLL_WINDOW, connection.accept_bi())
+            .await
+            .ok()
+            .and_then(Result::ok),
+    }
+}
+
 /// Serve the streams a peer opens on `connection`, each by the peer's grant
 /// at the time it arrives
 async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connection) {
     let endpoint = connection.remote_id();
+    let mut peer_api: Option<Router> = None;
+    let mut shutdown = state.shutdown.clone();
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         let grant = link.grant_of(endpoint);
         if grant.is_some() {
             if !link.attach(&connection) {
@@ -969,16 +1039,18 @@ async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connec
             break;
         }
 
-        let next = match grant {
-            Some(_) => connection.accept_bi().await.ok(),
-            None => tokio::time::timeout(ENROLL_WINDOW, connection.accept_bi())
-                .await
-                .ok()
-                .and_then(Result::ok),
+        // stop admitting new streams as soon as daemon shutdown begins
+        let next = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|requested| *requested) => break,
+            accepted = accept_stream(&connection, grant) => accepted,
         };
         let Some((send, recv)) = next else {
             break;
         };
+        if *shutdown.borrow() {
+            break;
+        }
         // the grant may have been revoked while this connection waited
         let current = link.grant_of(endpoint);
         if grant.is_some() && current.is_none() {
@@ -990,12 +1062,29 @@ async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connec
         let peer = LinkPeer { endpoint, grant };
         match grant {
             Some(Grant::Peer) => {
-                tokio::spawn(serve_own_api(state.web, send, recv));
+                let router = peer_api
+                    .get_or_insert_with(|| own_api_router(state, peer))
+                    .clone();
+                let guard = InFlightGuard::enter(&link.0.in_flight);
+                tokio::spawn(serve_stream(
+                    router,
+                    send,
+                    recv,
+                    state.shutdown.clone(),
+                    guard,
+                ));
                 continue;
             }
             Some(Grant::PoolMember { .. }) => {
                 let router = routes(super::pools::member_routes(state), state, peer);
-                tokio::spawn(serve_stream(router, send, recv));
+                let guard = InFlightGuard::enter(&link.0.in_flight);
+                tokio::spawn(serve_stream(
+                    router,
+                    send,
+                    recv,
+                    state.shutdown.clone(),
+                    guard,
+                ));
                 continue;
             }
             None => {}
@@ -1003,7 +1092,12 @@ async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connec
 
         // an unknown peer must not hold a stream open by sending a request slowly
         let router = routes(super::pools::enrollment_routes(), state, peer);
-        let _ = tokio::time::timeout(ENROLL_WINDOW, serve_stream(router, send, recv)).await;
+        let guard = InFlightGuard::enter(&link.0.in_flight);
+        let _ = tokio::time::timeout(
+            ENROLL_WINDOW,
+            serve_stream(router, send, recv, state.shutdown.clone(), guard),
+        )
+        .await;
         if link.grant_of(endpoint).is_none() {
             // a close drops answer bytes the peer has not acknowledged, so
             // give it time to read the refusal and close first
@@ -1019,35 +1113,53 @@ fn routes(routes: Router<AppState>, state: &AppState, peer: LinkPeer) -> Router 
     routes.layer(Extension(peer)).with_state(state.clone())
 }
 
-async fn serve_stream(router: Router, send: SendStream, recv: RecvStream) {
-    let io = TokioIo::new(tokio::io::join(recv, send));
-    let service = TowerToHyperService::new(router);
-    // a forwarded client may finish its side once the request is sent, and
-    // still waits for the answer
-    let served = http1::Builder::new()
-        .half_close(true)
-        .serve_connection(io, service)
-        .await;
-    if let Err(error) = served {
-        debug!("fleet link stream: {error}");
-    }
+/// Router serving this daemon's Fleet API directly on a [`Grant::Peer`] stream,
+/// avoiding a loopback TCP hop and working even when `--web-listen` is off
+fn own_api_router(state: &AppState, peer: LinkPeer) -> Router {
+    let bind = state
+        .web
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+    super::web::router(state.clone(), bind).layer(Extension(peer))
 }
 
-/// Hand a [`Grant::Peer`] stream to this daemon's own listener, so the peer
-/// gets exactly what a plain HTTP Fleet peer gets
-async fn serve_own_api(web: Option<SocketAddr>, send: SendStream, recv: RecvStream) {
-    let Some(web) = web else {
-        debug!("fleet link peer stream: this daemon has no listener");
-        return;
-    };
-    match TcpStream::connect(web).await {
-        Ok(mut tcp) => {
-            let mut stream = tokio::io::join(recv, send);
-            if let Err(error) = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await {
-                debug!("fleet link peer stream: {error}");
+async fn serve_stream(
+    router: Router,
+    send: SendStream,
+    recv: RecvStream,
+    mut shutdown: watch::Receiver<bool>,
+    _guard: InFlightGuard,
+) {
+    // created before moving `send` into hyper; resolves once the peer
+    // acknowledges all queued reply bytes or the stream is reset/lost
+    let acked = send.stopped();
+    let served = {
+        let io = TokioIo::new(tokio::io::join(recv, send));
+        let service = TowerToHyperService::new(router);
+        // a forwarded client may finish its side once the request is sent, and
+        // still waits for the answer
+        let conn = http1::Builder::new()
+            .half_close(true)
+            .serve_connection(io, service);
+        tokio::pin!(conn);
+        let wait_shutdown = async { shutdown.wait_for(|requested| *requested).await.is_ok() };
+        tokio::select! {
+            biased;
+            shutting_down = wait_shutdown => {
+                if shutting_down {
+                    conn.as_mut().graceful_shutdown();
+                }
+                conn.await
             }
+            result = &mut conn => result,
         }
-        Err(error) => warn!("fleet link to own listener: {error}"),
+    };
+    match served {
+        Ok(()) => {
+            // keep `_guard` alive until the peer acknowledges the queued reply
+            // bytes so `FleetLink::close` cannot discard an unread answer
+            let _ = tokio::time::timeout(CLOSE_WAIT, acked).await;
+        }
+        Err(error) => debug!("fleet link stream: {error}"),
     }
 }
 
@@ -1144,5 +1256,307 @@ mod tests {
         // end means that end lost it
         assert!(replaces(a, b, Dialer::Local, Dialer::Peer, true));
         assert!(replaces(a, b, Dialer::Peer, Dialer::Local, true));
+    }
+
+    #[tokio::test]
+    async fn grant_peer_serves_own_api_directly_without_web_listener() {
+        use std::collections::BTreeSet;
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        use ractor::Actor;
+        use serde_json::Value;
+        use tempfile::tempdir;
+        use tokio::sync::watch;
+
+        use super::{FleetLink, Grant, serve};
+        use crate::config::{IrohConfig, MemoryConfig};
+        use crate::daemon::actors::memory::MemoryLimits;
+        use crate::daemon::actors::{SupervisorActor, SupervisorArgs, SupervisorMsg, call};
+        use crate::daemon::{
+            AppState, DaemonLocks, message_receiver, retention, standing, temporary,
+        };
+        use crate::files::StreamSlots;
+        use crate::fleet::FleetState;
+        use crate::fleet::directory::LocalMachine;
+        use crate::fleet::iroh::{FLEET_ALPN, LinkRelays};
+        use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
+        use crate::home::Home;
+        use crate::machine::{LocalIdentity, MachineName};
+        use crate::power::Presence;
+        use crate::retention::RetentionConfig;
+
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        let limits = MemoryLimits::new(&MemoryConfig::default());
+        let (supervisor, sup_handle) = Actor::spawn(
+            None,
+            SupervisorActor,
+            SupervisorArgs::new(home.clone(), None).with_memory(limits.clone()),
+        )
+        .await
+        .unwrap();
+        let store = call(&supervisor, |reply| SupervisorMsg::GetStore { reply })
+            .await
+            .unwrap();
+        let waiters = call(&supervisor, |reply| SupervisorMsg::GetWaiters { reply })
+            .await
+            .unwrap();
+        let memory = call(&supervisor, |reply| SupervisorMsg::GetMemory { reply })
+            .await
+            .unwrap();
+        let (_tx, shutdown) = watch::channel(false);
+        let shutdown_tx = _tx;
+        let (retention_handle, _rx) = retention::Retention::new(RetentionConfig::default());
+
+        let config = IrohConfig {
+            port: 0,
+            relays: LinkRelays::Disabled,
+            peers: BTreeSet::new(),
+        };
+        let link = FleetLink::start(&home, &config, false).await.unwrap();
+        let client_key = iroh::SecretKey::generate();
+        let stranger_key = iroh::SecretKey::generate();
+        link.grant(client_key.public(), Grant::Peer);
+
+        // `web: None` proves Grant::Peer is served directly via serve_stream
+        // without opening a loopback TCP connection to a web listener
+        let state = AppState {
+            home: home.clone(),
+            store,
+            supervisor: supervisor.clone(),
+            web: None,
+            content: None,
+            content_https_port: None,
+            stream_slots: StreamSlots::new(),
+            machine: LocalMachine {
+                identity: LocalIdentity::start(&home).unwrap(),
+                name: MachineName::parse("direct-peer").unwrap(),
+                protocol: SUPPORTED_PROTOCOLS,
+            },
+            fleet: FleetState::Disabled,
+            presence: Presence::start(Default::default()),
+            message_receiver: message_receiver::MessageReceiver::default(),
+            locks: DaemonLocks::default(),
+            thread_titles: None,
+            waiters,
+            shutdown,
+            ci: Default::default(),
+            memory,
+            memory_limits: limits,
+            retention: retention_handle,
+            pools: None,
+            fleet_link: Some(link.clone()),
+            temporary: temporary::Member::new(false),
+            standing: standing::StandingServices::default(),
+            _t3_state: crate::t3::T3State::install(&dir.path().join("t3")),
+        };
+
+        let server = tokio::spawn(serve(state, link.clone()));
+        let bound_port = link.0.endpoint.bound_sockets()[0].port();
+        let server_addr = iroh::EndpointAddr::from_parts(
+            link.id(),
+            [iroh::TransportAddr::Ip(SocketAddr::from((
+                [127, 0, 0, 1],
+                bound_port,
+            )))],
+        );
+
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(client_key)
+            .bind()
+            .await
+            .unwrap();
+        let connection = client
+            .connect(server_addr.clone(), FLEET_ALPN)
+            .await
+            .unwrap();
+
+        // first stream: /v1/status reports web: null while answering 200 OK
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let raw = recv.read_to_end(64 * 1024).await.unwrap();
+        let answer = String::from_utf8_lossy(&raw);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        let body: Value = serde_json::from_str(answer.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["api_version"], 1);
+        assert!(body["web"].is_null(), "{body}");
+
+        // second stream on the same connection: /v1/tasks with loopback Host header
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(
+            b"GET /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let raw = recv.read_to_end(64 * 1024).await.unwrap();
+        let answer = String::from_utf8_lossy(&raw);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        let body: Value = serde_json::from_str(answer.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(body["tasks"].is_array(), "{body}");
+
+        // stranger endpoint off the allowlist is still refused
+        let stranger = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(stranger_key)
+            .bind()
+            .await
+            .unwrap();
+        if let Ok(conn) = stranger.connect(server_addr, FLEET_ALPN).await
+            && let Ok((mut send, mut recv)) = conn.open_bi().await
+        {
+            let _ = send
+                .write_all(
+                    b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let reply = recv.read_to_end(64 * 1024).await.unwrap_or_default();
+            assert!(
+                reply.is_empty(),
+                "stranger got reply: {:?}",
+                String::from_utf8_lossy(&reply)
+            );
+        }
+
+        // once daemon shutdown starts, existing connections stop admitting new streams
+        let _ = shutdown_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok((mut send, mut recv)) = connection.open_bi().await {
+            let _ = send
+                .write_all(
+                    b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let reply =
+                tokio::time::timeout(Duration::from_millis(250), recv.read_to_end(64 * 1024)).await;
+            assert!(
+                matches!(reply, Err(_) | Ok(Err(_)))
+                    || matches!(reply, Ok(Ok(ref bytes)) if bytes.is_empty()),
+                "stream opened after shutdown should not receive a reply: {reply:?}"
+            );
+        }
+
+        client.close().await;
+        stranger.close().await;
+        server.abort();
+        link.close().await;
+        supervisor.stop(None);
+        sup_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_drains_in_flight_stream_response_on_shutdown() {
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use axum::Router;
+        use axum::routing::get;
+        use tempfile::tempdir;
+        use tokio::sync::{Notify, watch};
+
+        use super::{FleetLink, InFlightGuard, serve_stream};
+        use crate::config::IrohConfig;
+        use crate::fleet::iroh::{FLEET_ALPN, LinkRelays};
+        use crate::home::Home;
+
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        let config = IrohConfig {
+            port: 0,
+            relays: LinkRelays::Disabled,
+            peers: std::collections::BTreeSet::new(),
+        };
+        let link = FleetLink::start(&home, &config, false).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let router = Router::new().route(
+            "/slow",
+            get({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move || {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        "drained-ok"
+                    }
+                }
+            }),
+        );
+
+        let bound_port = link.0.endpoint.bound_sockets()[0].port();
+        let server_addr = iroh::EndpointAddr::from_parts(
+            link.id(),
+            [iroh::TransportAddr::Ip(SocketAddr::from((
+                [127, 0, 0, 1],
+                bound_port,
+            )))],
+        );
+
+        let server_link = link.clone();
+        let accept = tokio::spawn(async move {
+            let incoming = server_link.0.endpoint.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (send, recv) = conn.accept_bi().await.unwrap();
+            let guard = InFlightGuard::enter(&server_link.0.in_flight);
+            tokio::spawn(serve_stream(router, send, recv, shutdown_rx, guard));
+            conn
+        });
+
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let conn = client.connect(server_addr, FLEET_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+
+        // wait until the request is actively running inside the handler
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+
+        // signal shutdown and begin closing the link while the request is in flight
+        let _ = shutdown_tx.send(true);
+        let close_link = link.clone();
+        let closing = tokio::spawn(async move { close_link.close().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !closing.is_finished(),
+            "link.close() returned before in-flight handler finished"
+        );
+
+        // release the handler and verify the client receives the full response
+        release.notify_one();
+        let raw = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(64 * 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = String::from_utf8_lossy(&raw);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(answer.ends_with("drained-ok"), "{answer}");
+
+        tokio::time::timeout(Duration::from_secs(2), closing)
+            .await
+            .unwrap()
+            .unwrap();
+        client.close().await;
+        let _ = accept.await;
     }
 }
