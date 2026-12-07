@@ -35,8 +35,8 @@
 //! - A finished subagent's result reaches its parent later:
 //!   `orchestration_v2_projection_subagents.completion_delivery_state` stays
 //!   `pending` or `claimed` until then. A provider-native subagent has none,
-//!   and T3 before `0.1.13` keeps it only at `$.completionDelivery.state` of
-//!   the row's `payload_json`
+//!   and a database without that column keeps it only at
+//!   `$.completionDelivery.state` of the row's `payload_json`
 //! - A thread with `delegatedFrom` runs a task another machine delegated; that
 //!   machine reads its result from here later and leaves no receipt here
 //! - Background work outlives the run that started it: a command, monitor,
@@ -541,8 +541,9 @@ const TASK_DONE: &str = "('completed', 'failed', 'cancelled', 'interrupted')";
 /// What a pass reads differently across the T3 versions it supports
 #[derive(Debug, Clone, Copy)]
 struct Schema {
-    /// T3 `0.1.13` copies whether a finished task's result reached its parent
-    /// into its own column; an older T3 keeps it only in the payload
+    /// Whether the database copies a finished task's delivery state into its
+    /// own column, which T3's migration `075` adds; without it the state is
+    /// only in the payload
     delivery_state: bool,
 }
 
@@ -636,17 +637,20 @@ const WATCHED: &str = "(CASE WHEN json_valid(t.payload_json)
      AND json_type(link.value, '$.watch') IS NOT NULL
      AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'";
 
-// a merge-back still to reach its target reads its source; T3's purge keeps
-// a deleted source only while the transfer is `pending`, and a resolved one
-// its target has not consumed, or a status a later T3 adds, counts as pending
-const MERGE_PENDING: &str = "type = 'merge_back' AND target_thread_id IS NOT NULL
-     AND status NOT IN ('consumed', 'failed', 'superseded')";
+// a merge-back still to reach its live target, a transfer aliased `c`, reads
+// its source; T3's purge keeps a deleted source only while the transfer is
+// `pending`, and a resolved one its target has not consumed, or a status a
+// later T3 adds, counts as pending. A deleted target never consumes it
+const MERGE_PENDING: &str = "c.type = 'merge_back'
+     AND c.status NOT IN ('consumed', 'failed', 'superseded')
+     AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads target
+                 WHERE target.thread_id = c.target_thread_id AND target.deleted_at IS NULL)";
 
 fn merging_sql() -> String {
     format!(
-        "SELECT source_thread_id FROM orchestration_v2_projection_context_transfers
+        "SELECT c.source_thread_id FROM orchestration_v2_projection_context_transfers c
          WHERE {MERGE_PENDING}
-         UNION SELECT target_thread_id FROM orchestration_v2_projection_context_transfers
+         UNION SELECT c.target_thread_id FROM orchestration_v2_projection_context_transfers c
          WHERE {MERGE_PENDING}"
     )
 }
@@ -1250,8 +1254,9 @@ fn busy_sql(schema: Schema) -> String {
                           AND (s.status NOT IN {TASK_DONE} OR {owed}))
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
                         WHERE s.thread_id = ?1 AND {owed})
-             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers
-                        WHERE {MERGE_PENDING} AND (source_thread_id = ?1 OR target_thread_id = ?1))
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers c
+                        WHERE {MERGE_PENDING}
+                          AND (c.source_thread_id = ?1 OR c.target_thread_id = ?1))
              OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
                         WHERE thread_id = ?1 AND {EFFECT_BUSY})
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items item

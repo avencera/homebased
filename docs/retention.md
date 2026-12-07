@@ -104,9 +104,9 @@ A pass never deletes a thread that:
 - is the child of a delegated task that its live parent has not settled, or
   is owed a finished task's result that T3 has not delivered yet, or is that
   task's child, or runs a task another machine delegated to this one, whose
-  parent reads the result from here whenever that machine is back (T3 before
-  0.1.13 keeps the delivery state only in the task's payload, which the pass
-  reads there)
+  parent reads the result from here whenever that machine is back (a T3
+  database without the `completion_delivery_state` column keeps the delivery
+  state only in the task's payload, which the pass reads there)
 - has effects T3 has not run yet
 - is the source or the target of a merge-back its target has not consumed
 - has background work T3 keeps going after a run ends: a command, monitor,

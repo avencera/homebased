@@ -1696,7 +1696,8 @@ fn plan_all(setup: &Setup) -> (super::Snapshot, super::Plan) {
 fn an_older_t3_keeps_a_result_its_payload_still_owes() {
     let setup = Setup::new();
     let state = setup.state();
-    // T3 before 0.1.13 keeps a task's delivery state only in its payload
+    // a T3 database before migration 075 keeps a task's delivery state only
+    // in its payload
     state.sql(
         "ALTER TABLE orchestration_v2_projection_subagents
          DROP COLUMN completion_delivery_state",
@@ -1748,6 +1749,7 @@ fn an_older_t3_keeps_a_result_its_payload_still_owes() {
     // a result owed after the plan keeps both threads at their recheck
     state
         .thread("first", 30)
+        .thread("late-owed", 20)
         .thread("late-boss", 20)
         .subagent("late-sub", "late-boss", 20);
     let (snapshot, plan) = plan_all(&setup);
@@ -1759,7 +1761,9 @@ fn an_older_t3_keeps_a_result_its_payload_still_owes() {
                     "INSERT INTO orchestration_v2_projection_subagents
                      (subagent_id, thread_id, child_thread_id, status, payload_json)
                      VALUES ('task-late', 'late-boss', 'late-sub', 'completed',
-                             json_object('completionDelivery', json_object('state', 'claimed')))",
+                             json_object('completionDelivery', json_object('state', 'claimed'))),
+                            ('task-owed', 'late-owed', NULL, 'completed',
+                             json_object('completionDelivery', json_object('state', 'pending')))",
                     [],
                 )
                 .unwrap();
@@ -1820,18 +1824,30 @@ fn a_pending_merge_back_keeps_its_source_and_target() {
         .thread("merge-target", 20)
         .thread("merged-source", 20)
         .thread("merged-target", 20)
+        // the user deleted the target, which can never consume the transfer
+        .thread("stranded-source", 20)
+        .thread("deleted-target", 20)
+        .sql(
+            "UPDATE orchestration_v2_projection_threads SET deleted_at = updated_at
+             WHERE thread_id = 'deleted-target'",
+            &[],
+        )
         .sql(
             "INSERT INTO orchestration_v2_projection_context_transfers
              (context_transfer_id, source_thread_id, target_thread_id, type, status)
              VALUES ('t-1', 'merge-source', 'merge-target', 'merge_back', 'pending'),
-                    ('t-2', 'merged-source', 'merged-target', 'merge_back', 'consumed')",
+                    ('t-2', 'merged-source', 'merged-target', 'merge_back', 'consumed'),
+                    ('t-4', 'stranded-source', 'deleted-target', 'merge_back', 'pending')",
             &[],
         );
 
     let pass = planned(setup.pass(&T3Rule::default(), PassMode::DryRun));
     let mut deleted = ids(&pass);
     deleted.sort_unstable();
-    assert_eq!(deleted, ["merged-source", "merged-target"]);
+    assert_eq!(
+        deleted,
+        ["merged-source", "merged-target", "stranded-source"]
+    );
     assert_eq!(pass.kept.get(&T3KeepReason::PendingMergeBack), Some(&2));
 
     // a merge-back started after the plan keeps both threads at their recheck
@@ -1871,6 +1887,14 @@ fn a_pending_merge_back_keeps_its_source_and_target() {
     );
     assert!(applied.failures.is_empty(), "{:?}", applied.failures);
     assert_eq!(recorder.deleted.first().map(String::as_str), Some("first"));
+    assert!(
+        recorder
+            .deleted
+            .iter()
+            .any(|thread| thread == "stranded-source"),
+        "{:?}",
+        recorder.deleted
+    );
     assert!(
         !recorder
             .deleted
@@ -1920,16 +1944,20 @@ fn a_thread_homebased_names_after_the_plan_is_not_deleted() {
         .thread("watched-later", 25)
         .thread("tasked-later", 24)
         .session("tasked-later", TASK_SESSION)
+        .thread("middle", 22)
         .thread("last", 20);
     let (snapshot, plan) = plan_all(&setup);
-    assert_eq!(plan.order.len(), 4);
+    assert_eq!(plan.order.len(), 5);
 
-    // a watch and a task submitted while the pass deletes
-    let on_delete = |thread: &str| {
-        if thread == "first" {
+    // a watch and a task submitted while the pass deletes, and a watch after
+    // a later delete
+    let on_delete = |thread: &str| match thread {
+        "first" => {
             setup.watch("watched-later");
             setup.running_task(TASK_SESSION);
         }
+        "middle" => setup.watch("last"),
+        _ => {}
     };
     let mut recorder = Recorder {
         deleted: Vec::new(),
@@ -1955,5 +1983,5 @@ fn a_thread_homebased_names_after_the_plan_is_not_deleted() {
         &|| false,
     );
     assert!(applied.failures.is_empty(), "{:?}", applied.failures);
-    assert_eq!(recorder.deleted, ["first", "last"]);
+    assert_eq!(recorder.deleted, ["first", "middle"]);
 }
