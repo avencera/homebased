@@ -1159,12 +1159,15 @@ async fn log_cmd(
     }
     if offset.is_some() || limit.is_some() {
         let requested_offset = offset.unwrap_or(0);
+        let effective_limit = limit
+            .unwrap_or(crate::home::MAX_LOG_CHUNK_BYTES)
+            .min(crate::home::MAX_LOG_CHUNK_BYTES);
         let mut query = format!("/v1/tasks/{id}/log/page?offset={requested_offset}");
         if let Some(limit) = limit {
             query.push_str(&format!("&limit={limit}"));
         }
         let value = fetch_log_page(&client, &query).await?;
-        validate_log_page(&value, requested_offset)?;
+        validate_log_page(&value, requested_offset, effective_limit)?;
         // preserve exact byte slices when callers concatenate explicit pages
         return print_single_log_page(ctx, value, false);
     }
@@ -1177,7 +1180,7 @@ async fn log_cmd(
             ),
         )
         .await?;
-        validate_log_page(&value, 0)?;
+        validate_log_page(&value, 0, crate::home::MAX_LOG_CHUNK_BYTES)?;
         ctx.print_json(value)?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -1191,7 +1194,7 @@ async fn log_cmd(
             crate::home::MAX_LOG_CHUNK_BYTES
         );
         let value = fetch_log_page(&client, &path).await?;
-        let (next, has_more) = validate_log_page(&value, cursor)?;
+        let (next, has_more) = validate_log_page(&value, cursor, crate::home::MAX_LOG_CHUNK_BYTES)?;
         let text = value
             .get("log")
             .and_then(Value::as_str)
@@ -1225,18 +1228,37 @@ async fn fetch_log_page(client: &Client, path: &str) -> Result<Value, AppError> 
     })
 }
 
-/// Verify required paging metadata and cursor progress before writing or forwarding a page
-fn validate_log_page(value: &Value, expected_offset: u64) -> Result<(u64, bool), AppError> {
+/// Verify required paging metadata, cursor bounds, and text length before writing a page
+fn validate_log_page(
+    value: &Value,
+    expected_offset: u64,
+    effective_limit: usize,
+) -> Result<(u64, bool), AppError> {
+    let text = value
+        .get("log")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::Internal {
+            message: "daemon returned no task log".into(),
+        })?;
     let offset = value.get("offset").and_then(Value::as_u64);
     let next_offset = value.get("next_offset").and_then(Value::as_u64);
+    let total_bytes = value.get("total_bytes").and_then(Value::as_u64);
     let has_more = value.get("has_more").and_then(Value::as_bool);
-    match (offset, next_offset, has_more) {
-        (Some(got), Some(next), Some(more))
-            if got == expected_offset && next >= expected_offset && (!more || next > expected_offset) =>
+    match (offset, next_offset, total_bytes, has_more) {
+        (Some(got), Some(next), Some(total), Some(more))
+            if crate::home::log_chunk_cursor_valid(
+                expected_offset,
+                effective_limit,
+                got,
+                next,
+                total,
+                more,
+                text.len(),
+            ) =>
         {
             Ok((next, more))
         }
-        (Some(_), Some(_), Some(_)) => Err(AppError::Internal {
+        (Some(_), Some(_), Some(_), Some(_)) => Err(AppError::Internal {
             message: format!(
                 "daemon returned an invalid log page cursor for offset {expected_offset}"
             ),
@@ -1553,38 +1575,70 @@ mod tests {
 
         assert_eq!(
             validate_log_page(
-                &json!({"offset": 0, "next_offset": 10, "has_more": true}),
-                0
+                &json!({"log": "0123456789", "offset": 0, "next_offset": 10, "total_bytes": 20, "has_more": true}),
+                0,
+                64
             )
             .unwrap(),
             (10, true)
         );
         assert_eq!(
             validate_log_page(
-                &json!({"offset": 10, "next_offset": 10, "has_more": false}),
-                10
+                &json!({"log": "", "offset": 10, "next_offset": 10, "total_bytes": 10, "has_more": false}),
+                10,
+                64
             )
             .unwrap(),
             (10, false)
         );
+        // UTF-8 lossy replacement can expand invalid bytes up to 3x
+        assert_eq!(
+            validate_log_page(
+                &json!({"log": "\u{fffd}\u{fffd}", "offset": 0, "next_offset": 2, "total_bytes": 2, "has_more": false}),
+                0,
+                64
+            )
+            .unwrap(),
+            (2, false)
+        );
         // mismatched offset must fail
         assert!(
             validate_log_page(
-                &json!({"offset": 0, "next_offset": 10, "has_more": false}),
-                10
+                &json!({"log": "0123456789", "offset": 0, "next_offset": 10, "total_bytes": 10, "has_more": false}),
+                10,
+                64
             )
             .is_err()
         );
         // has_more with non-advancing cursor must fail rather than silently truncating
         assert!(
             validate_log_page(
-                &json!({"offset": 10, "next_offset": 10, "has_more": true}),
-                10
+                &json!({"log": "", "offset": 10, "next_offset": 10, "total_bytes": 20, "has_more": true}),
+                10,
+                64
+            )
+            .is_err()
+        );
+        // advancing cursor with empty text or beyond limit must fail rather than skipping bytes
+        assert!(
+            validate_log_page(
+                &json!({"log": "", "offset": 0, "next_offset": 10, "total_bytes": 20, "has_more": true}),
+                0,
+                64
+            )
+            .is_err()
+        );
+        assert!(
+            validate_log_page(
+                &json!({"log": "a".repeat(80), "offset": 0, "next_offset": 80, "total_bytes": 100, "has_more": true}),
+                0,
+                64
             )
             .is_err()
         );
         // missing paging fields from an older daemon returns usage error
-        let missing = validate_log_page(&json!({"log": "hi", "truncated": false}), 0).unwrap_err();
+        let missing =
+            validate_log_page(&json!({"log": "hi", "truncated": false}), 0, 64).unwrap_err();
         assert_eq!(missing.code(), "usage");
     }
 }

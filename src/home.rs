@@ -256,6 +256,36 @@ pub struct OutputChunk {
     pub has_more: bool,
 }
 
+/// Check whether a paged log response's cursor, total size, and decoded text length
+/// are consistent with the requested `(expected_offset, effective_limit)` window
+pub(crate) fn log_chunk_cursor_valid(
+    expected_offset: u64,
+    effective_limit: usize,
+    offset: u64,
+    next_offset: u64,
+    total_bytes: u64,
+    has_more: bool,
+    text_len: usize,
+) -> bool {
+    if offset != expected_offset || next_offset < expected_offset {
+        return false;
+    }
+    let advanced = next_offset - expected_offset;
+    if advanced > effective_limit as u64 {
+        return false;
+    }
+    if has_more && advanced == 0 {
+        return false;
+    }
+    if (advanced > 0 || has_more) && total_bytes < next_offset {
+        return false;
+    }
+    // every byte in the read slice becomes either itself or part of a 3-byte U+FFFD
+    // replacement for a 1..=3-byte ill-formed UTF-8 sequence
+    let text_len = text_len as u64;
+    text_len >= advanced && text_len <= advanced.saturating_mul(3)
+}
+
 /// Files inside `tasks/<id>/`.
 #[derive(Debug, Clone)]
 pub struct TaskPaths {

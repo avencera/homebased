@@ -530,14 +530,25 @@ fn parse_remote_log_page(
     })?;
     if let LogReadMode::Chunk {
         offset: expected_offset,
-        ..
+        limit: effective_limit,
     } = mode
     {
-        match (page.offset, page.next_offset, page.has_more) {
-            (Some(got_offset), Some(next), Some(more))
-                if got_offset == expected_offset
-                    && next >= expected_offset
-                    && (!more || next > expected_offset) => {}
+        match (
+            page.offset,
+            page.next_offset,
+            page.total_bytes,
+            page.has_more,
+        ) {
+            (Some(got_offset), Some(next), Some(total), Some(more))
+                if crate::home::log_chunk_cursor_valid(
+                    expected_offset,
+                    effective_limit,
+                    got_offset,
+                    next,
+                    total,
+                    more,
+                    page.log.len(),
+                ) => {}
             _ => {
                 return Err(AppError::Internal {
                     message: format!(
@@ -1634,7 +1645,7 @@ mod tests {
                 "log": "chunk",
                 "truncated": true,
                 "offset": 64,
-                "next_offset": 128,
+                "next_offset": 69,
                 "total_bytes": 256,
                 "has_more": true
             }),
@@ -1643,7 +1654,8 @@ mod tests {
         )
         .expect("valid paged response");
         assert_eq!(valid.offset, Some(64));
-        assert_eq!(valid.next_offset, Some(128));
+        assert_eq!(valid.next_offset, Some(69));
+        assert_eq!(valid.total_bytes, Some(256));
         assert_eq!(valid.has_more, Some(true));
 
         let stalled = super::parse_remote_log_page(
@@ -1654,12 +1666,60 @@ mod tests {
                 "truncated": true,
                 "offset": 64,
                 "next_offset": 64,
+                "total_bytes": 256,
                 "has_more": true
             }),
             machine,
             mode,
         );
         assert!(matches!(stalled, Err(AppError::Internal { .. })));
+
+        let skipped = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "",
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 128,
+                "total_bytes": 256,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(skipped, Err(AppError::Internal { .. })));
+
+        let over_limit = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "a".repeat(80),
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 144,
+                "total_bytes": 256,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(over_limit, Err(AppError::Internal { .. })));
+
+        let missing_total = super::parse_remote_log_page(
+            json!({
+                "api_version": API_VERSION,
+                "id": task,
+                "log": "chunk",
+                "truncated": true,
+                "offset": 64,
+                "next_offset": 69,
+                "has_more": true
+            }),
+            machine,
+            mode,
+        );
+        assert!(matches!(missing_total, Err(AppError::Internal { .. })));
 
         let mismatched = super::parse_remote_log_page(
             json!({
@@ -1668,7 +1728,8 @@ mod tests {
                 "log": "chunk",
                 "truncated": true,
                 "offset": 0,
-                "next_offset": 128,
+                "next_offset": 5,
+                "total_bytes": 256,
                 "has_more": true
             }),
             machine,
@@ -1683,6 +1744,7 @@ mod tests {
                 "truncated": false,
                 "offset": 64,
                 "next_offset": 64,
+                "total_bytes": 64,
                 "has_more": false
             }),
             machine,
