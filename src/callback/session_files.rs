@@ -9,7 +9,7 @@
 //! directory's modification time moved, and a context while the file keeps
 //! its inode, size, and modification time
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::Hash;
 use std::io;
@@ -172,11 +172,12 @@ impl Tree {
 
     fn refresh_checked(&mut self, sessions: &Path) -> Option<io::Error> {
         let mut listings = HashMap::with_capacity(self.listings.len());
+        let mut visited: HashSet<(u64, u64)> = HashSet::new();
         let mut changed = false;
         let mut first_error: Option<io::Error> = None;
         let mut pending = vec![sessions.to_path_buf()];
         while let Some(directory) = pending.pop() {
-            let listing = match self.listing(&directory, &mut changed) {
+            let listing = match self.listing(&directory, &mut visited, &mut changed) {
                 Ok(Some(listing)) => listing,
                 Ok(None) => continue,
                 Err(error) => {
@@ -217,9 +218,14 @@ impl Tree {
 
     /// `directory` as it is now, from the last listing when its modification
     /// time has not moved
-    fn listing(&self, directory: &Path, changed: &mut bool) -> Result<Option<Listing>, io::Error> {
-        let modified = match fs::metadata(directory).and_then(|metadata| metadata.modified()) {
-            Ok(modified) => modified,
+    fn listing(
+        &self,
+        directory: &Path,
+        visited: &mut HashSet<(u64, u64)>,
+        changed: &mut bool,
+    ) -> Result<Option<Listing>, io::Error> {
+        let metadata = match fs::metadata(directory) {
+            Ok(metadata) => metadata,
             Err(error) => {
                 *changed |= self.listings.contains_key(directory);
                 // a missing Codex home has no rollouts, which is not worth a line
@@ -227,6 +233,18 @@ impl Tree {
                     return Ok(None);
                 }
                 tracing::debug!("stat {}: {error}", directory.display());
+                return Err(error);
+            }
+        };
+        // deduplicate by (device, inode) so cyclic directory symlinks never loop
+        if !visited.insert((metadata.dev(), metadata.ino())) {
+            return Ok(None);
+        }
+        let modified = match metadata.modified() {
+            Ok(modified) => modified,
+            Err(error) => {
+                *changed |= self.listings.contains_key(directory);
+                tracing::debug!("mtime {}: {error}", directory.display());
                 return Err(error);
             }
         };
@@ -275,10 +293,25 @@ impl Tree {
             if file_type.is_dir() {
                 listing.directories.push(path);
             } else if file_type.is_symlink() {
-                // follow symlinked day directories while skipping broken or
-                // self-referencing symlinks cleanly
-                if fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-                    listing.directories.push(path);
+                // follow symlinked day directories and rollout files while
+                // skipping broken/cyclic links and propagating access errors
+                match fs::metadata(&path) {
+                    Ok(target) if target.is_dir() => listing.directories.push(path),
+                    Ok(target) if target.is_file() && has_rollout_name(&path) => {
+                        if let Some(id) = rollout_id(&path) {
+                            listing.rollouts.push((ThreadId(id), path));
+                        } else {
+                            listing.unindexed_rollouts.push(path);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            || error.raw_os_error() == Some(nix::libc::ELOOP) => {}
+                    Err(error) => {
+                        tracing::debug!("stat symlink {}: {error}", path.display());
+                        return Err(error);
+                    }
                 }
             } else if file_type.is_file() && has_rollout_name(&path) {
                 if let Some(id) = rollout_id(&path) {
@@ -534,5 +567,56 @@ mod tests {
         assert!(found.contains(&match2));
         assert!(found.contains(&unindexed));
         assert!(!found.contains(&other));
+    }
+
+    #[test]
+    fn codex_rollout_index_handles_symlinked_files_directory_cycles_and_target_access_errors() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let home = TempDir::new().unwrap();
+        let sessions = home.path().join("sessions");
+        let day = sessions.join("2026/10/04");
+        fs::create_dir_all(&day).unwrap();
+
+        // symlinked rollout file is still indexed
+        let external = home.path().join("external-rollout.jsonl");
+        fs::write(&external, "").unwrap();
+        let linked_rollout = day.join(format!("rollout-2026-10-04T10-00-00-{SESSION}.jsonl"));
+        symlink(&external, &linked_rollout).unwrap();
+
+        // two symlinks to `.` create a directory cycle that must terminate immediately
+        symlink(".", sessions.join("loop-a")).unwrap();
+        symlink(".", sessions.join("loop-b")).unwrap();
+
+        let thread: ThreadId = SESSION.parse().unwrap();
+        let found = codex_thread_rollouts(&sessions, thread).unwrap();
+        assert_eq!(found, vec![linked_rollout.clone()]);
+        assert_eq!(
+            codex_rollouts(&sessions).get(&thread),
+            Some(&linked_rollout)
+        );
+
+        // permission error on a symlinked day directory's parent propagates and is not cached
+        if !nix::unistd::geteuid().is_root() {
+            let locked_parent = home.path().join("locked");
+            let linked_day_target = locked_parent.join("day");
+            fs::create_dir_all(&linked_day_target).unwrap();
+            let hidden_rollout =
+                linked_day_target.join(format!("rollout-2026-10-04T11-00-00-{ROLLOUT}.jsonl"));
+            fs::write(&hidden_rollout, "").unwrap();
+            let linked_day = sessions.join("linked-day");
+            symlink(&linked_day_target, &linked_day).unwrap();
+
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).unwrap();
+            let other: ThreadId = ROLLOUT.parse().unwrap();
+            assert!(codex_thread_rollouts(&sessions, other).is_err());
+
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700)).unwrap();
+            let recovered = codex_thread_rollouts(&sessions, other).unwrap();
+            assert_eq!(
+                recovered,
+                vec![linked_day.join(format!("rollout-2026-10-04T11-00-00-{ROLLOUT}.jsonl"))]
+            );
+        }
     }
 }
