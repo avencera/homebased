@@ -583,7 +583,8 @@ pub struct DatabaseReport {
     /// Whether `auto_vacuum = INCREMENTAL` is active on the database file
     #[serde(default)]
     pub incremental_vacuum: bool,
-    /// Bytes returned to the filesystem by incremental vacuum during this pass
+    /// Logical bytes reclaimed from SQLite's page count by incremental vacuum
+    /// during this pass (truncated on disk once WAL checkpoint passes readers)
     #[serde(default)]
     pub reclaimed_bytes: u64,
 }

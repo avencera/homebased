@@ -376,15 +376,18 @@ fn history_guards(
         }
     }
 
-    // mark local child-thread links whose child T3 thread is confirmed deleted
-    // from an existing, readable local T3 database so reported links can be
-    // cleaned up without erasing links when T3 state is temporarily absent
+    // classify local child-thread links against an existing, readable local T3
+    // database: dead links may prune once reported and old, while live links
+    // stay even if stopped (`closed_at IS NOT NULL`) so a resumed child can
+    // still report. Re-check `state_file.is_file()` after reading so a file
+    // removed mid-call is never mistaken for an empty thread list
     let state_file = t3.userdata().join("statev2.sqlite");
     if state_file.is_file()
         && let Some(local) = std::fs::read_to_string(home.machine_id_path())
             .ok()
             .and_then(|raw| raw.trim().parse::<MachineId>().ok())
         && let Ok(snapshot) = crate::t3::thread_index(t3, Freshness::Latest)
+        && state_file.is_file()
     {
         let planned_t3_deletes: HashSet<&str> = match (mode, t3_report) {
             (PassMode::DryRun, T3Report::Planned(pass)) => {
@@ -393,13 +396,18 @@ fn history_guards(
             _ => HashSet::new(),
         };
         for link in store.thread_links()? {
-            if link.lineage.child.machine == local
-                && (snapshot.thread(&link.lineage.child.t3_thread).is_none()
-                    || planned_t3_deletes.contains(link.lineage.child.t3_thread.as_str()))
-            {
-                guards
-                    .dead_local_child_links
-                    .insert(link.lineage.id.to_string());
+            if link.lineage.child.machine == local {
+                let gone = snapshot.thread(&link.lineage.child.t3_thread).is_none()
+                    || planned_t3_deletes.contains(link.lineage.child.t3_thread.as_str());
+                if gone {
+                    guards
+                        .dead_local_child_links
+                        .insert(link.lineage.id.to_string());
+                } else {
+                    guards
+                        .live_local_child_links
+                        .insert(link.lineage.id.to_string());
+                }
             }
         }
     }

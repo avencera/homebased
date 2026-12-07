@@ -74,6 +74,10 @@ pub(crate) struct HistoryGuards {
     /// from local T3 state; attached reported links outside this set stay so
     /// follow-up reports keep working
     pub(crate) dead_local_child_links: HashSet<String>,
+    /// Local child-thread link ids whose child T3 thread still exists in local
+    /// T3 state; even stopped (`closed_at IS NOT NULL`) links stay until
+    /// detached or deleted so a resumed child can still report
+    pub(crate) live_local_child_links: HashSet<String>,
     /// `(kind, id)` tombstones that an `Apply` pass would insert before
     /// history pruning, so `--dry-run` counts the same `pruned_outputs` rows
     pub(crate) planned_tombstones: HashSet<(&'static str, String)>,
@@ -106,6 +110,7 @@ struct ResolvedGuards<'a> {
     kept_records: HashSet<Uuid>,
     kept_messages: &'a HashSet<Uuid>,
     dead_local_child_links: &'a HashSet<String>,
+    live_local_child_links: &'a HashSet<String>,
     planned_tombstones: &'a HashSet<(&'static str, String)>,
 }
 
@@ -138,8 +143,9 @@ impl Store {
         let resolved = resolve_guards(&self.conn, guards)?;
 
         let mut report = HistoryPruneReport::default();
-        let steps: [BatchPruner; 9] = [
+        let steps: [BatchPruner; 10] = [
             prune_lineage_batch,
+            prune_superseded_reports_batch,
             prune_watches_batch,
             prune_chains_batch,
             prune_jobs_batch,
@@ -201,6 +207,7 @@ fn init_temp_tables(conn: &Connection) -> Result<(), AppError> {
          CREATE TEMP TABLE IF NOT EXISTS _hb_kept_clones (cwd TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _hb_prune_kept_messages (id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _hb_prune_dead_links (id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _hb_prune_live_links (id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _hb_planned_lineage (id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _hb_planned_chains (id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _hb_planned_jobs (id TEXT PRIMARY KEY);
@@ -261,6 +268,7 @@ fn resolve_guards<'a>(
         kept_records,
         kept_messages: &guards.kept_messages,
         dead_local_child_links: &guards.dead_local_child_links,
+        live_local_child_links: &guards.live_local_child_links,
         planned_tombstones: &guards.planned_tombstones,
     })
 }
@@ -297,6 +305,13 @@ fn refresh_message_and_link_guards(
         conn.prepare("INSERT OR IGNORE INTO _hb_prune_dead_links (id) VALUES (?1)")?;
     for id in guards.dead_local_child_links {
         insert_link.execute([id])?;
+    }
+
+    conn.execute("DELETE FROM _hb_prune_live_links", [])?;
+    let mut insert_live =
+        conn.prepare("INSERT OR IGNORE INTO _hb_prune_live_links (id) VALUES (?1)")?;
+    for id in guards.live_local_child_links {
+        insert_live.execute([id])?;
     }
     Ok(())
 }
@@ -699,7 +714,8 @@ fn eligible_lineage_ids(
                WHERE r.link_id = l.id
                  AND COALESCE(r.settled_at, r.sent_at, r.created_at) > ?1)
            AND (l.detached_at IS NOT NULL
-                OR l.closed_at IS NOT NULL
+                OR (l.closed_at IS NOT NULL
+                    AND l.id NOT IN (SELECT id FROM _hb_prune_live_links))
                 OR (l.id IN (SELECT id FROM _hb_prune_dead_links)
                     AND (EXISTS (SELECT 1 FROM message_receipts m
                                  WHERE m.message_id = l.report_message_id
@@ -919,7 +935,7 @@ fn prune_lineage_batch(
 ) -> Result<(usize, bool), AppError> {
     refresh_message_and_link_guards(conn, guards)?;
     let ids = eligible_lineage_ids(conn, cutoffs, limit)?;
-    let mut filled = ids.len() >= limit;
+    let filled = ids.len() >= limit;
     let mut deleted = 0;
     let mut seq_stmt = conn.prepare("SELECT seq FROM thread_reports WHERE link_id = ?1")?;
     let mut del_reports = conn.prepare("DELETE FROM thread_reports WHERE link_id = ?1")?;
@@ -940,11 +956,27 @@ fn prune_lineage_batch(
             deleted += del_remote_binding.execute([&msg_id])?;
         }
     }
+    Ok((deleted, filled))
+}
 
+fn prune_superseded_reports_batch(
+    conn: &Connection,
+    cutoffs: &Cutoffs,
+    guards: &ResolvedGuards<'_>,
+    limit: usize,
+) -> Result<(usize, bool), AppError> {
+    refresh_message_and_link_guards(conn, guards)?;
     let superseded = eligible_superseded_thread_reports(conn, cutoffs, limit)?;
-    filled |= superseded.len() >= limit;
+    let filled = superseded.len() >= limit;
+    let mut deleted = 0;
     let mut del_report_one =
         conn.prepare("DELETE FROM thread_reports WHERE link_id = ?1 AND seq = ?2")?;
+    let mut del_remote_binding = conn.prepare(
+        "DELETE FROM outbound_message_bindings
+         WHERE message_id = ?1
+           AND message_id NOT IN (SELECT id FROM _hb_prune_kept_messages)
+           AND NOT EXISTS (SELECT 1 FROM message_attempts a WHERE a.message_id = ?1)",
+    )?;
     for (link_id, seq) in &superseded {
         deleted += del_report_one.execute(params![link_id, seq])?;
         for msg_id in derived_link_message_ids(link_id, &[*seq], false) {
