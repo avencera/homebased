@@ -136,13 +136,17 @@ impl Drop for Nvml {
 
 static NVML: OnceLock<Result<Nvml, String>> = OnceLock::new();
 
-/// Whether the process-wide NVML initialization already ran and failed
+/// Whether the process-wide NVML initialization already ran and failed, or
+/// static CRT linking disables `dlopen` (e.g. `*-unknown-linux-musl` builds)
 pub(super) fn is_unavailable() -> bool {
-    matches!(NVML.get(), Some(Err(_)))
+    cfg!(target_feature = "crt-static") || matches!(NVML.get(), Some(Err(_)))
 }
 
 /// Return the process-wide initialized NVML handle, loading it once on first call
 pub(super) fn global() -> Result<&'static Nvml, String> {
+    if cfg!(target_feature = "crt-static") {
+        return Err("static CRT linking disables dlopen for libnvidia-ml.so.1".to_owned());
+    }
     NVML.get_or_init(|| match Nvml::load_cstr(NVML_LIB_NAME) {
         Ok(nvml) => {
             debug!("Loaded native NVML from libnvidia-ml.so.1");
@@ -630,6 +634,7 @@ mod tests {
         assert!(err.contains("dlopen"), "unexpected error: {err}");
     }
 
+    #[cfg(not(target_feature = "crt-static"))]
     #[test]
     fn dlopen_round_trip_against_fake_nvml_shared_library() {
         let dir = tempfile::tempdir().unwrap();

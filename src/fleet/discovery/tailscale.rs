@@ -44,7 +44,14 @@ use crate::fleet::discovery::{DiscoveryEvent, DiscoverySender};
 const MACOS_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
 /// Standard Unix socket paths where `tailscaled` exposes its LocalAPI
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+const LOCALAPI_SOCKETS: &[&str] = &[
+    "/var/run/tailscaled.socket",
+    "/var/run/tailscale/tailscaled.sock",
+];
+
+/// Standard Unix socket paths where `tailscaled` exposes its LocalAPI
+#[cfg(all(unix, not(target_os = "macos")))]
 const LOCALAPI_SOCKETS: &[&str] = &[
     "/var/run/tailscale/tailscaled.sock",
     "/run/tailscale/tailscaled.sock",
@@ -193,10 +200,14 @@ async fn scan_with(
     let mut socket_error: Option<String> = None;
 
     #[cfg(unix)]
+    let localapi_deadline = started + (timeout / 2).max(Duration::from_millis(1));
+
+    #[cfg(unix)]
     for socket in sockets {
-        let remaining = timeout.saturating_sub(started.elapsed());
+        let remaining = localapi_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(format!("tailscale localapi timed out after {timeout:?}"));
+            socket_error = Some(format!("tailscale localapi timed out after {timeout:?}"));
+            break;
         }
         match fetch_localapi(socket, remaining).await {
             Ok(body) => match parse_status(&body, port) {
@@ -213,7 +224,12 @@ async fn scan_with(
             },
             Err(LocalApiError::Unavailable) => continue,
             Err(LocalApiError::Timeout) => {
-                return Err(format!("tailscale localapi timed out after {timeout:?}"));
+                debug!(
+                    socket = %socket.display(),
+                    "Tailscale localapi timed out; falling back to CLI"
+                );
+                socket_error = Some(format!("tailscale localapi timed out after {timeout:?}"));
+                break;
             }
             Err(LocalApiError::Failed(err)) => {
                 debug!(
@@ -350,8 +366,13 @@ async fn scan_cli(
             .output();
         match tokio::time::timeout(remaining, child).await {
             Err(_) => return Err(format!("tailscale status timed out after {timeout:?}")),
-            Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound && attempt == 0 => {
-                // binary moved or disappeared after caching; clear cache and re-resolve once
+            Ok(Err(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) && attempt == 0 =>
+            {
+                // binary moved, disappeared, or lost execute permission; re-resolve once
                 cli_cache.invalidate(&program);
                 let Some(fresh) = cli_cache.resolve_with(&mut *resolver) else {
                     return Err("tailscale CLI not found".to_string());
@@ -575,6 +596,15 @@ mod tests {
         let script = format!("#!/bin/sh\n{body}\n");
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        // wait briefly if another parallel test thread forked while this file was open for writing
+        for _ in 0..5 {
+            match std::process::Command::new(&path).output() {
+                Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
         path
     }
 
@@ -634,34 +664,86 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn localapi_timeout_fails_promptly_without_falling_back() {
+    async fn localapi_timeout_falls_back_to_cli_and_surfaces_timeout_without_cli() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("slow.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
-        // accept and hold open without replying
+        // accept connections and hold them open without replying
         let _server = tokio::spawn(async move {
-            let (_stream, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
         });
 
+        // without CLI, timeout error surfaces promptly
         let cache = CliPathCache::new();
-        let cli_resolves = AtomicUsize::new(0);
         let err = scan_with(
             7677,
-            Duration::from_millis(100),
+            Duration::from_millis(120),
             &[sock_path.as_path()],
             &cache,
-            || {
-                cli_resolves.fetch_add(1, Ordering::SeqCst);
-                None
-            },
+            || None,
         )
         .await
         .unwrap_err();
-
         assert!(err.contains("timed out"), "unexpected error: {err}");
-        assert_eq!(cli_resolves.load(Ordering::SeqCst), 0);
+
+        // with a working CLI, stalled socket falls back within the remaining timeout budget
+        let fake_cli = write_fake_cli(
+            dir.path(),
+            &format!("printf '%s' '{}'", SAMPLE_STATUS.replace('\n', " ")),
+        );
+        let addresses = scan_with(
+            7677,
+            Duration::from_secs(1),
+            &[sock_path.as_path()],
+            &cache,
+            || Some(fake_cli.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(addresses.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_path_cache_recovers_after_permission_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.sock");
+        let first_dir = dir.path().join("first");
+        let second_dir = dir.path().join("second");
+        fs::create_dir_all(&first_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        let body = format!("printf '%s' '{}'", SAMPLE_STATUS.replace('\n', " "));
+        let first_cli = write_fake_cli(&first_dir, &body);
+        let second_cli = write_fake_cli(&second_dir, &body);
+
+        let cache = CliPathCache::new();
+        let first = scan_with(
+            7677,
+            Duration::from_secs(2),
+            &[missing.as_path()],
+            &cache,
+            || Some(first_cli.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 2);
+
+        // remove execute permission from cached binary; scan invalidates and falls over to second
+        fs::set_permissions(&first_cli, fs::Permissions::from_mode(0o644)).unwrap();
+        let second = scan_with(
+            7677,
+            Duration::from_secs(2),
+            &[missing.as_path()],
+            &cache,
+            || Some(second_cli.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, first);
     }
 
     #[cfg(unix)]
