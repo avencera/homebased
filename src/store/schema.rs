@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// Schema version this binary writes, stored in SQLite's `user_version`
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 
 /// One step that moves a database from version `N` to `N + 1`
 ///
@@ -19,7 +19,7 @@ pub const SCHEMA_VERSION: i64 = 30;
 type Migration = fn(&Connection) -> Result<(), rusqlite::Error>;
 
 /// Steps from version 1 up to [`SCHEMA_VERSION`]; add the next one at the end
-const MIGRATIONS: [Migration; 29] = [
+const MIGRATIONS: [Migration; 30] = [
     add_waiting_handoff,
     add_job_route_created_at,
     add_task_usage,
@@ -49,6 +49,7 @@ const MIGRATIONS: [Migration; 29] = [
     add_poll_indexes,
     add_lowered_peaks,
     add_scheduled_messages,
+    add_wakeup_indexes,
 ];
 
 /// Version 2: waiting reports, the continuation release rule, and run chains
@@ -310,9 +311,140 @@ fn add_scheduled_messages(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(SCHEDULED_MESSAGES_TABLE)
 }
 
+/// Version 31: indexes and columns that let the daemon's loops read only
+/// live rows, and settle times that let event retention prune executor
+/// cancellation receipts
+///
+/// A job's acknowledged event moves from `resource_job_delivery` onto its
+/// `resource_jobs` row, so one partial index finds the jobs with an
+/// unacknowledged event. A receipt that settled before this version is dated
+/// at the upgrade. Each part is skipped when already there, as in a
+/// database a test built at the current schema and then marked older
+fn add_wakeup_indexes(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if !has_column(conn, "resource_jobs", "acknowledged_seq")? {
+        conn.execute_batch(&format!(
+            "ALTER TABLE resource_jobs ADD COLUMN {JOB_ACKNOWLEDGED_SEQ};"
+        ))?;
+    }
+    if has_table(conn, "resource_job_delivery")? {
+        conn.execute_batch(
+            "UPDATE resource_jobs SET acknowledged_seq = (
+                 SELECT d.acknowledged_seq FROM resource_job_delivery d
+                 WHERE d.job_id = resource_jobs.id)
+             WHERE id IN (SELECT job_id FROM resource_job_delivery);
+             DROP TABLE resource_job_delivery;",
+        )?;
+    }
+    if !has_column(conn, "executor_cancellations", "settled_at")? {
+        conn.execute_batch(&format!(
+            "ALTER TABLE executor_cancellations ADD COLUMN {CANCELLATION_SETTLED_AT};
+             UPDATE executor_cancellations
+             SET settled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE NOT ({PENDING_EXECUTOR_CANCELLATION});"
+        ))?;
+    }
+    conn.execute_batch(&wakeup_indexes())
+}
+
+/// Whether `table` has a column named `column`
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )
+}
+
+/// Whether the database has a table named `table`
+fn has_table(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
+}
+
+/// The last event of a job its origin acknowledged; events after it are
+/// the authority's outbox
+const JOB_ACKNOWLEDGED_SEQ: &str =
+    "acknowledged_seq INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged_seq >= 0)";
+
+/// When an executor receipt stopped being pending, which event retention prunes it by
+const CANCELLATION_SETTLED_AT: &str = "settled_at TEXT";
+
+/// A job with an event its origin has not acknowledged
+///
+/// The query and [`wakeup_indexes`] share this text, like [`HELD_ROUTE`]
+pub(super) const UNACKNOWLEDGED_JOB: &str = "event_seq > acknowledged_seq";
+
+/// A requester's cancellation the executor has not acknowledged
+pub(super) const PENDING_CANCELLATION_REQUEST: &str = "json_valid(request_json)
+    AND json_extract(request_json, '$.delivery.state') = 'pending'";
+
+/// An executor's received cancellation not yet applied to its task
+pub(super) const PENDING_EXECUTOR_CANCELLATION: &str = "json_valid(receipt_json)
+    AND json_extract(receipt_json, '$.state.state') = 'pending_application'";
+
+/// An origin inbox event whose callback has not settled
+pub(super) const UNSETTLED_INBOX_EVENT: &str = "json_valid(delivery_json)
+    AND json_extract(delivery_json, '$.type') IN ('pending_delivery', 'awaiting_thread')";
+
+/// A task route that still owes its thread events, by the rule of
+/// `Store::waiting_threads`
+pub(super) const OWED_ROUTE: &str = "outcome IS NULL AND json_valid(route_json)
+    AND COALESCE(json_extract(route_json, '$.last_execution_state'), 'queued')
+        IN ('queued', 'running')
+    AND (json_extract(route_json, '$.submission.type') IN ('accepted', 'acceptance_unknown')
+         OR json_extract(route_json, '$.submission.phase.type') IN ('waiting', 'launching'))";
+
+/// A route whose executor has not given a definitive answer
+pub(super) const UNKNOWN_ROUTE: &str = "json_valid(route_json)
+    AND json_extract(route_json, '$.submission.type') = 'acceptance_unknown'";
+
+/// The agent session a task's worker runs in: the one it recorded, or for a
+/// Codex follow-up the thread it resumes, which it records only at exit
+pub(super) const WORKER_THREAD: &str = "COALESCE(worker_thread, CASE WHEN json_valid(workload_json)
+    THEN CASE WHEN json_extract(workload_json, '$.type') = 'agent'
+                   AND json_extract(workload_json, '$.agent') = 'codex'
+         THEN json_extract(workload_json, '$.resume_thread') END END)";
+
+/// Whether a task's worker is Claude Code
+pub(super) const CLAUDE_WORKER: &str = "CASE WHEN json_valid(workload_json)
+    THEN COALESCE(json_extract(workload_json, '$.agent') = 'claude', 0) ELSE 0 END";
+
+/// Indexes the store loops and the thread index read, so each reads only
+/// the live rows, or for worker sessions only the index
+///
+/// `tasks_worker_threads` covers its query, so listing every worker session
+/// reads no task's JSON
+fn wakeup_indexes() -> String {
+    format!(
+        "CREATE INDEX IF NOT EXISTS resource_jobs_outbox ON resource_jobs (id)
+             WHERE {UNACKNOWLEDGED_JOB};
+         CREATE INDEX IF NOT EXISTS cancellation_requests_pending
+             ON cancellation_requests (task_id) WHERE {PENDING_CANCELLATION_REQUEST};
+         CREATE INDEX IF NOT EXISTS executor_cancellations_pending
+             ON executor_cancellations (cancellation_id) WHERE {PENDING_EXECUTOR_CANCELLATION};
+         CREATE INDEX IF NOT EXISTS executor_cancellations_settled
+             ON executor_cancellations (settled_at) WHERE settled_at IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS origin_inbox_unsettled ON origin_inbox (task_id)
+             WHERE {UNSETTLED_INBOX_EVENT};
+         CREATE INDEX IF NOT EXISTS origin_routes_owed ON origin_routes (task_id)
+             WHERE {OWED_ROUTE};
+         CREATE INDEX IF NOT EXISTS origin_routes_unknown ON origin_routes (request_id)
+             WHERE {UNKNOWN_ROUTE};
+         CREATE INDEX IF NOT EXISTS resource_job_routes_created
+             ON resource_job_routes (created_at);
+         CREATE INDEX IF NOT EXISTS tasks_worker_threads
+             ON tasks ({WORKER_THREAD}, id, status, {CLAUDE_WORKER})
+             WHERE {WORKER_THREAD} IS NOT NULL;"
+    )
+}
+
 /// Direct messages held until a set time. `record_json` is a
 /// `ScheduledMessage`; `state` and `due_at` repeat its state and, while it
-/// waits, the start of its next attempt, so the fire loop's poll reads an index
+/// waits, the start of its next attempt, so the fire loop's read of the next
+/// due time uses an index
 const SCHEDULED_MESSAGES_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS scheduled_messages (
     message_id TEXT PRIMARY KEY,
@@ -327,8 +459,8 @@ CREATE INDEX IF NOT EXISTS scheduled_messages_open ON scheduled_messages(deliver
     WHERE state IN ('waiting', 'sending');
 ";
 
-/// A route the release loop polls each second: held, and waiting for its
-/// dependencies or for its launch to be answered
+/// A route the release loop reads after every commit: held, and waiting for
+/// its dependencies or for its launch to be answered
 ///
 /// The query and [`poll_indexes`] share this text, since SQLite uses a
 /// partial index only for a query that repeats its WHERE terms
@@ -912,7 +1044,10 @@ fn schema() -> String {
         .replace("{PRUNED_OUTPUTS_TABLE}", PRUNED_OUTPUTS_TABLE)
         .replace("{RECEIPT_ACKNOWLEDGED_AT}", RECEIPT_ACKNOWLEDGED_AT)
         .replace("{RECEIPT_SETTLED_AT}", RECEIPT_SETTLED_AT)
+        .replace("{JOB_ACKNOWLEDGED_SEQ}", JOB_ACKNOWLEDGED_SEQ)
+        .replace("{CANCELLATION_SETTLED_AT}", CANCELLATION_SETTLED_AT)
         + &poll_indexes()
+        + &wakeup_indexes()
 }
 
 /// Every table of the current schema, with the columns and tables shared with
@@ -1092,7 +1227,8 @@ CREATE TABLE cancellation_requests (
 CREATE TABLE executor_cancellations (
     cancellation_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
-    receipt_json TEXT NOT NULL
+    receipt_json TEXT NOT NULL,
+    {CANCELLATION_SETTLED_AT}
 );
 CREATE INDEX executor_cancellations_task ON executor_cancellations(task_id);
 
@@ -1186,6 +1322,7 @@ CREATE TABLE resource_jobs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     {JOB_ORIGIN_PROTOCOL},
+    {JOB_ACKNOWLEDGED_SEQ},
     UNIQUE (id, machine),
     FOREIGN KEY (target_resource, machine) REFERENCES resources(id, machine),
     FOREIGN KEY (active_resource, machine) REFERENCES resources(id, machine),
@@ -1253,11 +1390,6 @@ CREATE TABLE resource_job_inbox (
     suppressed_at TEXT,
     PRIMARY KEY (job_id, seq)
 );
-
-CREATE TABLE resource_job_delivery (
-    job_id TEXT PRIMARY KEY REFERENCES resource_jobs(id),
-    acknowledged_seq INTEGER NOT NULL CHECK (acknowledged_seq >= 0)
-);
 {CHAIN_TABLES}
 {TASK_USAGE_TABLE}
 {THREAD_WATCH_TABLES}
@@ -1276,6 +1408,13 @@ CREATE TABLE resource_job_delivery (
 
 #[cfg(test)]
 mod tests {
+    /// Where versions 1 through 30 kept each job's acknowledged event
+    const JOB_DELIVERY_TABLE_V30: &str = "
+CREATE TABLE resource_job_delivery (
+    job_id TEXT PRIMARY KEY REFERENCES resource_jobs(id),
+    acknowledged_seq INTEGER NOT NULL CHECK (acknowledged_seq >= 0)
+);";
+
     use rusqlite::Connection;
     use tempfile::tempdir;
 
@@ -1372,6 +1511,12 @@ mod tests {
         // version 1 is the current schema without what version 2 added
         let v1 = schema()
             .replace(&super::poll_indexes(), "")
+            .replace(&super::wakeup_indexes(), "")
+            .replace(&format!(",\n    {}", super::JOB_ACKNOWLEDGED_SEQ), "")
+            .replace(
+                &format!(",\n    {}\n)", super::CANCELLATION_SETTLED_AT),
+                "\n)",
+            )
             .replace(&format!(",\n    {}", super::ROUTE_MEM_PEAK), "")
             .replace(&format!(",\n    {}", super::ROUTE_LOWERED_PEAK), "")
             .replace(&format!(",\n    {}", super::ROUTE_PRIORITY), "")
@@ -1418,6 +1563,7 @@ mod tests {
             .replace(&format!(",\n    {}\n)", super::JOB_ROUTE_CREATED_AT), "\n)");
         let old = Connection::open_in_memory().unwrap();
         old.execute_batch(&v1).unwrap();
+        old.execute_batch(JOB_DELIVERY_TABLE_V30).unwrap();
         assert!(!columns(&old, "reports").contains(&"notes".to_string()));
         old.pragma_update(None, "user_version", 1).unwrap();
         old.execute_batch(
@@ -1453,6 +1599,8 @@ mod tests {
             "thread_reports",
             "executor_event_receipts",
             "origin_event_receipts",
+            "cancellation_requests",
+            "executor_cancellations",
         ] {
             assert_eq!(columns(&old, table), columns(&fresh, table), "{table}");
         }
@@ -1686,8 +1834,12 @@ mod tests {
 
     fn plan(conn: &Connection, sql: &str) -> String {
         let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        // the plan does not depend on the bound values
+        let unbound = vec![rusqlite::types::Null; statement.parameter_count()];
         statement
-            .query_map([], |row| row.get::<_, String>(3))
+            .query_map(rusqlite::params_from_iter(unbound), |row| {
+                row.get::<_, String>(3)
+            })
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
@@ -1713,5 +1865,160 @@ mod tests {
         assert!(plan(&conn, &owed).contains("USING INDEX resource_job_routes_owed"));
         let inbox = crate::store::queue::delivery::pending_job_inbox_sql();
         assert!(plan(&conn, &inbox).contains("USING INDEX resource_job_routes_unsettled"));
+    }
+
+    /// A version 30 database: the version 31 columns and indexes stripped,
+    /// and acknowledgements kept in `resource_job_delivery`
+    fn version_30() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX resource_jobs_outbox;
+             DROP INDEX cancellation_requests_pending;
+             DROP INDEX executor_cancellations_pending;
+             DROP INDEX executor_cancellations_settled;
+             DROP INDEX origin_inbox_unsettled;
+             DROP INDEX origin_routes_owed;
+             DROP INDEX origin_routes_unknown;
+             DROP INDEX resource_job_routes_created;
+             DROP INDEX tasks_worker_threads;
+             ALTER TABLE resource_jobs DROP COLUMN acknowledged_seq;
+             ALTER TABLE executor_cancellations DROP COLUMN settled_at;",
+        )
+        .unwrap();
+        conn.execute_batch(JOB_DELIVERY_TABLE_V30).unwrap();
+        conn.pragma_update(None, "user_version", 30).unwrap();
+        conn
+    }
+
+    fn index_names(conn: &Connection) -> Vec<String> {
+        let mut statement = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_idle_loops_read_partial_indexes_after_an_upgrade_from_version_30() {
+        let conn = version_30();
+        migrate(&conn).unwrap();
+        let fresh = Connection::open_in_memory().unwrap();
+        migrate(&fresh).unwrap();
+        assert_eq!(index_names(&conn), index_names(&fresh));
+
+        let cases = [
+            (
+                crate::store::queue::delivery::pending_job_outbox_sql(),
+                "SCAN j USING INDEX resource_jobs_outbox",
+            ),
+            (
+                crate::store::cancellation::pending_requests_sql(),
+                "SCAN cancellation_requests USING INDEX cancellation_requests_pending",
+            ),
+            (
+                crate::store::cancellation::pending_receipts_sql(),
+                "SCAN executor_cancellations USING INDEX executor_cancellations_pending",
+            ),
+            (
+                crate::store::events::inbox::pending_inbox_tasks_sql(),
+                "USING INDEX origin_inbox_unsettled",
+            ),
+            (
+                crate::store::thread_watch::worker_threads_sql(),
+                "USING COVERING INDEX tasks_worker_threads",
+            ),
+            (
+                crate::store::identity::owed_routes_sql(),
+                "USING INDEX origin_routes_owed",
+            ),
+            (
+                crate::store::identity::unknown_routes_sql(),
+                "USING INDEX origin_routes_unknown",
+            ),
+            (
+                crate::store::service::service_records_sql(true, false),
+                "USING INDEX services_live",
+            ),
+            (
+                crate::store::service::service_records_sql(false, false),
+                "USING INDEX services_live",
+            ),
+        ];
+        for (sql, expected) in cases {
+            let plan = plan(&conn, &sql);
+            assert!(plan.contains(expected), "{expected}:\n{plan}\n{sql}");
+            // a scan reads only a partial index, never a whole table
+            assert!(
+                !plan
+                    .lines()
+                    .any(|step| step.starts_with("SCAN ") && !step.contains(" USING ")),
+                "{plan}\n{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_31_moves_job_acknowledgements_and_dates_settled_receipts() {
+        let conn = version_30();
+        conn.execute_batch(
+            "INSERT INTO cancellation_requests (task_id, request_json) VALUES
+                 ('t1', '{\"delivery\":{\"state\":\"pending\"}}'),
+                 ('t2', '{\"delivery\":{\"state\":\"acknowledged\"}}');
+             INSERT INTO resource_jobs (id,machine,origin_machine,thread_id,spec_json,
+                 spec_digest,env_path,env_home,priority,state,step,last_run_number,
+                 event_seq,created_at,updated_at)
+             VALUES ('j1','m','o','th','{}','d','/','/',1,'succeeded',0,1,3,'x','x'),
+                    ('j2','m','o','th','{}','d','/','/',1,'succeeded',0,1,2,'x','x');
+             INSERT INTO resource_job_delivery (job_id, acknowledged_seq)
+             VALUES ('j1', 3), ('j2', 1);
+             INSERT INTO executor_cancellations (cancellation_id, task_id, receipt_json) VALUES
+                 ('c1', 't1', '{\"state\":{\"state\":\"pending_application\"}}'),
+                 ('c2', 't2', '{\"state\":{\"state\":\"applied\"}}');",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        assert!(!table_names(&conn).contains(&"resource_job_delivery".to_string()));
+        let acknowledged: Vec<(String, i64)> = conn
+            .prepare("SELECT id, acknowledged_seq FROM resource_jobs ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(acknowledged, [("j1".into(), 3), ("j2".into(), 1)]);
+        let owing: Vec<String> = conn
+            .prepare(&format!(
+                "SELECT id FROM resource_jobs WHERE {}",
+                super::UNACKNOWLEDGED_JOB
+            ))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(owing, ["j2"]);
+
+        let settled: Vec<(String, Option<String>)> = conn
+            .prepare(
+                "SELECT cancellation_id, settled_at FROM executor_cancellations
+                 ORDER BY cancellation_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(settled[0], ("c1".into(), None));
+        assert_eq!(settled[1].0, "c2");
+        assert!(settled[1].1.as_deref().is_some_and(|at| at.ends_with('Z')));
+        // a requester's record is the saved answer to a repeated cancel, so
+        // nothing dates it for pruning
+        assert!(!columns(&conn, "cancellation_requests").contains(&"settled_at".to_string()));
     }
 }

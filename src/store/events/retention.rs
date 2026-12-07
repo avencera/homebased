@@ -20,7 +20,8 @@ pub(crate) struct EventRetentionBatch {
 }
 
 impl Store {
-    /// Compact settled executor and origin event payloads older than 30 days
+    /// Compact settled executor and origin event payloads older than 30 days,
+    /// and delete executor cancellation receipts that settled that long ago
     ///
     /// Each side processes at most 64 rows in one immediate transaction. The
     /// corresponding receipt is inserted before its payload row is deleted, and
@@ -160,10 +161,16 @@ impl Store {
         }
 
         tx.commit().map_err(storage)?;
+        // a settled receipt answers only a requester's redelivery, which comes
+        // within minutes, and the task's executor identity answers a later one
+        let pruned = self
+            .prune_settled_cancellations(&cutoff, EVENT_RETENTION_BATCH_SIZE)
+            .map_err(EventError::Storage)?;
         Ok(EventRetentionBatch {
-            compacted: outbox_rows.len() + inbox_rows.len(),
+            compacted: outbox_rows.len() + inbox_rows.len() + pruned,
             has_more: outbox_rows.len() == EVENT_RETENTION_BATCH_SIZE as usize
-                || inbox_rows.len() == EVENT_RETENTION_BATCH_SIZE as usize,
+                || inbox_rows.len() == EVENT_RETENTION_BATCH_SIZE as usize
+                || pruned == EVENT_RETENTION_BATCH_SIZE as usize,
         })
     }
 }

@@ -2767,3 +2767,29 @@ fn a_run_applied_after_its_exit_ends_its_gpu_summary_at_the_exit() {
     let summary = f.store.gpu_summary(run.task).unwrap().unwrap();
     assert!(summary.attempt_secs >= 600, "{summary:?}");
 }
+
+#[test]
+fn an_idle_ci_expiry_pass_reads_without_waiting_for_the_write_lock() {
+    let fixture = Fixture::new();
+    let now = Utc::now();
+    assert_eq!(fixture.store.next_ci_kill(fixture.machine).unwrap(), None);
+
+    // another connection holds the write lock, as a busy worker would
+    let writer = rusqlite::Connection::open(fixture._dir.path().join("db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    fixture
+        .store
+        .conn
+        .busy_timeout(Duration::from_millis(20))
+        .unwrap();
+    let changes = fixture.store.total_changes();
+    assert!(
+        fixture
+            .store
+            .expire_ci_runs(fixture.machine, now)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fixture.store.total_changes(), changes);
+    writer.execute_batch("ROLLBACK").unwrap();
+}

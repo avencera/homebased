@@ -130,6 +130,30 @@ impl Store {
             .transpose()
     }
 
+    /// Whether the saved accounting of `task` already is `watch` from `source`
+    fn gpu_idle_saved(
+        &self,
+        task: TaskId,
+        watch: &AttemptWatch,
+        source: Option<SampleSource>,
+    ) -> Result<bool, AppError> {
+        let saved: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT watch_json, source FROM resource_gpu_idle_attempts WHERE task_id = ?1",
+                [task.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((json, saved_source)) = saved else {
+            return Ok(false);
+        };
+        // a write keeps the saved source when the tick has none
+        let same_source =
+            source.is_none_or(|source| saved_source.as_deref() == Some(source.as_str()));
+        Ok(same_source && json == serde_json::to_string(watch)?)
+    }
+
     fn write_gpu_idle_watch(
         &self,
         run: &ActiveRun,
@@ -176,6 +200,11 @@ impl Store {
         alert: Option<GpuIdleNotice>,
         now: DateTime<Utc>,
     ) -> Result<bool, AppError> {
+        // a tick that completed no bucket and owes no alert would only
+        // rewrite the same record, so it takes no write lock
+        if alert.is_none() && self.gpu_idle_saved(task, &watch, source)? {
+            return Ok(false);
+        }
         self.immediate(|| {
             let Some(checkpoint) = self.run_checkpoint(task)? else {
                 return Ok(false);

@@ -82,7 +82,7 @@ impl Store {
         let seq: Option<i64> = self
             .conn
             .query_row(
-                "SELECT acknowledged_seq FROM resource_job_delivery WHERE job_id = ?1",
+                "SELECT acknowledged_seq FROM resource_jobs WHERE id = ?1",
                 [job.to_string()],
                 |row| row.get(0),
             )

@@ -53,17 +53,14 @@ impl Store {
         owner: Option<ThreadId>,
         ended: bool,
     ) -> Result<Vec<ServiceRecord>, AppError> {
-        let mut statement = self.conn.prepare(&format!(
-            "SELECT {SERVICE_COLUMNS} FROM services
-             WHERE (?1 IS NULL OR owner_thread = ?1) AND (?2 OR ended_at IS NULL)
-             ORDER BY created_at, id"
-        ))?;
-        let rows = statement
-            .query_map(
-                params![owner.map(|owner| owner.to_string()), ended],
-                read_record,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut statement = self
+            .conn
+            .prepare(&service_records_sql(owner.is_some(), ended))?;
+        let rows = match owner {
+            Some(owner) => statement.query_map([owner.to_string()], read_record)?,
+            None => statement.query_map([], read_record)?,
+        }
+        .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter().collect()
     }
 
@@ -238,4 +235,18 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<Result<ServiceRecord, AppError
             ending: ending.as_deref().map(serde_json::from_str).transpose()?,
         })
     })())
+}
+
+/// The services of one owner (`?1`) or of all, live ones or every one
+///
+/// Each case has its own SQL, since a query whose WHERE allows a NULL owner
+/// or an ended service cannot use the `services_live` partial index
+pub(in crate::store) fn service_records_sql(owned: bool, ended: bool) -> String {
+    let filter = match (owned, ended) {
+        (true, false) => "WHERE owner_thread = ?1 AND ended_at IS NULL",
+        (true, true) => "WHERE owner_thread = ?1",
+        (false, false) => "WHERE ended_at IS NULL",
+        (false, true) => "",
+    };
+    format!("SELECT {SERVICE_COLUMNS} FROM services {filter} ORDER BY created_at, id")
 }

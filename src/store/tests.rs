@@ -1254,4 +1254,143 @@ fn a_pool_release_keeps_its_run_and_survives_a_stale_save() {
     );
     assert_eq!(stored.run, pass.run);
     assert_eq!(stored.last_error.as_deref(), Some("cloudlease timed out"));
+
+    // the reconciler saves every pass; an unchanged pool, including a stale
+    // copy the stored release already covers, writes nothing
+    let changes = store.total_changes();
+    store.update_pool(&pass).unwrap();
+    store.update_pool(&stored).unwrap();
+    assert_eq!(store.total_changes(), changes);
+    let failed = Pool {
+        last_error: Some("quota".into()),
+        ..stored
+    };
+    store.update_pool(&failed).unwrap();
+    assert_eq!(store.total_changes(), changes + 1);
+}
+
+#[test]
+fn an_unchanged_pool_machine_save_writes_nothing_and_keeps_its_boot() {
+    use crate::pool::boot::BootPayload;
+    use crate::pool::{
+        JoinToken, LeaseId, MachineLease, MachineState, Pool, PoolMachine, PoolSettings, PoolState,
+        SlotId,
+    };
+    use crate::queue::ci::SlotCapacity;
+
+    let directory = tempdir().unwrap();
+    let store = Store::open(&directory.path().join("state.sqlite")).unwrap();
+    let now = chrono::Utc::now();
+    let pool = Pool {
+        name: "afv".parse().unwrap(),
+        settings: PoolSettings {
+            machine_class: "do-c16".parse().unwrap(),
+            max_machines: 4,
+            deadline_at: now + chrono::Duration::hours(1),
+            slots: SlotCapacity::default(),
+            idle_limit: Duration::from_secs(600),
+            stall_after: Duration::from_secs(1800),
+            min_free_disk_gib: 1,
+            env_file: None,
+            spend_cap_cents: None,
+            job_retries: crate::pool::DEFAULT_JOB_RETRIES,
+            setup: None,
+        },
+        run_request: uuid::Uuid::now_v7(),
+        run: None,
+        state: PoolState::Open,
+        created_at: now,
+        last_error: None,
+        create_failures: None,
+    };
+    store.insert_pool(&pool).unwrap();
+    let slot = SlotId::new();
+    let requested = PoolMachine {
+        slot,
+        pool: pool.name.clone(),
+        name: pool.name.machine_name(slot),
+        join_token: JoinToken::new("t".into()).hash(),
+        requested_at: now,
+        state: MachineState::Requested,
+    };
+    let boot = BootPayload {
+        files: Vec::new(),
+        run: vec![vec!["true".into()]],
+    };
+    store.insert_pool_machine(&requested, &boot).unwrap();
+
+    let changes = store.total_changes();
+    store.update_pool_machine(&requested).unwrap();
+    assert_eq!(store.total_changes(), changes);
+    assert_eq!(store.pending_boot(slot).unwrap(), Some(boot));
+
+    let booting = PoolMachine {
+        state: MachineState::Booting {
+            lease: MachineLease {
+                lease: LeaseId::new("lease"),
+                hard_deadline_at: now + chrono::Duration::hours(1),
+                created_at: now,
+                boot_deadline_at: now + chrono::Duration::minutes(10),
+            },
+        },
+        ..requested
+    };
+    store.update_pool_machine(&booting).unwrap();
+    assert_eq!(store.total_changes(), changes + 1);
+    assert_eq!(store.pending_boot(slot).unwrap(), None);
+    store.update_pool_machine(&booting).unwrap();
+    assert_eq!(store.total_changes(), changes + 1);
+    assert_eq!(store.pool_machine(slot).unwrap(), Some(booting));
+}
+
+#[test]
+fn pruning_drops_only_receipts_settled_before_the_cutoff() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(&directory.path().join("state.sqlite")).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO cancellation_requests (task_id, request_json) VALUES ('old', '{}');
+             INSERT INTO executor_cancellations
+                 (cancellation_id, task_id, receipt_json, settled_at) VALUES
+                 ('c-old', 'old', '{}', '2026-01-02T00:00:00Z'),
+                 ('c-older', 'old', '{}', '2025-12-01T00:00:00Z'),
+                 ('c-recent', 'recent', '{}', '2026-03-01T00:00:00Z'),
+                 ('c-pending', 'pending', '{}', NULL);",
+        )
+        .unwrap();
+    let ids = |sql: &str| -> Vec<String> {
+        store
+            .conn
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+
+    // a batch limit of one takes the oldest first
+    assert_eq!(
+        store
+            .prune_settled_cancellations("2026-02-01T00:00:00Z", 1)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ids("SELECT cancellation_id FROM executor_cancellations ORDER BY cancellation_id"),
+        ["c-old", "c-pending", "c-recent"]
+    );
+    assert_eq!(
+        store
+            .prune_settled_cancellations("2026-02-01T00:00:00Z", 64)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ids("SELECT cancellation_id FROM executor_cancellations ORDER BY cancellation_id"),
+        ["c-pending", "c-recent"]
+    );
+    // the requester's record stays, since a repeated cancel returns it
+    assert_eq!(ids("SELECT task_id FROM cancellation_requests"), ["old"]);
 }

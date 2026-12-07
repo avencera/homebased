@@ -20,13 +20,7 @@ use crate::submission::{HeldPhase, SubmissionState};
 impl Store {
     /// Task IDs with an unsettled callback, including those left by a prior daemon
     pub fn pending_inbox_tasks(&self) -> Result<Vec<TaskId>, EventError> {
-        task_ids(
-            &self.conn,
-            "SELECT DISTINCT task_id FROM origin_inbox
-             WHERE json_extract(delivery_json, '$.type') IN ('pending_delivery','awaiting_thread')
-             ORDER BY task_id",
-            "inbox",
-        )
+        task_ids(&self.conn, &pending_inbox_tasks_sql(), "inbox")
     }
 
     /// Select only the first unsettled event after the route's contiguous cursor
@@ -522,4 +516,13 @@ fn attempt_delivery(
             });
         }
     })
+}
+
+/// Tasks with an unsettled callback, in the shape the `origin_inbox_unsettled`
+/// partial index serves
+pub(in crate::store) fn pending_inbox_tasks_sql() -> String {
+    format!(
+        "SELECT DISTINCT task_id FROM origin_inbox WHERE {} ORDER BY task_id",
+        crate::store::schema::UNSETTLED_INBOX_EVENT
+    )
 }

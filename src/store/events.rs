@@ -10,7 +10,7 @@ use crate::error::AppError;
 use crate::events::{EventError, EventPayload, TaskEvent};
 use crate::submission::{ExecutorIdentity, OriginRoute};
 
-mod inbox;
+pub(in crate::store) mod inbox;
 mod outbox;
 mod retention;
 #[cfg(test)]

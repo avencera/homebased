@@ -273,11 +273,17 @@ impl Store {
     ///
     /// The stop and its timeout row commit together, so the run's end always
     /// finds the timeout and fails the job. Returns the stopping runs
+    ///
+    /// It reads first and takes the write lock only when a run is past its
+    /// limit, since the queue calls it on every pass
     pub fn expire_ci_runs(
         &self,
         machine: MachineId,
         now: DateTime<Utc>,
     ) -> Result<Vec<ActiveRun>, AppError> {
+        if self.next_ci_kill(machine)?.is_none_or(|kill| kill > now) {
+            return Ok(Vec::new());
+        }
         self.immediate(|| {
             let mut stopped = Vec::new();
             for record in self.ci_slots(machine)? {
@@ -316,6 +322,33 @@ impl Store {
             }
             Ok(stopped)
         })
+    }
+
+    /// When the first executing CI run on `machine` passes its `kill_after`,
+    /// or `None` when no CI run executes there
+    ///
+    /// A time already past means [`Self::expire_ci_runs`] has a run to stop
+    pub fn next_ci_kill(&self, machine: MachineId) -> Result<Option<DateTime<Utc>>, AppError> {
+        let mut next: Option<DateTime<Utc>> = None;
+        for record in self.ci_slots(machine)? {
+            let Some(run) = record.run else {
+                continue;
+            };
+            let RunPhase::Executing { started_at } = run.phase else {
+                continue;
+            };
+            let job = self.require_job(run.job)?;
+            let Some(ci) = &job.spec.ci else {
+                continue;
+            };
+            let limit =
+                chrono::Duration::from_std(ci.kill_after.get()).unwrap_or(chrono::Duration::MAX);
+            let kill = started_at
+                .checked_add_signed(limit)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            next = Some(next.map_or(kill, |next| next.min(kill)));
+        }
+        Ok(next)
     }
 
     /// The timeout that stopped run `task`, if the queue killed it

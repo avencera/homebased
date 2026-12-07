@@ -311,17 +311,7 @@ impl Store {
     /// the start. A Claude follow-up forks into its own session instead,
     /// which it records at launch
     pub fn worker_threads(&self) -> Result<Vec<WorkerThread>, AppError> {
-        let mut statement = self.conn.prepare(
-            "SELECT thread, id, running, claude FROM (
-                 SELECT COALESCE(worker_thread,
-                            CASE WHEN json_extract(workload_json, '$.type') = 'agent'
-                                  AND json_extract(workload_json, '$.agent') = 'codex'
-                                THEN json_extract(workload_json, '$.resume_thread') END) AS thread,
-                        id, status IN ('queued', 'running') AS running,
-                        COALESCE(json_extract(workload_json, '$.agent') = 'claude', 0) AS claude
-                 FROM tasks)
-             WHERE thread IS NOT NULL",
-        )?;
+        let mut statement = self.conn.prepare(&worker_threads_sql())?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
@@ -376,4 +366,14 @@ fn to_sql_seq(seq: u64) -> Result<i64, AppError> {
     i64::try_from(seq).map_err(|_| AppError::Internal {
         message: format!("watch sequence {seq} is too large"),
     })
+}
+
+/// Every task's worker session, read from the `tasks_worker_threads` index
+/// alone, which repeats these expressions
+pub(in crate::store) fn worker_threads_sql() -> String {
+    use super::schema::{CLAUDE_WORKER, WORKER_THREAD};
+    format!(
+        "SELECT {WORKER_THREAD}, id, status IN ('queued', 'running'), {CLAUDE_WORKER}
+         FROM tasks WHERE {WORKER_THREAD} IS NOT NULL"
+    )
 }
