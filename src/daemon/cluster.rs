@@ -1,16 +1,20 @@
 //! Daemon-to-daemon identity and event routes under `/v1/cluster/*`
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::cancellation::{CancellationReceipt, CancellationRequestIdentity, CancellationTarget};
 use crate::daemon::AppState;
 use crate::daemon::actors::{StoreMsg, SupervisorMsg, call};
-use crate::daemon::api::views::{LogTail, TaskDetail};
+use crate::daemon::api::views::TaskDetail;
+use crate::daemon::api::{LogPage, LogReadMode};
+use crate::daemon::web::{Caller, ClusterCaller, PoolMemberCaller};
 use crate::domain::{API_VERSION, ProcessStatus, TaskEnv, TaskId, TaskIdentity};
 use crate::error::AppError;
 use crate::events::{EventAcceptance, TaskEvent};
@@ -323,7 +327,9 @@ pub struct ExecutionsBody {
 
 /// Cluster routes for an enabled fleet
 pub fn routes(fleet: FleetHandle) -> Router<AppState> {
-    Router::new()
+    let thread_api_routes = super::thread_api::cluster_routes()
+        .route_layer(middleware::from_fn(guard_thread_cluster_routes));
+    let read_routes = Router::new()
         .route(MACHINE_PROBE_PATH, get(move || machine(fleet.clone())))
         .route("/v1/cluster/tasks", get(tasks))
         .route("/v1/cluster/tasks/{id}", get(task))
@@ -331,24 +337,47 @@ pub fn routes(fleet: FleetHandle) -> Router<AppState> {
         .route("/v1/cluster/tasks/{id}/log", get(task_log))
         .route("/v1/cluster/origin/tasks/{id}", get(origin_summary))
         .route("/v1/cluster/identities/{id}", get(identity_summary))
+        .route("/v1/cluster/executions/{id}", get(executor_identity))
+        .merge(super::fleet_tasks::cluster_routes())
+        .merge(super::thread_titles::cluster_routes())
+        .merge(thread_api_routes);
+    let write_routes = Router::new()
         .route("/v1/cluster/executions", post(submit_execution))
         .route("/v1/cluster/executions/preview", post(preview_execution))
         .route(READINESS_PATH, post(readiness))
-        .route("/v1/cluster/executions/{id}", get(executor_identity))
         .route("/v1/cluster/executions/abandon", post(abandon_execution))
         .route("/v1/cluster/executions/cancel", post(cancel_execution))
         .route("/v1/cluster/events", post(receive_event))
         .route("/v1/cluster/messages", post(receive_message))
         .merge(super::queue_api::cluster_routes())
-        .merge(super::fleet_tasks::cluster_routes())
-        .merge(super::thread_titles::cluster_routes())
         .merge(super::t3_launch::cluster_routes())
-        .merge(super::thread_api::cluster_routes())
         .merge(super::thread_control::cluster_routes())
         .merge(super::thread_detach::cluster_routes())
+        .route_layer(middleware::from_fn(super::web::cluster_write_guard));
+    read_routes.merge(write_routes)
+}
+
+/// Enforce [`ClusterCaller`] and [`super::web::cluster_write_guard`] on the
+/// mutating thread compaction route while leaving read-only thread lookups open
+async fn guard_thread_cluster_routes(request: Request, next: Next) -> Response {
+    if request.uri().path() != "/v1/cluster/threads/compact" {
+        return next.run(request).await;
+    }
+    let caller_allowed = matches!(
+        request.extensions().get::<Caller>(),
+        Some(Caller::LocalSocket | Caller::Browser | Caller::FleetPeer(_))
+    );
+    if !caller_allowed {
+        return AppError::Permission {
+            message: "pool members cannot call general cluster routes".into(),
+        }
+        .into_response();
+    }
+    super::web::cluster_write_guard(request, next).await
 }
 
 async fn receive_message(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Json(body): Json<MessageRequest>,
 ) -> Result<Json<MessageResponse>, AppError> {
@@ -370,6 +399,7 @@ async fn receive_message(
 }
 
 async fn task_detail(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
     Query(query): Query<ReadQuery>,
@@ -379,10 +409,11 @@ async fn task_detail(
 }
 
 async fn task_log(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
     Query(query): Query<crate::daemon::inspection::ClusterLogQuery>,
-) -> Result<Json<LogTail>, AppError> {
+) -> Result<Json<LogPage>, AppError> {
     check(
         &state,
         ReadQuery {
@@ -390,12 +421,19 @@ async fn task_log(
             destination_machine: query.destination_machine,
         },
     )?;
-    crate::daemon::api::local_log(&state, id, query.tail)
+    if query.bounded && (query.tail.is_some() || query.offset.is_some() || query.limit.is_some()) {
+        return Err(AppError::Usage {
+            message: "cannot combine `bounded` with `tail`, `offset`, or `limit`".into(),
+        });
+    }
+    let mode = LogReadMode::from_query(query.tail, query.offset, query.limit)?;
+    crate::daemon::api::local_log_page(&state, id, mode)
         .await
         .map(Json)
 }
 
 async fn origin_summary(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
     Query(query): Query<ReadQuery>,
@@ -437,6 +475,7 @@ async fn origin_summary(
 }
 
 async fn identity_summary(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
     Query(query): Query<ReadQuery>,
@@ -468,6 +507,7 @@ async fn identity_summary(
 
 /// Tell an origin whether to send a task that waited for this machine now
 async fn readiness(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Json(body): Json<ReadinessQuery>,
 ) -> Result<Json<ReadinessBody>, AppError> {
@@ -487,6 +527,7 @@ async fn readiness(
 }
 
 async fn preview_execution(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Json(body): Json<PreviewExecution>,
 ) -> Result<Json<PreviewBody>, AppError> {
@@ -521,6 +562,7 @@ async fn preview_execution(
 }
 
 async fn receive_event(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Json(body): Json<ReceiveEvent>,
 ) -> Result<Json<EventBody>, AppError> {
@@ -530,11 +572,11 @@ async fn receive_event(
 /// `POST /v1/cluster/events` over the Fleet link: only for tasks the
 /// temporary machine on the other end runs
 pub(super) async fn member_event(
+    member: PoolMemberCaller,
     State(state): State<AppState>,
-    Extension(peer): Extension<super::fleet_link::LinkPeer>,
     Json(body): Json<ReceiveEvent>,
 ) -> Result<Json<EventBody>, AppError> {
-    peer.require_member(body.event.execution_machine)?;
+    member.require_machine(body.event.execution_machine)?;
     accept_event(&state, body).await
 }
 
@@ -603,6 +645,7 @@ fn identity_error(error: IdentityError, task: TaskId) -> AppError {
 }
 
 async fn submit_execution(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Json(body): Json<SubmitExecution>,
 ) -> Result<(StatusCode, Json<IdentityBody>), AppError> {
@@ -763,6 +806,7 @@ fn expand_executor_cwd(cwd: &StdPath) -> Result<PathBuf, AppError> {
 }
 
 async fn executor_identity(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
     Query(query): Query<ReadQuery>,
@@ -787,6 +831,7 @@ async fn executor_identity(
 }
 
 async fn abandon_execution(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Json(body): Json<AbandonExecution>,
 ) -> Result<Json<IdentityBody>, AppError> {
@@ -811,6 +856,7 @@ async fn abandon_execution(
 }
 
 async fn cancel_execution(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Json(body): Json<CancelExecution>,
 ) -> Result<Json<CancelBody>, AppError> {
@@ -856,6 +902,7 @@ fn check(state: &AppState, query: ReadQuery) -> Result<(), AppError> {
 }
 
 async fn tasks(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Query(query): Query<ReadQuery>,
 ) -> Result<Json<ExecutionsBody>, AppError> {
@@ -882,6 +929,7 @@ async fn tasks(
 }
 
 async fn task(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     Path(id): Path<TaskId>,
     Query(query): Query<ReadQuery>,

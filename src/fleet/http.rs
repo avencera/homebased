@@ -29,6 +29,10 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default upper bound on a JSON response body
 pub const DEFAULT_MAX_BODY: usize = 1024 * 1024;
 
+/// Upper bound on a bounded task-log JSON response body (covers up to
+/// [`crate::home::MAX_TAIL_BYTES`] even under worst-case JSON control-byte escaping)
+pub const LOG_MAX_BODY: usize = 8 * 1024 * 1024;
+
 /// Time limit for each connect attempt except the last, so an address that
 /// silently drops packets cannot use the whole request budget
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);

@@ -16,6 +16,7 @@ use super::AppState;
 use super::actors::memory::MemoryMsg;
 use super::actors::{StoreMsg, SupervisorMsg, call};
 use super::api::views::DependencyView;
+use super::web::{ClusterCaller, ControlCaller, PoolMemberCaller, SocketCaller};
 use crate::dependency::Dependencies;
 use crate::domain::{API_VERSION, TaskEnv};
 use crate::error::AppError;
@@ -92,7 +93,7 @@ pub fn cluster_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/cluster/queue", post(cluster_request))
         .route("/v1/cluster/job-events", post(cluster_event))
-        .layer(axum::middleware::from_fn(super::web::browser_write_guard))
+        .layer(axum::middleware::from_fn(super::web::cluster_write_guard))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -347,6 +348,7 @@ async fn local_held_view(
 }
 
 async fn register(
+    _caller: SocketCaller,
     State(state): State<AppState>,
     QueueJson(body): QueueJson<RegisterBody>,
 ) -> Result<Json<Value>, AppError> {
@@ -363,6 +365,7 @@ async fn register(
 }
 
 async fn submit(
+    _caller: SocketCaller,
     State(state): State<AppState>,
     QueueJson(body): QueueJson<SubmitBody>,
 ) -> Result<Json<Value>, AppError> {
@@ -554,6 +557,7 @@ fn definite_refusal(error: &AppError) -> bool {
 }
 
 async fn move_job(
+    _caller: ControlCaller,
     State(state): State<AppState>,
     Path(job): Path<JobId>,
     Query(query): Query<MachineQuery>,
@@ -574,6 +578,7 @@ async fn move_job(
 }
 
 async fn cancel(
+    _caller: ControlCaller,
     State(state): State<AppState>,
     Path(job): Path<JobId>,
     Query(query): Query<MachineQuery>,
@@ -620,6 +625,7 @@ async fn cancel(
 }
 
 async fn preempt(
+    _caller: ControlCaller,
     State(state): State<AppState>,
     Path(job): Path<JobId>,
     Query(query): Query<MachineQuery>,
@@ -653,6 +659,7 @@ async fn preempt(
 }
 
 async fn gpu_idle(
+    _caller: ControlCaller,
     State(state): State<AppState>,
     Path(job): Path<JobId>,
     Query(query): Query<MachineQuery>,
@@ -688,6 +695,7 @@ async fn gpu_idle(
 }
 
 async fn release(
+    _caller: ControlCaller,
     State(state): State<AppState>,
     Query(query): Query<MachineQuery>,
     QueueJson(body): QueueJson<ReleaseBody>,
@@ -706,6 +714,7 @@ async fn release(
 }
 
 async fn label(
+    _caller: ControlCaller,
     State(state): State<AppState>,
     Query(query): Query<MachineQuery>,
     QueueJson(body): QueueJson<LabelBody>,
@@ -943,6 +952,7 @@ async fn execute_at(
 }
 
 async fn cluster_request(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     QueueJson(body): QueueJson<ClusterQueue>,
 ) -> Result<Json<Value>, AppError> {
@@ -959,6 +969,7 @@ async fn cluster_request(
 }
 
 async fn cluster_event(
+    _caller: ClusterCaller,
     State(state): State<AppState>,
     QueueJson(body): QueueJson<ClusterJobEvent>,
 ) -> Result<Json<Value>, AppError> {
@@ -968,11 +979,11 @@ async fn cluster_event(
 /// `POST /v1/cluster/job-events` over the Fleet link: only for jobs the
 /// temporary machine on the other end stores
 pub(super) async fn member_job_event(
+    member: PoolMemberCaller,
     State(state): State<AppState>,
-    axum::Extension(peer): axum::Extension<super::fleet_link::LinkPeer>,
     QueueJson(body): QueueJson<ClusterJobEvent>,
 ) -> Result<Json<Value>, AppError> {
-    peer.require_member(body.event.authority)?;
+    member.require_machine(body.event.authority)?;
     accept_job_event(&state, body).await
 }
 

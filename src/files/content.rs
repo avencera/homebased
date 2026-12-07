@@ -232,6 +232,12 @@ pub fn content_headers(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // isolate inline HTML on the content origin so it cannot run scripts or
+    // fetch other local files from the same origin
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
     headers.insert(
         header::HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("same-origin"),
@@ -501,6 +507,13 @@ mod tests {
                 .get(header::X_CONTENT_TYPE_OPTIONS)
                 .unwrap(),
             "nosniff"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
+            "sandbox; default-src 'none'"
         );
     }
 
