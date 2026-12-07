@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::AppState;
 use super::compaction_log::{self, Trigger};
+use crate::callback::session_files::Missing;
 use crate::callback::stale_context::{CodexRollouts, ContextUse, MIN_IDLE_CONTEXT_TOKENS};
 use crate::domain::{API_VERSION, ThreadId};
 use crate::error::AppError;
@@ -196,7 +197,9 @@ fn context_threads(
         .into_iter()
         .filter_map(|thread| {
             let usage = match thread.session {
-                ProviderThread::Claude(session) => ContextUse::read_claude(&env.home, session),
+                ProviderThread::Claude(session) => {
+                    ContextUse::read_claude(&env.home, session, Missing::Recent)
+                }
                 ProviderThread::Codex(id) => rollouts.context(id),
                 ProviderThread::Antigravity(id) => ContextUse::read_antigravity(&env.home, id),
             }?;
@@ -238,7 +241,9 @@ pub(super) fn compact_session(
     log: &std::path::Path,
     trigger: Trigger,
 ) -> (CompactOutcome, Option<String>) {
-    let Some((thread, usage)) = ContextUse::find_next(env, session) else {
+    // one request, unlike a scan, looks again for a transcript a scan just
+    // missed
+    let Some((thread, usage)) = ContextUse::find_next(env, session, Missing::Probe) else {
         return (
             CompactOutcome::NotFound,
             Some(
@@ -529,6 +534,29 @@ mod tests {
         let run = format!("run-{T3_THREAD_ID}-1");
         assert_eq!(logged[0]["behind_run"], run.as_str());
         assert!(logged[3].get("behind_run").is_none());
+    }
+
+    #[test]
+    fn a_manual_compaction_finds_a_transcript_a_scan_just_missed() {
+        let server = FakeT3Server::start(Some(2), vec![ticket(), dispatched()]);
+        let fixture = Fixture::empty(Some(&server), live_pid());
+        fixture
+            .v2_state()
+            .thread(T3_THREAD_ID, "New thread", false)
+            .native("claudeAgent", SESSION_ID, T3_THREAD_ID);
+        // the dashboard lists the thread before its first turn writes a transcript
+        let listed = context_threads(&fixture.env, Utc::now(), &Listing::default()).unwrap();
+        assert!(listed.is_empty());
+
+        transcript(fixture.dir.path(), SESSION_ID, 2, 180_000);
+        let log = fixture.dir.path().join("compactions.jsonl");
+        let (outcome, detail) = compact_session(
+            &fixture.env,
+            SESSION_ID.parse().unwrap(),
+            &log,
+            Trigger::Manual,
+        );
+        assert_eq!(outcome, CompactOutcome::Started, "{detail:?}");
     }
 
     #[test]

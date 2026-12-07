@@ -32,7 +32,7 @@ pub(crate) use codex::CodexRollouts;
 pub(crate) use codex::test_support as codex_rollout;
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -138,10 +138,11 @@ impl ContextUse {
     /// Read `thread` from its Claude transcript, Codex rollout, or T3 state
     /// under `home`
     ///
-    /// `None` when there is no record or its tail has no request
-    pub(crate) fn read(home: &Path, thread: ProviderThread) -> Option<Self> {
+    /// `None` when there is no record or its tail has no request; a Claude
+    /// transcript is as sure to be missing as `missing` asks
+    pub(crate) fn read(home: &Path, thread: ProviderThread, missing: Missing) -> Option<Self> {
         match thread {
-            ProviderThread::Claude(session) => Self::read_claude(home, session),
+            ProviderThread::Claude(session) => Self::read_claude(home, session, missing),
             ProviderThread::Codex(thread) => CodexRollouts::scan(home).context(thread),
             ProviderThread::Antigravity(session) => Self::read_antigravity(home, session),
         }
@@ -151,8 +152,12 @@ impl ContextUse {
     ///
     /// The ids are UUIDs, so providers never share one; Claude is checked
     /// first, then Codex, then T3-owned Antigravity
-    pub(crate) fn find(home: &Path, thread: ThreadId) -> Option<(ProviderThread, Self)> {
-        if let Some(usage) = Self::read_claude(home, thread) {
+    pub(crate) fn find(
+        home: &Path,
+        thread: ThreadId,
+        missing: Missing,
+    ) -> Option<(ProviderThread, Self)> {
+        if let Some(usage) = Self::read_claude(home, thread, missing) {
             return Some((ProviderThread::Claude(thread), usage));
         }
         if let Some(usage) = CodexRollouts::scan(home).context(thread) {
@@ -169,7 +174,11 @@ impl ContextUse {
     /// imported with `thread` reads its newer session even once the record of
     /// `thread` is gone. `None` when T3 runs no session homebased can read
     /// next. A session that no T3 thread owns is read as in [`Self::find`]
-    pub(crate) fn find_next(env: &T3Env, thread: ThreadId) -> Option<(ProviderThread, Self)> {
+    pub(crate) fn find_next(
+        env: &T3Env,
+        thread: ThreadId,
+        missing: Missing,
+    ) -> Option<(ProviderThread, Self)> {
         for candidate in [
             ProviderThread::Claude(thread),
             ProviderThread::Codex(thread),
@@ -177,11 +186,13 @@ impl ContextUse {
         ] {
             match next_session(env, candidate) {
                 NextSession::Unowned => {}
-                NextSession::Resumes(next) => return Some((next, Self::read(&env.home, next)?)),
+                NextSession::Resumes(next) => {
+                    return Some((next, Self::read(&env.home, next, missing)?));
+                }
                 NextSession::Other => return None,
             }
         }
-        Self::find(&env.home, thread)
+        Self::find(&env.home, thread, missing)
     }
 
     /// Read the Antigravity conversation `thread` from T3's state under `home`
@@ -222,10 +233,14 @@ impl ContextUse {
     }
 
     /// Read the Claude session `thread` from its transcript under `home`
-    pub(crate) fn read_claude(home: &Path, thread: ThreadId) -> Option<Self> {
-        let path = claude_transcript(&home.join(".claude/projects"), thread, Missing::Recent)?;
+    ///
+    /// A periodic scan trusts a recent miss with [`Missing::Recent`], while a
+    /// lookup someone asked for probes again with [`Missing::Probe`], as the
+    /// session may have written its first transcript since
+    pub(crate) fn read_claude(home: &Path, thread: ThreadId, missing: Missing) -> Option<Self> {
+        let path = claude_transcript(&home.join(".claude/projects"), thread, missing)?;
         read_cached(&path, "claude context", |path| {
-            last_in_tail(path, Self::from_tail).map(|(found, _)| found)
+            Ok(last_in_tail(path, Self::from_tail)?.map(|(found, _)| found))
         })
     }
 
@@ -234,11 +249,16 @@ impl ContextUse {
     ///
     /// The tail read for the last request is often far shorter than the turns
     /// since a compaction, which T3 runs in the same session
-    pub(crate) fn read_claude_with_compaction(home: &Path, thread: ThreadId) -> Option<Self> {
-        let path = claude_transcript(&home.join(".claude/projects"), thread, Missing::Recent)?;
+    pub(crate) fn read_claude_with_compaction(
+        home: &Path,
+        thread: ThreadId,
+        missing: Missing,
+    ) -> Option<Self> {
+        let path = claude_transcript(&home.join(".claude/projects"), thread, missing)?;
         read_cached(&path, "claude context and compaction", |path| {
-            let found = last_in_tail(path, Self::from_tail)?;
-            Some(look_back(path, found, last_boundary))
+            last_in_tail(path, Self::from_tail)?
+                .map(|found| look_back(path, found, last_boundary))
+                .transpose()
         })
     }
 
@@ -383,26 +403,23 @@ fn look_back(
     path: &Path,
     (mut found, start): (ContextUse, u64),
     last: impl Fn(&[u8]) -> Option<DateTime<Utc>>,
-) -> ContextUse {
+) -> io::Result<ContextUse> {
     if found.compacted_at.is_some() || start == 0 {
-        return found;
+        return Ok(found);
     }
-    let read = || -> std::io::Result<Vec<u8>> {
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
-        let from = len.saturating_sub(TAIL_SCAN_BYTES);
-        if from >= start {
-            return Ok(Vec::new());
-        }
-        file.seek(SeekFrom::Start(from))?;
-        let mut tail = Vec::new();
-        file.read_to_end(&mut tail)?;
-        Ok(tail)
-    };
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let from = len.saturating_sub(TAIL_SCAN_BYTES);
+    if from >= start {
+        return Ok(found);
+    }
+    file.seek(SeekFrom::Start(from))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
     // the longer suffix holds the shorter one, so its newest marker is the
     // newest the file shows
-    found.compacted_at = read().ok().and_then(|tail| last(&tail));
-    found
+    found.compacted_at = last(&tail);
+    Ok(found)
 }
 
 /// Whether `haystack` holds `needle`
@@ -417,21 +434,26 @@ pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// with the offset its suffix began at
 ///
 /// A smaller suffix finds the same line as a larger one, since both scan back
-/// from the end and only the first, possibly cut, line differs
-fn last_in_tail<T>(path: &Path, parse: impl Fn(&[u8]) -> Option<T>) -> Option<(T, u64)> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+/// from the end and only the first, possibly cut, line differs. `Ok(None)`
+/// when the file was read and holds no request, which is worth remembering
+/// unlike a failed read
+fn last_in_tail<T>(
+    path: &Path,
+    parse: impl Fn(&[u8]) -> Option<T>,
+) -> io::Result<Option<(T, u64)>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
     let mut window = FIRST_TAIL_BYTES;
     loop {
         let start = len.saturating_sub(window);
-        file.seek(SeekFrom::Start(start)).ok()?;
+        file.seek(SeekFrom::Start(start))?;
         let mut tail = Vec::new();
-        file.read_to_end(&mut tail).ok()?;
+        file.read_to_end(&mut tail)?;
         if let Some(found) = parse(&tail) {
-            return Some((found, start));
+            return Ok(Some((found, start)));
         }
         if start == 0 || window >= TAIL_SCAN_BYTES {
-            return None;
+            return Ok(None);
         }
         window = (window * 4).min(TAIL_SCAN_BYTES);
     }
@@ -528,7 +550,34 @@ mod tests {
         fs::create_dir_all(&project).unwrap();
         let body: Vec<String> = lines.iter().map(Value::to_string).collect();
         fs::write(project.join(format!("{THREAD}.jsonl")), body.join("\n")).unwrap();
-        ContextUse::read_claude(home.path(), ThreadId::from_str(THREAD).unwrap())
+        ContextUse::read_claude(
+            home.path(),
+            ThreadId::from_str(THREAD).unwrap(),
+            Missing::Recent,
+        )
+    }
+
+    #[test]
+    fn a_transcript_that_failed_to_read_is_read_again_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join(".claude/projects/-work-repo");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{THREAD}.jsonl"));
+        fs::write(&path, assistant(5, 250_000).to_string()).unwrap();
+        let thread = ThreadId::from_str(THREAD).unwrap();
+        let read = || ContextUse::read_claude(home.path(), thread, Missing::Recent);
+
+        // a permission change keeps the inode, size, and modification time
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_ok() {
+            // a user that ignores file modes cannot fail the read
+            return;
+        }
+        assert!(read().is_none());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read().map(|usage| usage.tokens()), Some(251_302));
     }
 
     #[test]
@@ -705,14 +754,15 @@ mod tests {
         fs::write(project.join(format!("{THREAD}.jsonl")), body.join("\n")).unwrap();
         let thread = ThreadId::from_str(THREAD).unwrap();
 
-        let found = ContextUse::read_claude_with_compaction(home.path(), thread).unwrap();
+        let found =
+            ContextUse::read_claude_with_compaction(home.path(), thread, Missing::Recent).unwrap();
         assert_eq!(found.tokens(), 53_302);
         assert_eq!(
             found.compacted_at(),
             Some(DateTime::parse_from_rfc3339(&at(30)).unwrap().to_utc())
         );
         // the dashboard's read stops at the last request, which is cheaper
-        let quick = ContextUse::read_claude(home.path(), thread).unwrap();
+        let quick = ContextUse::read_claude(home.path(), thread, Missing::Recent).unwrap();
         assert_eq!((quick.tokens(), quick.compacted_at()), (53_302, None));
     }
 }

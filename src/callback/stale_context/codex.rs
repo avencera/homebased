@@ -65,7 +65,7 @@ impl CodexRollouts {
     /// `None` when it has no rollout or the rollout's tail has no request
     pub(crate) fn context(&self, thread: ThreadId) -> Option<ContextUse> {
         read_cached(self.0.get(&thread)?, "codex context", |path| {
-            last_in_tail(path, from_tail).map(|(found, _)| found)
+            Ok(last_in_tail(path, from_tail)?.map(|(found, _)| found))
         })
     }
 
@@ -76,8 +76,9 @@ impl CodexRollouts {
             self.0.get(&thread)?,
             "codex context and compaction",
             |path| {
-                let found = last_in_tail(path, from_tail)?;
-                Some(look_back(path, found, last_compaction))
+                last_in_tail(path, from_tail)?
+                    .map(|found| look_back(path, found, last_compaction))
+                    .transpose()
             },
         )
     }

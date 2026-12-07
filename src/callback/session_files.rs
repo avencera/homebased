@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::hash::Hash;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -243,11 +244,12 @@ impl FileVersion {
 /// changed; `kind` tells apart reads of one file that differ
 ///
 /// The value must hold no time but what the file says, since a caller judges
-/// it at its own time
+/// it at its own time. A read that fails answers `None` and is not kept, as a
+/// passing error leaves the file as it was and the next read may succeed
 pub(crate) fn read_cached<T: Clone + Send + 'static>(
     path: &Path,
     kind: &'static str,
-    read: impl FnOnce(&Path) -> Option<T>,
+    read: impl FnOnce(&Path) -> io::Result<Option<T>>,
 ) -> Option<T> {
     type Entries = HashMap<(PathBuf, &'static str), (FileVersion, Box<dyn std::any::Any + Send>)>;
     static CACHE: OnceLock<Mutex<Entries>> = OnceLock::new();
@@ -259,7 +261,13 @@ pub(crate) fn read_cached<T: Clone + Send + 'static>(
     {
         return value.clone();
     }
-    let value = read(path);
+    let value = match read(path) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::debug!("read {kind} from {}: {error}", path.display());
+            return None;
+        }
+    };
     // a file that changed while it was read is read again next time
     if FileVersion::of(path) == Some(version) {
         remember(&mut lock(&CACHE), key, (version, Box::new(value.clone())));
@@ -348,7 +356,7 @@ mod tests {
         let reads = AtomicUsize::new(0);
         let lines = |path: &std::path::Path| {
             reads.fetch_add(1, Ordering::Relaxed);
-            Some(fs::read_to_string(path).unwrap().lines().count())
+            Ok(Some(fs::read_to_string(path).unwrap().lines().count()))
         };
 
         assert_eq!(read_cached(&path, "lines", lines), Some(1));

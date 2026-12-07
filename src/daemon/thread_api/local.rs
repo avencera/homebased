@@ -508,7 +508,9 @@ impl LocalIndex {
             .filter(|(session, _)| session.auto_compacts())
             .filter_map(|(session, resumption)| {
                 let usage = match session {
-                    ProviderThread::Claude(id) => ContextUse::read_claude(self.home(), id),
+                    ProviderThread::Claude(id) => {
+                        ContextUse::read_claude(self.home(), id, Missing::Recent)
+                    }
                     ProviderThread::Codex(id) => self.rollouts().context(id),
                     ProviderThread::Antigravity(_) => None,
                 }?;
@@ -533,7 +535,11 @@ impl LocalIndex {
             Found::Session(session) => (None, Some(session)),
         };
         let usage = session.and_then(|session| match session {
-            ProviderThread::Claude(id) => ContextUse::read_claude_with_compaction(self.home(), id),
+            // a lookup someone asked for, unlike a scan, looks again for a
+            // transcript a scan just missed
+            ProviderThread::Claude(id) => {
+                ContextUse::read_claude_with_compaction(self.home(), id, Missing::Probe)
+            }
             ProviderThread::Codex(id) => self.rollouts().context_with_compaction(id),
             ProviderThread::Antigravity(id) => {
                 ContextUse::read_antigravity_with_compaction(self.home(), id)
@@ -548,11 +554,7 @@ impl LocalIndex {
                 || match session {
                     ProviderThread::Claude(id) => {
                         usage.is_some()
-                            || ContextUse::claude_transcript_exists(
-                                self.home(),
-                                id,
-                                Missing::Recent,
-                            )
+                            || ContextUse::claude_transcript_exists(self.home(), id, Missing::Probe)
                     }
                     ProviderThread::Codex(id) => {
                         usage.is_some() || self.rollouts().ids().any(|known| known == id)
@@ -660,6 +662,8 @@ mod tests {
     use serde_json::json;
 
     use super::{LocalIndex, LocalSources};
+    use crate::callback::session_files::Missing;
+    use crate::callback::stale_context::ContextUse;
     use crate::callback::stale_context::codex_rollout::{rollout, token_count};
     use crate::domain::{TaskId, ThreadId};
     use crate::machine::MachineId;
@@ -1327,5 +1331,25 @@ mod tests {
         let gone = lookup(&index);
         assert_eq!(gone.session, Some(SESSION_B.parse().unwrap()));
         assert_eq!(gone.session_exists, Some(false));
+    }
+
+    #[test]
+    fn a_lookup_finds_a_t3_session_whose_transcript_a_scan_just_missed() {
+        let home = tempfile::tempdir().unwrap();
+        let transcript_path = home
+            .path()
+            .join(format!(".claude/projects/-work/{SESSION_B}.jsonl"));
+        let session = SESSION_B.parse().unwrap();
+        index(home.path());
+        fs::remove_file(&transcript_path).unwrap();
+        // a periodic scan remembers the missing transcript for a while
+        assert!(ContextUse::read_claude(home.path(), session, Missing::Recent).is_none());
+
+        transcript(home.path(), SESSION_B, 1, 90_000);
+        let index = LocalIndex::load(sources(home.path()), Utc::now(), Freshness::Latest).unwrap();
+        let found = index.find(&ThreadRef::parse(B).unwrap(), false).remove(0);
+        assert_eq!(found.t3_thread.as_deref(), Some(B));
+        assert_eq!(found.session_exists, Some(true));
+        assert_eq!(found.tokens, Some(90_002));
     }
 }
