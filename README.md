@@ -102,7 +102,7 @@ homebased service start --name api --port 8787 -- pnpm dev
 | [T3 Code](docs/t3.md) | Waking threads, compaction, waiting and sleeping on work, launching threads on other machines |
 | [Thread commands](docs/threads.md) | Reading, compacting, watching, and reporting from threads |
 | [Messages](docs/messages.md) | Sending a message to another agent's thread |
-| [Retention](docs/retention.md) | Cleaning up old task output |
+| [Retention](docs/retention.md) | Cleaning up old task output and idle T3 threads |
 | [Agent skill](.agents/skills/homebased/SKILL.md) | The full contract agents follow |
 
 ## Security

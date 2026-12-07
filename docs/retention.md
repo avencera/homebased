@@ -68,6 +68,12 @@ keep_last = 3        # newest ended runs of each owner thread, always kept
 
 [retention.ci]
 max_age = "7d"       # slot clones; the next CI job on the slot clones again
+
+[retention.t3]
+enabled = true       # false: never delete T3 threads, not even with `homebased gc`
+max_age = "7d"       # idle at least this long; at least min_age
+keep_last = 0        # newest top-level threads of each T3 project, always kept
+batch_limit = 100    # most threads one pass deletes
 ```
 
 Each `max_size_gib` is a ceiling on that kind's total size on disk. While a
@@ -78,6 +84,79 @@ longer than its 14-day default.
 `min_age` must be at least 3 days, the longest an event waits for its thread,
 so a late final event never names output that is gone, and every `max_age` must
 be at least `min_age`.
+
+## T3 Code threads
+
+T3 Code keeps every thread's tool output, node tree, and messages in
+`~/.t3/userdata/statev2.sqlite` until the thread is deleted, so the file only
+grows. After pruning its own output, each pass deletes T3 threads that have
+been idle longer than `retention.t3.max_age`, at most `batch_limit` per pass,
+so a large backlog drains over several passes. A thread's idle time counts from
+the latest of its creation, its last update, and its last message.
+
+homebased reads `statev2.sqlite` read-only and never writes it. It deletes each
+thread with T3's own `thread.delete` command, over one T3 session and one
+WebSocket per pass, and revokes the session when the pass ends. T3 marks the
+thread deleted and purges its turn items, nodes, messages, runs, and events;
+its six-hourly maintenance sweeps whatever that purge left.
+
+A pass never deletes a thread that:
+
+- is pinned, or snoozed until a time still to come
+- has a T3 schedule, enabled or not, since T3 deletes a thread's schedules
+  with it
+- has a run that has not ended, or waits on a question, an approval, or a
+  request to link a machine
+- is the child of a delegated task that its live parent has not settled, or
+  is owed a finished task's result that T3 has not delivered yet, or is that
+  task's child, or runs a task another machine delegated to this one, whose
+  parent reads the result from here whenever that machine is back (a T3
+  database without the `completion_delivery_state` column keeps the delivery
+  state only in the task's payload, which the pass reads there)
+- has effects T3 has not run yet
+- is the source or the target of a merge-back whose live target has not consumed it
+- has background work T3 keeps going after a run ends: a command, monitor,
+  tool, or subagent still running (not idle, and not from a run T3 rolled
+  back), a provider background task, or a pull request watch
+- homebased still uses: an open child-thread link that has not reported, a
+  live watch, a watch whose last event has not reached its caller, a sleeping
+  thread, a live service, or a task or job that has not
+  ended and been reported, including one running on another Fleet machine or
+  held here, and including threads imported from an agent session
+- was active within `max_age`, or is one of its project's newest `keep_last`
+  top-level threads
+- has a subagent, side chat, or fork that is kept, since T3 deletes a thread's
+  subagents and side chats with it
+
+Subagents and side chats are deleted before the thread they came from, oldest
+first. Right before each delete the pass reads the thread again and skips it if
+it woke, was pinned or snoozed, gained a child, a schedule, or a link request
+since the pass planned, gained a result to deliver, background work, or a
+merge-back, or homebased started using it, such as with a new watch or task. A
+run, request, task, item, transfer, or delivery status that a later T3 adds
+counts as busy. T3 has no conditional delete, so a pin or run that lands in the
+moment between that read and the delete is still lost.
+
+Without `statev2.sqlite`, T3 Code is not installed and the pass has no T3
+part. If something else is at that path, including a link to a missing file,
+or the file cannot be read or lacks the tables the pass reads, the pass skips
+T3 threads and says why. If T3's server is not running or cannot be
+reached when there are threads to delete, or is older than 0.1.12, whose
+`thread.delete` hides a thread without purging its history, it deletes nothing
+and says so.
+Neither stops the rest of the pass. A delete T3 refuses is listed, and the pass
+goes on with threads that do not depend on it. Each pass sends its deletes
+under command ids of its own, since T3 answers a command id it has seen with
+its first answer, so a delete T3 refused once is tried afresh next pass.
+
+Deleted rows free pages inside the file, which T3 reuses before the file grows
+again. T3 returns free pages to disk only when the file has
+`auto_vacuum = INCREMENTAL`, which files created before T3 Code turned it on do
+not. The report says when it is off: run `t3 doctor --fix` once, which pauses
+T3's background service, rewrites the file with incremental vacuum on, and can
+take an hour on a large file. The desktop app must be closed while it runs.
+
+## Running a pass now
 
 Run a pass now with `homebased gc`:
 
@@ -90,7 +169,12 @@ homebased --json gc --dry-run
 
 The report lists each kind's entries, size, and how many were pruned or kept
 and why, the largest pruned entries, and the database size with its free
-space. `--json` lists every pruned entry. A vacuum holds the database while it
+space. Its T3 part counts live threads, those idle past `max_age`, those deleted
+(or that `--dry-run` would delete), those left for later passes, and those kept
+by reason, lists the deleted threads, and shows `statev2.sqlite`'s size and
+free space. `--json` lists every pruned entry and deleted thread. A vacuum holds the database while it
 runs, so other daemon work waits for it; run it only when the report shows
 free space worth returning. `gc` exits non-zero when it could not remove
-something, and the next pass tries again.
+something, could not read `statev2.sqlite`, could not reach T3's server, or
+found one older than 0.1.12, with threads to delete, or T3 refused a delete, and the next pass tries again. A
+machine without T3 Code does not make it fail.

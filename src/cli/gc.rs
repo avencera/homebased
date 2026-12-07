@@ -1,4 +1,5 @@
-//! `homebased gc`: prune finished output now, under the `[retention]` settings
+//! `homebased gc`: prune finished output and idle T3 threads now, under the
+//! `[retention]` settings
 
 use std::process::ExitCode;
 
@@ -8,20 +9,29 @@ use serde_json::json;
 use super::{Ctx, OutputMode};
 use crate::client::Client;
 use crate::error::AppError;
-use crate::retention::{GcReport, OutputKind};
+use crate::retention::{GcReport, OutputKind, T3Pass, T3Report};
 
 /// Largest pruned entries a human report lists
 const LISTED: usize = 15;
 
 /// Prune the output of finished tasks, jobs, service runs, and idle CI slot
-/// clones now
+/// clones now, and delete idle T3 Code threads
 ///
 /// The daemon also does this on `retention.interval`. Only output whose task,
 /// job, or service run has ended, whose events are settled, and that no
 /// waiting task, job, chain, or sleeping thread still needs is pruned. A
 /// pruned task keeps its row, events, and reports, and `task log` says when
 /// its output went. A pruned service run loses its row and log together, and
-/// each standing service keeps its newest 32 runs
+/// each standing service keeps its newest 32 runs.
+///
+/// T3 threads idle longer than `retention.t3.max_age` (7 days by default) are
+/// deleted through T3's own `thread.delete`, at most `retention.t3.batch_limit`
+/// per pass, so T3 purges their history. Pinned, snoozed, running, waiting, and
+/// recent threads, threads with background work, an undelivered subagent
+/// result, or an unconsumed merge-back, threads homebased still uses, and
+/// threads whose subagents or side chats are kept are never deleted. `gc` exits
+/// non-zero when T3's state is unreadable, or T3 is unreachable or older than
+/// 0.1.12 with threads to delete, but not on a machine without T3 Code
 #[derive(Debug, Args)]
 #[command(after_help = crate::cli::AFTER_HELP)]
 pub struct GcArgs {
@@ -46,7 +56,7 @@ pub async fn run(ctx: &Ctx, args: GcArgs) -> Result<ExitCode, AppError> {
         OutputMode::Human => print_human(&report),
     }
 
-    Ok(if report.failures.is_empty() {
+    Ok(if report.completed() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -125,6 +135,76 @@ fn print_human(report: &GcReport) {
             "could not remove {}: {}",
             failure.path.display(),
             failure.error
+        );
+    }
+
+    match &report.t3 {
+        Some(T3Report::Planned(pass)) => print_t3(report.dry_run, pass),
+        Some(T3Report::Skipped { reason }) => eprintln!("\ncould not read T3 threads: {reason}"),
+        Some(T3Report::Absent) => println!("\nT3 threads: none, T3 Code is not installed"),
+        Some(T3Report::Disabled) => {
+            println!("\nT3 threads: off (`[retention.t3] enabled = false`)")
+        }
+        None => {}
+    }
+}
+
+fn print_t3(dry_run: bool, pass: &T3Pass) {
+    let verb = if dry_run { "would delete" } else { "deleted" };
+    println!(
+        "\nT3 threads: {} live, {} idle past max_age, {verb} {}, {} left for later passes",
+        pass.threads,
+        pass.eligible,
+        pass.deleted.len(),
+        pass.deferred
+    );
+    if !pass.kept.is_empty() {
+        let kept: Vec<String> = pass
+            .kept
+            .iter()
+            .map(|(reason, count)| format!("{} {count}", reason.as_str()))
+            .collect();
+        println!("  kept: {}", kept.join(", "));
+    }
+    for deleted in pass.deleted.iter().take(LISTED) {
+        println!(
+            "  {:<10} idle since {}  {}",
+            match deleted.kind {
+                crate::retention::T3ThreadKind::TopLevel => "thread",
+                crate::retention::T3ThreadKind::Subagent => "subagent",
+                crate::retention::T3ThreadKind::SideChat => "side chat",
+                crate::retention::T3ThreadKind::Child => "child",
+            },
+            deleted.last_activity.format("%Y-%m-%d"),
+            deleted.title,
+        );
+    }
+    if pass.deleted.len() > LISTED {
+        println!(
+            "  ... and {} more (`--json` lists all)",
+            pass.deleted.len() - LISTED
+        );
+    }
+    let storage = pass.storage;
+    println!(
+        "  statev2.sqlite {}, {} free for T3 to reuse",
+        size(storage.bytes),
+        size(storage.free_bytes)
+    );
+    if !storage.incremental_vacuum {
+        println!(
+            "  auto_vacuum is off, so the file never shrinks on its own; run `t3 doctor --fix` \
+             once to compact it and turn on incremental vacuum (it pauses T3's background \
+             service, needs the desktop app closed, and can take an hour on a large file)"
+        );
+    }
+    if let Some(reason) = &pass.unavailable {
+        eprintln!("could not reach T3 to delete threads: {reason}");
+    }
+    for failure in &pass.failures {
+        eprintln!(
+            "could not delete T3 thread {}: {}",
+            failure.thread, failure.error
         );
     }
 }

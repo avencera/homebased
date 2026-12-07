@@ -11,10 +11,14 @@
 //! `homebased task log` says the output was pruned instead of reading an empty
 //! file. Pruning a service run deletes its row with its directory, except the
 //! newest runs of a standing service, which its backoff reads
+//!
+//! The same pass also deletes old, idle T3 Code threads through T3's own API
+//! under [`T3Rule`]; see [`t3`]
 
 mod disk;
 mod inventory;
 mod pass;
+mod t3;
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +34,9 @@ use uuid::Uuid;
 use crate::domain::ThreadId;
 
 pub use pass::{PassMode, run_pass};
+pub use t3::{
+    T3Deleted, T3Failure, T3KeepReason, T3Pass, T3Report, T3Rule, T3Storage, T3ThreadKind,
+};
 
 /// Age and size limits of one kind of output
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -79,6 +86,8 @@ pub struct RetentionConfig {
     /// CI slot clones under the checkout root, which a later CI job on the
     /// same slot reuses; age counts from the slot's last run
     pub ci: Limits,
+    /// T3 Code threads, which a pass soft-deletes through T3's own API
+    pub t3: T3Rule,
 }
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -126,6 +135,7 @@ impl Default for RetentionConfig {
                 max_age: 7 * DAY,
                 max_size: None,
             },
+            t3: T3Rule::default(),
         }
     }
 }
@@ -464,9 +474,20 @@ pub struct GcReport {
     pub failures: Vec<PruneFailure>,
     /// Size of the database file
     pub database: DatabaseReport,
+    /// What the pass did with T3 Code threads; `None` from a daemon older
+    /// than T3 retention
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3: Option<T3Report>,
 }
 
 impl GcReport {
+    /// Whether the pass removed everything it decided to and its T3 part
+    /// completed; `homebased gc` exits non-zero otherwise
+    #[must_use]
+    pub fn completed(&self) -> bool {
+        self.failures.is_empty() && self.t3.as_ref().is_none_or(T3Report::completed)
+    }
+
     /// Bytes pruned, or that would be under `--dry-run`
     #[must_use]
     pub fn freed(&self) -> u64 {

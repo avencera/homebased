@@ -713,6 +713,21 @@ struct RawRetention {
     services: RawRecordRule,
     #[serde(default)]
     ci: RawLimits,
+    #[serde(default)]
+    t3: RawT3Rule,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawT3Rule {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    max_age: Option<String>,
+    #[serde(default)]
+    keep_last: Option<u32>,
+    #[serde(default)]
+    batch_limit: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -764,6 +779,17 @@ impl RawRetention {
         self.services
             .apply("retention.services", &mut config.services)?;
         self.ci.apply("retention.ci", &mut config.ci)?;
+        // like services, an unset t3 max_age follows a raised min_age up
+        if self.t3.max_age.is_none() {
+            config.t3.max_age = config.t3.max_age.max(config.min_age);
+        }
+        self.t3.apply(&mut config.t3)?;
+        if config.t3.max_age < config.min_age {
+            return Err(format!(
+                "retention.t3.max_age must be at least retention.min_age ({})",
+                humantime::format_duration(config.min_age)
+            ));
+        }
         for (name, limits) in [
             ("tasks", config.tasks.limits),
             ("jobs", config.jobs.limits),
@@ -780,6 +806,30 @@ impl RawRetention {
             }
         }
         Ok(config)
+    }
+}
+
+impl RawT3Rule {
+    fn apply(self, rule: &mut crate::retention::T3Rule) -> Result<(), String> {
+        if let Some(enabled) = self.enabled {
+            rule.enabled = enabled;
+        }
+        if let Some(raw) = self.max_age {
+            rule.max_age = positive_duration("retention.t3.max_age", &raw)?;
+        }
+        if let Some(keep_last) = self.keep_last {
+            rule.keep_last = keep_last;
+        }
+        if let Some(batch_limit) = self.batch_limit {
+            if batch_limit == 0 {
+                return Err(
+                    "retention.t3.batch_limit must be more than 0; set enabled = false to stop deleting T3 threads"
+                        .into(),
+                );
+            }
+            rule.batch_limit = batch_limit;
+        }
+        Ok(())
     }
 }
 
@@ -1569,6 +1619,63 @@ mod tests {
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn t3_retention_defaults_to_seven_days_and_refuses_bad_values() {
+        use std::time::Duration;
+
+        let defaults = Config::parse("").unwrap().retention.t3;
+        assert_eq!(defaults, crate::retention::T3Rule::default());
+        assert!(defaults.enabled);
+        assert_eq!(defaults.max_age, Duration::from_secs(7 * 86_400));
+        assert_eq!(defaults.keep_last, 0);
+        assert_eq!(defaults.batch_limit, 100);
+
+        let set =
+            Config::parse("[retention.t3]\nmax_age = \"14d\"\nkeep_last = 2\nbatch_limit = 25\n")
+                .unwrap()
+                .retention
+                .t3;
+        assert_eq!(
+            set,
+            crate::retention::T3Rule {
+                enabled: true,
+                max_age: Duration::from_secs(14 * 86_400),
+                keep_last: 2,
+                batch_limit: 25,
+            }
+        );
+
+        let disabled = Config::parse("[retention.t3]\nenabled = false\n").unwrap();
+        assert!(!disabled.retention.t3.enabled);
+        // turning off timed passes leaves T3 retention to `homebased gc`
+        let manual = Config::parse("[retention]\nenabled = false\n").unwrap();
+        assert!(manual.retention.t3.enabled);
+
+        // an unset max_age follows a raised min_age up, as services does
+        // checkouts default to 7d, so a raised min_age must raise them too
+        let raised_ci = "[retention]\nmin_age = \"10d\"\n[retention.ci]\nmax_age = \"10d\"\n";
+        let raised = Config::parse(raised_ci).unwrap();
+        assert_eq!(
+            raised.retention.t3.max_age,
+            Duration::from_secs(10 * 86_400)
+        );
+
+        for text in [
+            "[retention.t3]\nmax_age = \"2d\"\n",
+            "[retention.t3]\nmax_age = \"0s\"\n",
+            "[retention.t3]\nmax_age = \"soon\"\n",
+            "[retention.t3]\nbatch_limit = 0\n",
+            "[retention.t3]\nkeep = 1\n",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
+        let below = Config::parse(&format!("{raised_ci}[retention.t3]\nmax_age = \"7d\"\n"));
+        assert!(
+            below.is_err_and(|error| error.to_string().contains("retention.t3.max_age")),
+            "a t3 max_age below min_age is refused for itself"
+        );
     }
 
     #[test]
