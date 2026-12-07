@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::disk::{self, Usage};
 use super::{Entry, EntryState, LiveReason, OutputKind, Owner, Sibling};
 use crate::error::AppError;
-use crate::home::RUNNER_LOCK_FILE;
+use crate::home::{MESSAGE_DELIVERY_LOCK, RUNNER_LOCK_FILE};
 use crate::store::{RecordFact, RetentionFacts, ServiceFact, ServiceState, Standing};
 
 /// Where a pass looks
@@ -20,6 +20,8 @@ pub(super) struct Roots {
     pub(super) jobs: PathBuf,
     /// `services/`
     pub(super) services: PathBuf,
+    /// `messages/`
+    pub(super) messages: PathBuf,
     /// CI slot clone root
     pub(super) checkouts: PathBuf,
 }
@@ -74,6 +76,12 @@ pub(super) fn entries(
             return Ok(entries);
         }
         entries.extend(clone_entry(facts, lane, path));
+    }
+    for (id, path) in disk::uuid_dirs(&roots.messages)? {
+        if stop() {
+            return Ok(entries);
+        }
+        entries.extend(message_entry(facts, id, path));
     }
 
     Ok(entries)
@@ -165,6 +173,40 @@ fn service_state(fact: &ServiceFact) -> EntryState {
             thread: fact.owner.map(|thread| Sibling { thread, ended }),
         },
     }
+}
+
+fn message_entry(facts: &RetentionFacts, id: Uuid, path: PathBuf) -> Option<Entry> {
+    let usage = disk::measure(&path).ok()?;
+    let state = if disk::lock_held(&path.join(MESSAGE_DELIVERY_LOCK)) {
+        EntryState::Live {
+            reason: LiveReason::Locked,
+        }
+    } else {
+        match facts.messages.get(&id).copied() {
+            Some(Standing::Live(reason)) => EntryState::Live { reason },
+            Some(Standing::Ended(at)) => EntryState::Ended {
+                at: at.max(usage.newest),
+                thread: None,
+            },
+            None => EntryState::Ended {
+                at: usage.newest,
+                thread: None,
+            },
+        }
+    };
+    let owner = if facts.messages.contains_key(&id) {
+        Owner::Message { id }
+    } else {
+        Owner::Unreferenced
+    };
+
+    Some(Entry {
+        kind: OutputKind::Message,
+        path,
+        owner,
+        bytes: usage.bytes,
+        state,
+    })
 }
 
 fn record_state(

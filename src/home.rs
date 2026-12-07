@@ -204,9 +204,15 @@ impl Home {
         }
     }
 
+    /// Directory holding one subdirectory per direct message delivery attempt
+    #[must_use]
+    pub fn messages_dir(&self) -> PathBuf {
+        self.root.join(MESSAGES_DIR)
+    }
+
     /// Create the directory for one direct message and return its queue evidence paths.
     pub fn prepare_message(&self, id: MessageId) -> Result<MessagePaths, AppError> {
-        let paths = MessagePaths::new(self.root.join(MESSAGES_DIR).join(id.to_string()));
+        let paths = MessagePaths::new(self.messages_dir().join(id.to_string()));
         fs::create_dir_all(&paths.dir)?;
         Ok(paths)
     }

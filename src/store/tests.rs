@@ -1394,3 +1394,116 @@ fn pruning_drops_only_receipts_settled_before_the_cutoff() {
     // the requester's record stays, since a repeated cancel returns it
     assert_eq!(ids("SELECT task_id FROM cancellation_requests"), ["old"]);
 }
+
+#[test]
+fn store_open_sets_pragmas_and_takes_no_write_lock_on_migrated_db() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite");
+
+    // fresh open creates the schema in incremental auto-vacuum WAL mode
+    let worker = Store::open(&path).unwrap();
+    let pragma_i64 = |store: &Store, name: &str| -> i64 {
+        store
+            .conn
+            .pragma_query_value(None, name, |row| row.get(0))
+            .unwrap()
+    };
+    let pragma_str = |store: &Store, name: &str| -> String {
+        store
+            .conn
+            .pragma_query_value(None, name, |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(pragma_str(&worker, "journal_mode").to_lowercase(), "wal");
+    assert_eq!(pragma_i64(&worker, "foreign_keys"), 1);
+    // FULL = 2
+    assert_eq!(pragma_i64(&worker, "synchronous"), 2);
+    // MEMORY = 2
+    assert_eq!(pragma_i64(&worker, "temp_store"), 2);
+    // INCREMENTAL = 2
+    assert_eq!(pragma_i64(&worker, "auto_vacuum"), 2);
+    assert!(worker.auto_vacuum_incremental().unwrap());
+    assert_eq!(pragma_i64(&worker, "cache_size"), -4 * 1024);
+
+    let daemon = Store::open_daemon(&path).unwrap();
+    assert_eq!(pragma_i64(&daemon, "cache_size"), -64 * 1024);
+    assert_eq!(pragma_i64(&daemon, "synchronous"), 2);
+    assert_eq!(pragma_i64(&daemon, "temp_store"), 2);
+
+    // hold an exclusive write lock on a separate connection; opening an already-migrated
+    // DB must succeed immediately without acquiring BEGIN IMMEDIATE
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let opened_under_lock =
+        Store::open_with_busy_timeout(&path, std::time::Duration::from_millis(20)).unwrap();
+    assert!(opened_under_lock.auto_vacuum_incremental().unwrap());
+    let daemon_under_lock = Store::open_daemon(&path).unwrap();
+    assert_eq!(pragma_i64(&daemon_under_lock, "cache_size"), -64 * 1024);
+    writer.execute_batch("COMMIT").unwrap();
+
+    // maintenance helpers work cleanly
+    let cp = worker.wal_checkpoint_passive().unwrap();
+    assert!(!cp.busy);
+    worker.optimize().unwrap();
+}
+
+#[test]
+fn auto_vacuum_incremental_upgrades_legacy_db_on_vacuum_and_reclaims_freed_pages() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("legacy.sqlite");
+
+    // build a legacy database with auto_vacuum = NONE (0) at the current schema
+    {
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "auto_vacuum", "NONE").unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        crate::store::schema::migrate(&tx).unwrap();
+        tx.commit().unwrap();
+        let mode: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 0);
+    }
+
+    let store = Store::open(&path).unwrap();
+    assert!(!store.auto_vacuum_incremental().unwrap());
+    // incremental_vacuum is a safe no-op while auto_vacuum is NONE
+    assert_eq!(store.incremental_vacuum(64).unwrap(), 0);
+
+    // vacuum() upgrades the legacy DB to auto_vacuum = INCREMENTAL
+    store.vacuum().unwrap();
+    assert!(store.auto_vacuum_incremental().unwrap());
+
+    // insert enough payload to allocate many pages, then delete it to create free pages
+    let big = "x".repeat(4096);
+    store
+        .immediate(|| {
+            let mut stmt = store.conn.prepare(
+                "INSERT INTO resource_operations
+                     (id, machine, kind, content_digest, result_json, created_at)
+                 VALUES (?1, 'm', 'cancel', 'd', ?2, '2026-01-01T00:00:00.000Z')",
+            )?;
+            for i in 0..80 {
+                stmt.execute(rusqlite::params![format!("op-{i}"), big])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (bytes_full, _) = store.database_usage().unwrap();
+    store
+        .conn
+        .execute("DELETE FROM resource_operations", [])
+        .unwrap();
+    let (bytes_before_inc, free_before) = store.database_usage().unwrap();
+    assert!(free_before > 0, "deleting rows should leave free pages");
+
+    let reclaimed = store.incremental_vacuum(1024).unwrap();
+    let (bytes_after_inc, free_after) = store.database_usage().unwrap();
+    assert!(reclaimed > 0, "incremental_vacuum must reclaim freed pages");
+    assert!(bytes_after_inc < bytes_before_inc);
+    assert!(bytes_after_inc < bytes_full);
+    assert!(free_after < free_before);
+}

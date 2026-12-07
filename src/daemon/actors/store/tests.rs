@@ -131,3 +131,73 @@ async fn another_connections_commit_wakes_subscribers() {
     store.stop(None);
     handle.await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn store_actor_runs_on_hb_store_thread_without_blocking_tokio_runtime() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (store, handle) = Actor::spawn(None, StoreActor, path.clone().into())
+        .await
+        .unwrap();
+
+    let worker_name = match store
+        .call(
+            |reply| StoreMsg::WorkerThreadName { reply },
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap()
+    {
+        ractor::rpc::CallResult::Success(name) => name,
+        other => panic!("unexpected call result: {other:?}"),
+    };
+    assert_eq!(worker_name.as_deref(), Some("hb-store"));
+
+    // hold a SQLite write lock from an external connection so a write StoreMsg
+    // blocks inside rusqlite's busy_timeout on hb-store
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let store_clone = store.clone();
+    let write_task = tokio::spawn(async move {
+        call(&store_clone, |reply| StoreMsg::ScheduleMessage {
+            request: reminder(),
+            now: Utc::now(),
+            reply,
+        })
+        .await
+    });
+
+    // on a current_thread Tokio runtime, this sleep and spawned task can only
+    // make progress if StoreActor is NOT blocking the Tokio thread
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let ping = tokio::spawn(async { 42_u32 }).await.unwrap();
+    assert_eq!(ping, 42);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "Tokio runtime stalled while SQLite waited on lock: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !write_task.is_finished(),
+        "write must still be waiting on external SQLite write lock"
+    );
+
+    // releasing the write lock lets hb-store commit immediately
+    writer.execute_batch("COMMIT").unwrap();
+    let saved = timeout(Duration::from_secs(2), write_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.request.body, "check");
+
+    // PRAGMA optimize also runs cleanly through the actor
+    call(&store, |reply| StoreMsg::Optimize { reply })
+        .await
+        .unwrap();
+
+    store.stop(None);
+    handle.await.unwrap();
+}

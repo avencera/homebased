@@ -125,7 +125,7 @@ async fn pass(state: &AppState, mode: PassMode) -> Result<GcReport, AppError> {
     let root = checkout_root(&state.home, &state.ci);
     let config = state.retention.config;
     let shutdown = state.shutdown.clone();
-    tokio::task::spawn_blocking(move || {
+    let report = tokio::task::spawn_blocking(move || {
         // the runtime waits for blocking work at exit, so a pass stops early
         let stop = || *shutdown.borrow();
         run_pass(&home, &root, &T3Env::from_env(), &config, mode, &stop)
@@ -133,7 +133,14 @@ async fn pass(state: &AppState, mode: PassMode) -> Result<GcReport, AppError> {
     .await
     .map_err(|error| AppError::Internal {
         message: format!("retention pass: {error}"),
-    })?
+    })??;
+    if mode == PassMode::Apply
+        && let Err(error) =
+            crate::daemon::actors::call(&state.store, |reply| StoreMsg::Optimize { reply }).await
+    {
+        warn!(%error, "daemon store PRAGMA optimize failed");
+    }
+    Ok(report)
 }
 
 /// A requested pass, then its vacuum, both inside the retention task so no
@@ -203,6 +210,13 @@ fn log_pass(report: &GcReport) {
             pruned,
             freed_bytes = report.freed(),
             "retention pruned finished output"
+        );
+    }
+    if report.database.history_pruned > 0 || report.database.reclaimed_bytes > 0 {
+        info!(
+            history_pruned = report.database.history_pruned,
+            reclaimed_bytes = report.database.reclaimed_bytes,
+            "retention pruned database history"
         );
     }
     for failure in &report.failures {

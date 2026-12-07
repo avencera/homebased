@@ -90,14 +90,37 @@ fn print_human(report: &GcReport) {
     }
 
     let database = report.database;
+    let history_note = if database.history_pruned > 0 {
+        let verb = if report.dry_run {
+            "would prune"
+        } else {
+            "pruned"
+        };
+        format!(", {verb} {} old history rows", database.history_pruned)
+    } else {
+        String::new()
+    };
+    let reclaimed_note = if database.reclaimed_bytes > 0 {
+        format!(
+            ", reclaimed {} via incremental vacuum",
+            size(database.reclaimed_bytes)
+        )
+    } else {
+        String::new()
+    };
     match database.vacuumed_bytes {
         Some(after) => println!(
-            "\ndatabase {} -> {} after vacuum",
+            "\ndatabase {} -> {} after vacuum{history_note}",
             size(database.bytes),
             size(after)
         ),
+        None if database.incremental_vacuum => println!(
+            "\ndatabase {}, {} free (incremental vacuum on){history_note}{reclaimed_note}",
+            size(database.bytes),
+            size(database.free_bytes)
+        ),
         None => println!(
-            "\ndatabase {}, {} free (`homebased gc --vacuum` returns it)",
+            "\ndatabase {}, {} free (`homebased gc --vacuum` compacts and enables incremental vacuum){history_note}",
             size(database.bytes),
             size(database.free_bytes)
         ),
@@ -215,6 +238,7 @@ const fn kind_label(kind: OutputKind) -> &'static str {
         OutputKind::Job => "jobs",
         OutputKind::Service => "services",
         OutputKind::Checkout => "ci",
+        OutputKind::Message => "messages",
     }
 }
 

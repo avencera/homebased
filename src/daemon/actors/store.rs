@@ -297,8 +297,15 @@ pub(crate) enum StoreMsg {
     Subscribe {
         reply: RpcReplyPort<Result<StoreChanges, AppError>>,
     },
-    /// Look for commits other connections made, such as a task worker's exit
+    /// Look for commits other connections made under simulated Tokio time
     CheckCommits,
+    /// Refresh SQLite query planner statistics on the long-lived daemon connection
+    Optimize {
+        reply: RpcReplyPort<Result<(), AppError>>,
+    },
+    /// Report the OS thread name running SQLite operations
+    #[cfg(test)]
+    WorkerThreadName { reply: RpcReplyPort<Option<String>> },
     /// When the next waiting scheduled message is due
     NextScheduledMessageDue {
         reply: RpcReplyPort<Result<Option<DateTime<Utc>>, AppError>>,
@@ -1187,8 +1194,30 @@ pub(crate) fn instant_at(at: DateTime<Utc>, now: DateTime<Utc>) -> Instant {
     Instant::now() + (at - now).to_std().unwrap_or(Duration::ZERO)
 }
 
-/// Store connection and who to wake when it changes
-pub(crate) struct StoreState {
+/// Execution backend of [`StoreActor`]
+pub(crate) enum StoreState {
+    /// Dedicated `hb-store` OS thread used by the daemon (`Clock::System`) so
+    /// synchronous SQLite work never blocks Tokio async worker threads
+    DedicatedThread {
+        tx: Option<std::sync::mpsc::Sender<StoreMsg>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    },
+    /// Inline execution used only under simulated `Clock::Tokio` so paused-time
+    /// deterministic simulations do not auto-advance timers across OS-thread hops
+    SimulatedInline(Box<StoreWorker>),
+}
+
+impl Drop for StoreState {
+    fn drop(&mut self) {
+        if let Self::DedicatedThread { tx, .. } = self {
+            // close the channel so the OS thread exits even if `post_stop` was skipped
+            tx.take();
+        }
+    }
+}
+
+/// Store connection and subscriber registry owned by [`StoreActor`]
+pub(crate) struct StoreWorker {
     store: Store,
     queue: Option<super::queue::QueueWake>,
     /// Loops waiting on [`StoreChanges`]; a dropped loop's entry goes at the next signal
@@ -1197,7 +1226,7 @@ pub(crate) struct StoreState {
     commits: CommitWatch,
 }
 
-impl StoreState {
+impl StoreWorker {
     /// Signal every subscriber and the queue when the message just handled
     /// changed a row or another connection committed since the last check
     ///
@@ -1230,16 +1259,66 @@ impl StoreState {
     }
 }
 
-impl std::ops::Deref for StoreState {
+impl std::ops::Deref for StoreWorker {
     type Target = Store;
     fn deref(&self) -> &Store {
         &self.store
     }
 }
 
-impl std::ops::DerefMut for StoreState {
+impl std::ops::DerefMut for StoreWorker {
     fn deref_mut(&mut self) -> &mut Store {
         &mut self.store
+    }
+}
+
+/// Entry point of the dedicated `hb-store` OS thread
+fn run_store_thread(
+    path: PathBuf,
+    clock: Clock,
+    rx: std::sync::mpsc::Receiver<StoreMsg>,
+    ready: tokio::sync::oneshot::Sender<Result<(), AppError>>,
+) {
+    let store = match Store::open_daemon(&path) {
+        Ok(store) => store.with_clock(clock),
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let commits = CommitWatch::new(&store);
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
+    let mut worker = StoreWorker {
+        store,
+        queue: None,
+        subscribers: Vec::new(),
+        commits,
+    };
+    let mut next_foreign_check = std::time::Instant::now() + FOREIGN_CHECK;
+    loop {
+        let wait = next_foreign_check.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok(message) => {
+                // the periodic tick reads `data_version`, which no commit can slip past;
+                // between ticks, checking the WAL finds most commits sooner
+                let now = std::time::Instant::now();
+                let look = if now >= next_foreign_check {
+                    next_foreign_check = now + FOREIGN_CHECK;
+                    Look::Version
+                } else {
+                    Look::WalChange
+                };
+                worker.handle(message, look);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let changes_before = worker.store.total_changes();
+                worker.publish(changes_before, Look::Version);
+                next_foreign_check = std::time::Instant::now() + FOREIGN_CHECK;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
@@ -1253,16 +1332,40 @@ impl Actor for StoreActor {
         myself: ActorRef<Self::Msg>,
         StoreArgs { path, clock }: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let store = Store::open(&path)?.with_clock(clock);
-        let commits = CommitWatch::new(&store);
-        // the interval ends with the actor, when its send fails
-        myself.send_interval(FOREIGN_CHECK, || StoreMsg::CheckCommits);
-        Ok(StoreState {
-            store,
-            queue: None,
-            subscribers: Vec::new(),
-            commits,
-        })
+        if matches!(clock, Clock::Tokio { .. }) {
+            let store = Store::open_daemon(&path)?.with_clock(clock);
+            let commits = CommitWatch::new(&store);
+            // under simulated Tokio time, drive foreign-commit checks from the paused clock
+            myself.send_interval(FOREIGN_CHECK, || StoreMsg::CheckCommits);
+            return Ok(StoreState::SimulatedInline(Box::new(StoreWorker {
+                store,
+                queue: None,
+                subscribers: Vec::new(),
+                commits,
+            })));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("hb-store".into())
+            .spawn(move || run_store_thread(path, clock, rx, ready_tx))?;
+        match ready_rx.await {
+            Ok(Ok(())) => Ok(StoreState::DedicatedThread {
+                tx: Some(tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+                Err(error.into())
+            }
+            Err(_) => {
+                let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+                Err(AppError::Internal {
+                    message: "store worker thread stopped during startup".into(),
+                }
+                .into())
+            }
+        }
     }
 
     async fn handle(
@@ -1271,13 +1374,48 @@ impl Actor for StoreActor {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        match state {
+            StoreState::DedicatedThread { tx, .. } => {
+                let Some(tx) = tx else {
+                    return Err(AppError::Internal {
+                        message: "store worker channel is closed".into(),
+                    }
+                    .into());
+                };
+                tx.send(message).map_err(|_| AppError::Internal {
+                    message: "store worker thread exited".into(),
+                })?;
+            }
+            StoreState::SimulatedInline(worker) => {
+                let look = match message {
+                    StoreMsg::CheckCommits => Look::Version,
+                    _ => Look::WalChange,
+                };
+                worker.handle(message, look);
+            }
+        }
+        Ok(())
+    }
+
+    async fn post_stop(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        if let StoreState::DedicatedThread { tx, thread } = state {
+            tx.take();
+            if let Some(thread) = thread.take() {
+                let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl StoreWorker {
+    fn handle(&mut self, message: StoreMsg, look: Look) {
+        let state = self;
         let changes_before = state.total_changes();
-        // the tick reads `data_version`, which no commit can slip past; after
-        // other messages, a look at the WAL finds most commits sooner
-        let look = match message {
-            StoreMsg::CheckCommits => Look::Version,
-            _ => Look::WalChange,
-        };
         match message {
             StoreMsg::QueueEvents { job, reply } => send_reply(reply, state.job_events(job)),
             StoreMsg::QueueInterface {
@@ -1418,6 +1556,11 @@ impl Actor for StoreActor {
                 send_reply(reply, Ok(StoreChanges { notify }));
             }
             StoreMsg::CheckCommits => {}
+            StoreMsg::Optimize { reply } => send_reply(reply, state.optimize()),
+            #[cfg(test)]
+            StoreMsg::WorkerThreadName { reply } => {
+                send_reply(reply, std::thread::current().name().map(str::to_owned));
+            }
             StoreMsg::NextScheduledMessageDue { reply } => {
                 send_reply(reply, state.next_scheduled_message_due());
             }
@@ -1996,7 +2139,6 @@ impl Actor for StoreActor {
             }
         }
         state.publish(changes_before, look);
-        Ok(())
     }
 }
 

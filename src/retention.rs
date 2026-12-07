@@ -73,6 +73,11 @@ pub struct RetentionConfig {
     /// least [`MIN_AGE_FLOOR`]
     #[serde(with = "humantime_serde")]
     pub min_age: Duration,
+    /// Terminal, settled, unreferenced database history older than this is
+    /// pruned in bounded batches; `None` (`"off"`) keeps terminal rows
+    /// indefinitely
+    #[serde(with = "humantime_serde")]
+    pub history_max_age: Option<Duration>,
     /// Task directories: `tasks/<id>`, which hold `output.log` and the
     /// `evidence` of task events
     pub tasks: RecordRule,
@@ -83,6 +88,9 @@ pub struct RetentionConfig {
     /// counts per owner thread, and a standing service always keeps its
     /// newest [`crate::service::standing::HISTORY`] runs
     pub services: RecordRule,
+    /// Direct-message delivery directories: `messages/<id>`, which hold
+    /// `queue.log` and `delivery.lock`
+    pub messages: Limits,
     /// CI slot clones under the checkout root, which a later CI job on the
     /// same slot reuses; age counts from the slot's last run
     pub ci: Limits,
@@ -110,6 +118,7 @@ impl Default for RetentionConfig {
         Self {
             interval: Some(Duration::from_secs(6 * 60 * 60)),
             min_age: MIN_AGE_FLOOR,
+            history_max_age: Some(90 * DAY),
             tasks: RecordRule {
                 limits: Limits {
                     max_age: 14 * DAY,
@@ -131,6 +140,10 @@ impl Default for RetentionConfig {
                 },
                 keep_last: 3,
             },
+            messages: Limits {
+                max_age: 14 * DAY,
+                max_size: None,
+            },
             ci: Limits {
                 max_age: 7 * DAY,
                 max_size: None,
@@ -146,6 +159,7 @@ impl RetentionConfig {
             OutputKind::Task => self.tasks.limits,
             OutputKind::Job => self.jobs.limits,
             OutputKind::Service => self.services.limits,
+            OutputKind::Message => self.messages,
             OutputKind::Checkout => self.ci,
         }
     }
@@ -155,8 +169,8 @@ impl RetentionConfig {
             OutputKind::Task => self.tasks.keep_last,
             OutputKind::Job => self.jobs.keep_last,
             OutputKind::Service => self.services.keep_last,
-            // a clone belongs to a slot, not a thread
-            OutputKind::Checkout => 0,
+            // clones and direct messages are not kept per thread
+            OutputKind::Checkout | OutputKind::Message => 0,
         }
     }
 }
@@ -173,11 +187,19 @@ pub enum OutputKind {
     Service,
     /// `<checkout root>/<remote>/<slot>`
     Checkout,
+    /// `messages/<id>`
+    Message,
 }
 
 impl OutputKind {
     /// Every kind, in report order
-    pub const ALL: [Self; 4] = [Self::Task, Self::Job, Self::Service, Self::Checkout];
+    pub const ALL: [Self; 5] = [
+        Self::Task,
+        Self::Job,
+        Self::Service,
+        Self::Checkout,
+        Self::Message,
+    ];
 
     /// Storage and wire name
     #[must_use]
@@ -187,6 +209,7 @@ impl OutputKind {
             Self::Job => "job",
             Self::Service => "service",
             Self::Checkout => "checkout",
+            Self::Message => "message",
         }
     }
 }
@@ -210,6 +233,11 @@ pub enum Owner {
     /// directory may be missing, such as for a run whose worker never started
     Service {
         /// Service id
+        id: Uuid,
+    },
+    /// A direct-message delivery directory under `messages/<id>`
+    Message {
+        /// Message id
         id: Uuid,
     },
     /// A directory no record on this machine names, such as one left by a
@@ -549,4 +577,13 @@ pub struct DatabaseReport {
     pub free_bytes: u64,
     /// Size after `--vacuum`, when it ran
     pub vacuumed_bytes: Option<u64>,
+    /// Historical terminal rows pruned (or eligible in `--dry-run`)
+    #[serde(default)]
+    pub history_pruned: usize,
+    /// Whether `auto_vacuum = INCREMENTAL` is active on the database file
+    #[serde(default)]
+    pub incremental_vacuum: bool,
+    /// Bytes returned to the filesystem by incremental vacuum during this pass
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
 }

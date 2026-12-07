@@ -13,9 +13,12 @@ use super::{
     DatabaseReport, Entry, EntryState, GcReport, KeepReason, KindReport, OutputKind, Owner,
     PruneFailure, PruneReason, PrunedEntry, RetentionConfig, Verdict, plan,
 };
+use crate::daemon::compaction_log::{
+    MAX_LOG_BYTES, rotate_compaction_log, rotate_if_oversized, rotated_path,
+};
 use crate::error::AppError;
-use crate::home::{Home, RUNNER_LOCK_FILE};
-use crate::store::{Store, Tombstone};
+use crate::home::{Home, MESSAGE_DELIVERY_LOCK, RUNNER_LOCK_FILE};
+use crate::store::{HistoryPruneReport, Store, Tombstone};
 use crate::t3::T3Env;
 
 /// Whether a pass removes what it plans to prune
@@ -33,6 +36,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Tombstones saved per transaction before their directories are removed
 const TOMBSTONE_BATCH: usize = 256;
+
+/// Maximum free pages returned to the filesystem by `PRAGMA incremental_vacuum`
+/// in one retention pass (1024 × 4 KiB = 4 MiB per pass)
+const INCREMENTAL_VACUUM_PAGES: u32 = 1024;
 
 /// Run one pass over `home` with its own database connection, then over the
 /// T3 Code install of `t3`
@@ -70,6 +77,7 @@ pub fn run_pass(
         tasks: home.tasks_dir(),
         jobs: home.jobs_dir(),
         services: home.services_dir(),
+        messages: home.messages_dir(),
         checkouts: checkout_root.to_path_buf(),
     };
     let entries = inventory::entries(&roots, &facts, stop)?;
@@ -84,11 +92,34 @@ pub fn run_pass(
         PassMode::Apply => apply(&store, started_at, &decided, &trash, &mut failures, stop)?,
     };
 
+    if mode == PassMode::Apply && !stop() {
+        maintain_logs(home, config, started_at, &mut failures);
+    }
+
+    let history = if let Some(max_age) = config.history_max_age
+        && !stop()
+    {
+        let age = chrono::Duration::from_std(max_age).map_err(|error| AppError::Internal {
+            message: format!("history_max_age out of range: {error}"),
+        })?;
+        store.prune_history(started_at - age, started_at, mode == PassMode::DryRun, stop)?
+    } else {
+        HistoryPruneReport::default()
+    };
+
+    let mut reclaimed_bytes = 0;
+    if mode == PassMode::Apply && !stop() {
+        reclaimed_bytes = store.incremental_vacuum(INCREMENTAL_VACUUM_PAGES)?;
+        let _ = store.wal_checkpoint_passive()?;
+        store.optimize()?;
+    }
+
     // T3 threads come after homebased's own output, and a T3 problem only
     // marks its own part of the report
     let t3 = super::t3::run(t3, &store, checkout_root, &config.t3, mode, stop);
 
     let (bytes, free_bytes) = store.database_usage()?;
+    let incremental_vacuum = store.auto_vacuum_incremental()?;
     let mut report = report(
         mode,
         started_at,
@@ -99,6 +130,9 @@ pub fn run_pass(
             bytes,
             free_bytes,
             vacuumed_bytes: None,
+            history_pruned: history.total,
+            incremental_vacuum,
+            reclaimed_bytes,
         },
     );
     report.t3 = Some(t3);
@@ -244,7 +278,10 @@ fn restore_retired(
 const fn entry_id(entry: &Entry) -> Option<Uuid> {
     match entry.owner {
         Owner::Record { id } | Owner::Delivery { id } => Some(id),
-        Owner::Service { .. } | Owner::Unreferenced | Owner::Slot { .. } => None,
+        Owner::Service { .. }
+        | Owner::Message { .. }
+        | Owner::Unreferenced
+        | Owner::Slot { .. } => None,
     }
 }
 
@@ -265,9 +302,21 @@ fn tombstone(entry: &Entry, verdict: Verdict) -> Option<Tombstone> {
     })
 }
 
-/// Remove one task, job, or unreferenced directory, or a slot clone; returns
-/// `false` for a slot clone a run took meanwhile
+/// Remove one task, job, message, or unreferenced directory, or a slot clone;
+/// returns `false` when a concurrent owner reclaimed the entry before removal
 fn remove(store: &Store, entry: &Entry, trash: &Path) -> Result<bool, AppError> {
+    if entry.kind == OutputKind::Message {
+        if disk::lock_held(&entry.path.join(MESSAGE_DELIVERY_LOCK)) {
+            return Ok(false);
+        }
+        if let Owner::Message { id } = entry.owner
+            && store.message_active(id)?
+        {
+            return Ok(false);
+        }
+        disk::remove(&entry.path)?;
+        return Ok(true);
+    }
     let Owner::Slot { lane } = &entry.owner else {
         disk::remove(&entry.path)?;
         return Ok(true);
@@ -282,6 +331,57 @@ fn remove(store: &Store, entry: &Entry, trash: &Path) -> Result<bool, AppError> 
     }
     disk::remove(&moved)?;
     Ok(true)
+}
+
+/// Rotate oversized append-only logs (`compactions.jsonl`, `callback-fallback.log`)
+/// and remove rotated `.1` backups older than `history_max_age`
+fn maintain_logs(
+    home: &Home,
+    config: &RetentionConfig,
+    now: chrono::DateTime<Utc>,
+    failures: &mut Vec<PruneFailure>,
+) {
+    let compaction = home.compaction_log_path();
+    if let Err(error) = rotate_compaction_log(&compaction, MAX_LOG_BYTES) {
+        failures.push(PruneFailure {
+            path: compaction.clone(),
+            error: error.to_string(),
+        });
+    }
+    let fallback = home.fallback_log_path();
+    if let Err(error) = rotate_if_oversized(&fallback, MAX_LOG_BYTES) {
+        failures.push(PruneFailure {
+            path: fallback.clone(),
+            error: error.to_string(),
+        });
+    }
+
+    let Some(max_age) = config.history_max_age else {
+        return;
+    };
+    for active in [&compaction, &fallback] {
+        let backup = rotated_path(active);
+        let Ok(meta) = std::fs::symlink_metadata(&backup) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified: chrono::DateTime<Utc> = meta
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            .into();
+        let age = (now - modified).to_std().unwrap_or_default();
+        if age >= max_age
+            && let Err(error) = std::fs::remove_file(&backup)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(PruneFailure {
+                path: backup,
+                error: error.to_string(),
+            });
+        }
+    }
 }
 
 /// `<remote>--<lane>--<nanoseconds>`, so neither two clones nor one clone

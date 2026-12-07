@@ -192,7 +192,8 @@ fn write_dated(path: &Path, bytes: usize, at: DateTime<Utc>) {
     let mut dir = path.parent();
     while let Some(current) = dir {
         if current.file_name().is_some_and(|name| {
-            ["tasks", "jobs", "services", "checkouts"].contains(&name.to_string_lossy().as_ref())
+            ["tasks", "jobs", "services", "messages", "checkouts"]
+                .contains(&name.to_string_lossy().as_ref())
         }) {
             break;
         }
@@ -936,4 +937,473 @@ fn an_unreadable_service_trash_stops_only_service_runs() {
     assert_eq!(service_rows(&fixture), BTreeSet::from([run]));
     assert!(fixture.service_dir(run).join("output.log").exists());
     assert!(!report.failures.is_empty());
+}
+
+/// Build a canonical UUIDv7 whose embedded timestamp equals `at`
+fn uuidv7_at(at: DateTime<Utc>, salt: u16) -> Uuid {
+    let millis = u64::try_from(at.timestamp_millis()).unwrap();
+    let raw = (u128::from(millis) << 80)
+        | (0x7_u128 << 76)
+        | (u128::from(salt) << 64)
+        | (0x8_u128 << 60)
+        | u128::from(salt).wrapping_add(1);
+    Uuid::from_u128(raw)
+}
+
+#[test]
+fn history_pruning_deletes_old_terminal_rows_and_preserves_live_referenced_and_recent_rows() {
+    let fixture = Fixture::new();
+    fixture
+        .conn
+        .pragma_update(None, "foreign_keys", "ON")
+        .unwrap();
+    let old = days_ago(120);
+    let recent = days_ago(10);
+    let old_s = stamp(old);
+    let recent_s = stamp(recent);
+    let thread = Uuid::now_v7();
+    let machine = Uuid::now_v7();
+
+    // 1. Old terminal task with full dependent rows across all task tables
+    let old_task = fixture.ended_task(thread, old);
+    fixture
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO reports (task_id, seq, outcome, summary, reported_at)
+                 VALUES ('{old_task}', 1, 'succeeded', 'done', '{old_s}');
+             INSERT INTO task_containers (task_id, container_id, started_at, adoptions)
+                 VALUES ('{old_task}', NULL, '{old_s}', 0);
+             INSERT INTO task_usage (task_id, complete, turns, models_json, recorded_at)
+                 VALUES ('{old_task}', 1, 2, '[]', '{old_s}');
+             INSERT INTO executor_identities (task_id, origin_machine, identity_json)
+                 VALUES ('{old_task}', '{machine}', '{{}}');
+             INSERT INTO executor_outbox (task_id, seq, event_json, state, acknowledged_at)
+                 VALUES ('{old_task}', 1, '{{}}', 'acknowledged', '{old_s}');
+             INSERT INTO executor_event_cursors (task_id, last_seq) VALUES ('{old_task}', 1);
+             INSERT INTO executor_event_routes (task_id, state, reason)
+                 VALUES ('{old_task}', 'orphaned', 'gone');
+             INSERT INTO executor_event_receipts
+                 (task_id, seq, event_digest, result_json, terminal_callback, acknowledged_at)
+                 VALUES ('{old_task}', 2, 'd', '\"acknowledged\"', 1, '{old_s}');
+             INSERT INTO origin_inbox (task_id, seq, event_json, delivery_json, settled_at)
+                 VALUES ('{old_task}', 1, '{{}}', '{{\"type\":\"delivered\"}}', '{old_s}');
+             INSERT INTO origin_event_receipts
+                 (task_id, seq, event_digest, delivery_json, terminal_callback, settled_at)
+                 VALUES ('{old_task}', 2, 'd', '{{\"type\":\"delivered\"}}', 1, '{old_s}');
+             INSERT INTO origin_routes (request_id, task_id, route_json, outcome)
+                 VALUES ('{}', '{old_task}', '{{\"last_updated_at\":\"{old_s}\"}}', 'succeeded');
+             INSERT INTO cancellation_requests (task_id, request_json)
+                 VALUES ('{old_task}', '{{\"delivery\":{{\"state\":\"delivered\"}}}}');
+             INSERT INTO executor_cancellations (cancellation_id, task_id, receipt_json, settled_at)
+                 VALUES ('{}', '{old_task}', '{{\"state\":{{\"state\":\"applied\"}}}}', '{old_s}');
+             INSERT INTO pruned_outputs (kind, id, pruned_at, bytes, reason)
+                 VALUES ('task', '{old_task}', '{old_s}', 100, 'age');",
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        ))
+        .unwrap();
+
+    // 2. Old failed resource_job referencing a run task via failed_run FK + full job child tables
+    let resource_id = Uuid::now_v7();
+    let old_job = Uuid::now_v7();
+    let old_job_run = fixture.ended_task(thread, old);
+    let old_op = Uuid::now_v7();
+    fixture
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO resources (id, machine, name, origin, created_at)
+                 VALUES ('{resource_id}', '{machine}', 'gpu0', 'manual', '{old_s}');
+             INSERT INTO resource_jobs (id, machine, origin_machine, thread_id, spec_json,
+                 spec_digest, env_path, env_home, priority, state, failed_run, step,
+                 last_run_number, event_seq, acknowledged_seq, created_at, updated_at)
+                 VALUES ('{old_job}', '{machine}', '{machine}', '{thread}', '{{}}', 'd',
+                     '/bin', '/tmp', 1, 'failed', '{old_job_run}', 0, 1, 1, 1, '{old_s}', '{old_s}');
+             UPDATE tasks SET resource_job_id = '{old_job}', run_number = 1, step_index = 0
+                 WHERE id = '{old_job_run}';
+             INSERT INTO resource_job_events (job_id, seq, event_json, created_at)
+                 VALUES ('{old_job}', 1, '{{}}', '{old_s}');
+             INSERT INTO resource_blocked_notices (machine, job_id, blocked_since, ended_at)
+                 VALUES ('{machine}', '{old_job}', '{old_s}', '{old_s}');
+             INSERT INTO resource_gpu_idle_attempts
+                 (task_id, job_id, started_at, episode, idle_buckets, busy_buckets,
+                  unknown_buckets, alerts, watch_json, updated_at)
+                 VALUES ('{old_job_run}', '{old_job}', '{old_s}', 1, 0, 1, 0, 0, '{{}}', '{old_s}');
+             INSERT INTO resource_gpu_idle_controls (job_id, action, reason, created_at)
+                 VALUES ('{old_job}', 'off', 'test', '{old_s}');
+             INSERT INTO resource_run_history (task_id, resource_id)
+                 VALUES ('{old_job_run}', '{resource_id}');
+             INSERT INTO lease_idle_trips (task_id, job_id, trip_json, created_at)
+                 VALUES ('{old_job_run}', '{old_job}', '{{}}', '{old_s}');
+             INSERT INTO ci_run_timeouts (task_id, job_id, limit_secs, ran_secs, requested_at)
+                 VALUES ('{old_job_run}', '{old_job}', 60, 60, '{old_s}');
+             INSERT INTO ci_job_timings
+                 (job_id, machine, class, submitted_at, accepted_at, started_at, ended_at, outcome)
+                 VALUES ('{old_job}', '{machine}', 'rust', '{old_s}', '{old_s}', '{old_s}', '{old_s}', 'failed');
+             INSERT INTO resource_operations
+                 (id, machine, kind, content_digest, result_json, created_at)
+                 VALUES ('{old_op}', '{machine}', 'cancel', 'd', '{{}}', '{old_s}');"
+        ))
+        .unwrap();
+
+    // 3. Old closed task_chain + chain_runs
+    let old_chain_run = fixture.ended_task(thread, old);
+    fixture
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO task_chains (id, state_json, updated_at)
+                 VALUES ('{old_chain_run}', '{{\"state\":\"ended\",\"outcome\":\"succeeded\"}}', '{old_s}');
+             INSERT INTO chain_runs (task_id, chain_id, run_number)
+                 VALUES ('{old_chain_run}', '{old_chain_run}', 1);"
+        ))
+        .unwrap();
+
+    // 4. Old ended thread_watch + settled event, and live thread_watch
+    let old_watch = Uuid::now_v7();
+    let live_watch = Uuid::now_v7();
+    let unsettled_watch = Uuid::now_v7();
+    fixture
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO thread_watches
+                 (id, caller_thread, watch_key, watch_json, armed, event_seq, created_at, ended_at, end_reason)
+                 VALUES ('{old_watch}', '{thread}', 'k1', '{{}}', 0, 1, '{old_s}', '{old_s}', 'once'),
+                        ('{live_watch}', '{thread}', 'k2', '{{}}', 1, 0, '{old_s}', NULL, NULL),
+                        ('{unsettled_watch}', '{thread}', 'k3', '{{}}', 0, 1, '{old_s}', '{old_s}', 'once');
+             INSERT INTO thread_watch_events (watch_id, seq, event_json, created_at, settled_at, delivery)
+                 VALUES ('{old_watch}', 1, '{{}}', '{old_s}', '{old_s}', 'delivered'),
+                        ('{unsettled_watch}', 1, '{{}}', '{old_s}', NULL, NULL);"
+        ))
+        .unwrap();
+
+    // 5. Old reported thread_lineage + settled thread_report, plus open thread_lineage
+    //    whose report_message_id receipt must stay protected
+    let old_link = Uuid::now_v7();
+    let old_link_msg = uuidv7_at(old, 1);
+    let open_link = Uuid::now_v7();
+    let open_link_msg = uuidv7_at(old, 2);
+    let young_link = Uuid::now_v7();
+    let young_link_msg = uuidv7_at(old, 3);
+    fixture
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO thread_lineage
+                 (id, parent_machine, parent_thread, child_machine, child_thread, report_message_id, created_at, closed_at)
+                 VALUES ('{old_link}', '{machine}', 'p1', '{machine}', 'c1', '{old_link_msg}', '{old_s}', '{old_s}'),
+                        ('{open_link}', '{machine}', 'p2', '{machine}', 'c2', '{open_link_msg}', '{old_s}', NULL),
+                        ('{young_link}', '{machine}', 'p3', '{machine}', 'c3', '{young_link_msg}', '{recent_s}', '{recent_s}');
+             INSERT INTO thread_reports
+                 (link_id, seq, body, source_session, run_id, stage, created_at, sent_at, settled_at)
+                 VALUES ('{old_link}', 0, 'done', '{thread}', 'run-1', 'settled', '{old_s}', '{old_s}', '{old_s}');"
+        ))
+        .unwrap();
+
+    // 6. Old settled messages + scheduled_messages, plus live/protected ones
+    let old_msg = uuidv7_at(old, 10);
+    let old_unreceipted_msg = uuidv7_at(old, 11);
+    let old_outbound_msg = uuidv7_at(old, 12);
+    let live_sched_msg = uuidv7_at(old, 13);
+    let old_sched_msg = uuidv7_at(old, 14);
+    let recent_msg = uuidv7_at(recent, 15);
+    fixture
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO message_attempts (message_id, attempt_json)
+                 VALUES ('{old_msg}', '{{}}'),
+                        ('{old_unreceipted_msg}', '{{}}'),
+                        ('{old_link_msg}', '{{}}'),
+                        ('{young_link_msg}', '{{}}'),
+                        ('{live_sched_msg}', '{{}}'),
+                        ('{recent_msg}', '{{}}');
+             INSERT INTO message_receipts (message_id, receipt_json)
+                 VALUES ('{old_msg}', '{{\"delivered_at\":\"{old_s}\"}}'),
+                        ('{old_link_msg}', '{{\"delivered_at\":\"{old_s}\"}}'),
+                        ('{young_link_msg}', '{{\"delivered_at\":\"{old_s}\"}}'),
+                        ('{recent_msg}', '{{\"delivered_at\":\"{recent_s}\"}}');
+             INSERT INTO outbound_message_bindings (message_id, binding_json)
+                 VALUES ('{old_outbound_msg}', '{{}}'),
+                        ('{live_sched_msg}', '{{}}'),
+                        ('{recent_msg}', '{{}}');
+             INSERT INTO scheduled_messages (message_id, state, due_at, deliver_at, record_json)
+                 VALUES ('{old_sched_msg}', 'delivered', NULL, '{old_s}',
+                            '{{\"state\":{{\"state\":\"delivered\",\"delivered_at\":\"{old_s}\"}}}}'),
+                        ('{live_sched_msg}', 'waiting', '{recent_s}', '{recent_s}',
+                            '{{\"state\":{{\"state\":\"waiting\"}}}}');"
+        ))
+        .unwrap();
+
+    // 7. Protected old rows: running task, task with pending outbox, task depended on by open route,
+    //    active resource_job, recent terminal task
+    let running_task = fixture.task(thread, "running", old, Path::new("/tmp"));
+    let pending_outbox_task = fixture.ended_task(thread, old);
+    fixture
+        .conn
+        .execute(
+            "INSERT INTO executor_outbox (task_id, seq, event_json, state)
+             VALUES (?1, 1, '{}', 'pending')",
+            [pending_outbox_task.to_string()],
+        )
+        .unwrap();
+    let depended_task = fixture.ended_task(thread, old);
+    let open_dependent = Uuid::now_v7();
+    fixture
+        .conn
+        .execute(
+            "INSERT INTO origin_routes (request_id, task_id, route_json, after_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                Uuid::now_v7().to_string(),
+                open_dependent.to_string(),
+                format!("{{\"submission\":{{\"type\":\"held\",\"phase\":{{\"type\":\"waiting\"}}}},\"last_updated_at\":\"{old_s}\"}}"),
+                format!("[\"{depended_task}\"]"),
+            ],
+        )
+        .unwrap();
+    let recent_task = fixture.ended_task(thread, recent);
+    let active_job = Uuid::now_v7();
+    fixture
+        .conn
+        .execute(
+            "INSERT INTO resource_jobs (id, machine, origin_machine, thread_id, spec_json,
+                 spec_digest, env_path, env_home, priority, position, state, resume, step,
+                 last_run_number, event_seq, acknowledged_seq, created_at, updated_at)
+             VALUES (?1, ?2, ?2, ?3, '{}', 'd', '/bin', '/tmp', 1, 1, 'queued', 0, 0, 0, 0, 0, ?4, ?4)",
+            params![active_job.to_string(), machine.to_string(), thread.to_string(), old_s],
+        )
+        .unwrap();
+
+    // Helper to check row presence
+    let exists = |table: &str, col: &str, id: Uuid| -> bool {
+        fixture
+            .conn
+            .query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {col} = ?1)"),
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    // history_max_age = None ("off") deletes no history rows
+    let off_config = RetentionConfig {
+        history_max_age: None,
+        ..Default::default()
+    };
+    let off_report = fixture.pass(&off_config, PassMode::Apply);
+    assert_eq!(off_report.database.history_pruned, 0);
+    assert!(exists("tasks", "id", old_task));
+    assert!(exists("resource_jobs", "id", old_job));
+
+    // DryRun counts eligible rows without deleting anything
+    let config = RetentionConfig::default();
+    let dry = fixture.pass(&config, PassMode::DryRun);
+    assert!(dry.database.history_pruned > 0);
+    assert!(exists("tasks", "id", old_task));
+    assert!(exists("resource_jobs", "id", old_job));
+    assert!(exists("thread_watches", "id", old_watch));
+    assert!(exists("thread_lineage", "id", old_link));
+    assert!(exists("message_receipts", "message_id", old_msg));
+
+    // Apply prunes all old terminal rows cleanly and keeps all live/referenced/recent rows
+    let applied = fixture.pass(&config, PassMode::Apply);
+    assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+    assert!(applied.database.history_pruned > 0);
+    assert!(applied.database.incremental_vacuum);
+
+    // Old terminal rows and dependents are gone
+    assert!(!exists("tasks", "id", old_task));
+    assert!(!exists("reports", "task_id", old_task));
+    assert!(!exists("task_containers", "task_id", old_task));
+    assert!(!exists("task_usage", "task_id", old_task));
+    assert!(!exists("origin_routes", "task_id", old_task));
+    assert!(!exists("executor_identities", "task_id", old_task));
+    assert!(!exists("executor_outbox", "task_id", old_task));
+    assert!(!exists("executor_event_cursors", "task_id", old_task));
+    assert!(!exists("executor_event_routes", "task_id", old_task));
+    assert!(!exists("executor_event_receipts", "task_id", old_task));
+    assert!(!exists("origin_inbox", "task_id", old_task));
+    assert!(!exists("origin_event_receipts", "task_id", old_task));
+    assert!(!exists("cancellation_requests", "task_id", old_task));
+    assert!(!exists("executor_cancellations", "task_id", old_task));
+
+    assert!(!exists("resource_jobs", "id", old_job));
+    assert!(!exists("resource_job_events", "job_id", old_job));
+    assert!(!exists("resource_blocked_notices", "job_id", old_job));
+    assert!(!exists("resource_gpu_idle_attempts", "job_id", old_job));
+    assert!(!exists("resource_gpu_idle_controls", "job_id", old_job));
+    assert!(!exists("lease_idle_trips", "job_id", old_job));
+    assert!(!exists("ci_run_timeouts", "job_id", old_job));
+    assert!(!exists("ci_job_timings", "job_id", old_job));
+    assert!(!exists("resource_operations", "id", old_op));
+    assert!(!exists("tasks", "id", old_job_run));
+    assert!(!exists("resource_run_history", "task_id", old_job_run));
+
+    assert!(!exists("task_chains", "id", old_chain_run));
+    assert!(!exists("chain_runs", "task_id", old_chain_run));
+    assert!(!exists("tasks", "id", old_chain_run));
+
+    assert!(!exists("thread_watches", "id", old_watch));
+    assert!(!exists("thread_watch_events", "watch_id", old_watch));
+    assert!(!exists("thread_lineage", "id", old_link));
+    assert!(!exists("thread_reports", "link_id", old_link));
+
+    assert!(!exists("scheduled_messages", "message_id", old_sched_msg));
+    assert!(!exists("message_receipts", "message_id", old_msg));
+    assert!(!exists("message_attempts", "message_id", old_msg));
+    assert!(!exists("message_receipts", "message_id", old_link_msg));
+    assert!(!exists(
+        "message_attempts",
+        "message_id",
+        old_unreceipted_msg
+    ));
+    assert!(!exists(
+        "outbound_message_bindings",
+        "message_id",
+        old_outbound_msg
+    ));
+
+    // Active, unsettled, referenced, and recent rows are strictly preserved
+    assert!(exists("tasks", "id", running_task));
+    assert!(exists("tasks", "id", pending_outbox_task));
+    assert!(exists("tasks", "id", depended_task));
+    assert!(exists("tasks", "id", recent_task));
+    assert!(exists("resource_jobs", "id", active_job));
+    assert!(exists("thread_watches", "id", live_watch));
+    assert!(exists("thread_watches", "id", unsettled_watch));
+    assert!(exists("thread_lineage", "id", open_link));
+    assert!(exists("thread_lineage", "id", young_link));
+    // young_link still references young_link_msg, so its old receipt must remain intact
+    assert!(exists("message_receipts", "message_id", young_link_msg));
+    assert!(exists("scheduled_messages", "message_id", live_sched_msg));
+    assert!(exists("message_attempts", "message_id", live_sched_msg));
+    assert!(exists(
+        "outbound_message_bindings",
+        "message_id",
+        live_sched_msg
+    ));
+    assert!(exists("message_receipts", "message_id", recent_msg));
+    assert!(exists(
+        "outbound_message_bindings",
+        "message_id",
+        recent_msg
+    ));
+
+    // Zero foreign-key integrity violations
+    let fk_violations: usize = fixture
+        .conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |_| Ok(()))
+        .unwrap()
+        .count();
+    assert_eq!(fk_violations, 0);
+}
+
+#[test]
+fn messages_dirs_and_append_only_logs_are_pruned_and_rotated_safely() {
+    let fixture = Fixture::new();
+    let old = days_ago(20);
+    let very_old = days_ago(120);
+    let recent = days_ago(5);
+    let old_s = stamp(old);
+    let recent_s = stamp(recent);
+
+    let msg_dir = |id: Uuid| fixture.home.messages_dir().join(id.to_string());
+
+    // 1. Old settled message directory -> pruned
+    let settled_old = Uuid::now_v7();
+    fixture
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO message_attempts (message_id, attempt_json) VALUES ('{settled_old}', '{{}}');
+             INSERT INTO message_receipts (message_id, receipt_json)
+                 VALUES ('{settled_old}', '{{\"delivered_at\":\"{old_s}\"}}');"
+        ))
+        .unwrap();
+    write_dated(&msg_dir(settled_old).join("queue.log"), 4096, old);
+
+    // 2. Old unreferenced message directory -> pruned
+    let unreferenced_old = Uuid::now_v7();
+    write_dated(&msg_dir(unreferenced_old).join("queue.log"), 4096, old);
+
+    // 3. Old message directory with held delivery.lock -> kept live
+    let locked_msg = Uuid::now_v7();
+    let lock_path = msg_dir(locked_msg).join("delivery.lock");
+    write_dated(&lock_path, 0, old);
+    let lock = nix::fcntl::Flock::lock(
+        File::open(&lock_path).unwrap(),
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+
+    // 4. Old message directory for an active waiting scheduled message -> kept live
+    let waiting_msg = Uuid::now_v7();
+    fixture
+        .conn
+        .execute(
+            "INSERT INTO scheduled_messages (message_id, state, due_at, deliver_at, record_json)
+             VALUES (?1, 'waiting', ?2, ?2, '{}')",
+            params![waiting_msg.to_string(), recent_s],
+        )
+        .unwrap();
+    write_dated(&msg_dir(waiting_msg).join("queue.log"), 4096, old);
+
+    // 5. Young message directory -> kept young
+    let young_msg = Uuid::now_v7();
+    write_dated(&msg_dir(young_msg).join("queue.log"), 4096, recent);
+
+    // 6. Oversized callback-fallback.log and compactions.jsonl (>= 10 MiB)
+    let fallback = fixture.home.fallback_log_path();
+    let compaction = fixture.home.compaction_log_path();
+    {
+        let f = File::create(&fallback).unwrap();
+        f.set_len(10 * 1024 * 1024 + 64).unwrap();
+        let c = File::create(&compaction).unwrap();
+        c.set_len(10 * 1024 * 1024 + 64).unwrap();
+    }
+
+    let config = RetentionConfig::default();
+
+    // DryRun removes no message dirs and rotates no logs
+    let dry = fixture.pass(&config, PassMode::DryRun);
+    let dry_msg = dry
+        .kinds
+        .iter()
+        .find(|k| k.kind == OutputKind::Message)
+        .unwrap();
+    assert_eq!(dry_msg.pruned, 2);
+    assert_eq!(dry_msg.kept_live, 2);
+    assert_eq!(dry_msg.kept_young, 1);
+    assert!(msg_dir(settled_old).exists());
+    assert!(fallback.exists());
+    assert!(!crate::daemon::compaction_log::rotated_path(&fallback).exists());
+
+    // Apply removes the two old dirs, keeps live/young ones, and rotates both oversized logs
+    let report = fixture.pass(&config, PassMode::Apply);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert!(!msg_dir(settled_old).exists());
+    assert!(!msg_dir(unreferenced_old).exists());
+    assert!(msg_dir(locked_msg).exists());
+    assert!(msg_dir(waiting_msg).exists());
+    assert!(msg_dir(young_msg).exists());
+
+    let fallback_rot = crate::daemon::compaction_log::rotated_path(&fallback);
+    let compaction_rot = crate::daemon::compaction_log::rotated_path(&compaction);
+    assert!(!fallback.exists());
+    assert!(fallback_rot.exists());
+    assert!(!compaction.exists());
+    assert!(compaction_rot.exists());
+
+    // Aging the rotated backup past history_max_age removes it on the next Apply pass
+    File::options()
+        .write(true)
+        .open(&fallback_rot)
+        .unwrap()
+        .set_modified(SystemTime::from(very_old))
+        .unwrap();
+    let second = fixture.pass(&config, PassMode::Apply);
+    assert!(second.failures.is_empty(), "{:?}", second.failures);
+    assert!(!fallback_rot.exists(), "aged .1 backup must be removed");
+    assert!(compaction_rot.exists(), "fresh .1 backup stays");
+
+    drop(lock);
 }
