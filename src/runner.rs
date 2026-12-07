@@ -240,6 +240,53 @@ pub(crate) fn prepare_worker(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Latched SIGTERM receiver so dropping an async cancellation check mid-DB-read
+/// can never lose an already-consumed signal
+pub(crate) struct Sigterm {
+    stream: SignalStream,
+    received: bool,
+}
+
+impl Sigterm {
+    pub(crate) fn new(stream: SignalStream) -> Self {
+        Self {
+            stream,
+            received: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pre_triggered(stream: SignalStream) -> Self {
+        Self {
+            stream,
+            received: true,
+        }
+    }
+
+    pub(crate) async fn wait(&mut self) {
+        if self.received {
+            return;
+        }
+        let _ = self.stream.recv().await;
+        self.received = true;
+    }
+
+    pub(crate) async fn poll_pending(&mut self) -> bool {
+        if self.received {
+            return true;
+        }
+        let got = tokio::select! {
+            biased;
+            _ = self.stream.recv() => true,
+            () = std::future::ready(()) => false,
+        };
+        if got {
+            self.received = true;
+        }
+        got
+    }
+}
+
 /// Worker entry: hold the inherited lock until exit.json and event commit
 pub async fn run(home: Home, id: TaskId, lock_fd: i32) -> Result<(), AppError> {
     let lock = unsafe { File::from_raw_fd(lock_fd) };
@@ -248,9 +295,12 @@ pub async fn run(home: Home, id: TaskId, lock_fd: i32) -> Result<(), AppError> {
     // default disposition would kill this worker outright, leaving the task
     // Lost instead of Cancelled; Tokio latches a signal that arrives before the
     // first `recv()`, so a cancel in this window is still seen
-    let mut sigterm = signal(SignalKind::terminate()).map_err(|err| AppError::Internal {
-        message: format!("signal: {err}"),
-    })?;
+    let mut sigterm =
+        Sigterm::new(
+            signal(SignalKind::terminate()).map_err(|err| AppError::Internal {
+                message: format!("signal: {err}"),
+            })?,
+        );
     // the descriptor crosses exec only to enter this worker; workload children
     // must not hold it or surviving children can hide a lost worker from flock
     fcntl(&lock, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(io::Error::from)?;
@@ -333,7 +383,7 @@ async fn run_host_workload(
     home: &Home,
     paths: &TaskPaths,
     store: &Arc<Mutex<Store>>,
-    sigterm: &mut SignalStream,
+    sigterm: &mut Sigterm,
 ) -> Result<TaskRunExit, AppError> {
     let invocation = match invocation_from_workload(
         &row.workload,
@@ -518,7 +568,7 @@ async fn run_child(
     paths: &TaskPaths,
     feed: Option<Vec<u8>>,
     store: &Arc<Mutex<Store>>,
-    sigterm: &mut SignalStream,
+    sigterm: &mut Sigterm,
 ) -> Result<TaskRunExit, AppError> {
     let id = row.id;
     let mut log = OpenOptions::new()
@@ -679,7 +729,7 @@ async fn run_child(
                     }));
                 }
             }
-            _ = sigterm.recv() => break ChildCancellationCause::Signal,
+            () = sigterm.wait() => break ChildCancellationCause::Signal,
             checked = next_handle(&mut cancel_check) => match checked {
                 Ok(Ok(true)) => break ChildCancellationCause::PersistedMarker,
                 Ok(Ok(false)) => {}
@@ -796,13 +846,9 @@ async fn observe_blocking(descendants: &mut Option<DescendantTracker>) {
 async fn pending_cancellation(
     store: &Arc<Mutex<Store>>,
     id: TaskId,
-    sigterm: &mut SignalStream,
+    sigterm: &mut Sigterm,
 ) -> Option<ExitReason> {
-    let signalled = tokio::select! {
-        biased;
-        _ = sigterm.recv() => true,
-        () = std::future::ready(()) => false,
-    };
+    let signalled = sigterm.poll_pending().await;
     match is_cancel_requested(store, id).await {
         Ok(true) => Some(ExitReason::Cancelled),
         _ if signalled => Some(ExitReason::Signal { signal: 15 }),
@@ -814,17 +860,13 @@ async fn pending_cancellation(
     }
 }
 
-async fn cancellation(
-    store: &Arc<Mutex<Store>>,
-    id: TaskId,
-    sigterm: &mut SignalStream,
-) -> ExitReason {
+async fn cancellation(store: &Arc<Mutex<Store>>, id: TaskId, sigterm: &mut Sigterm) -> ExitReason {
     let mut poll = time::interval(CANCELLATION_POLL);
     poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut check: Option<tokio::task::JoinHandle<Result<bool, AppError>>> = None;
     loop {
         tokio::select! {
-            _ = sigterm.recv() => break,
+            () = sigterm.wait() => break,
             checked = next_handle(&mut check) => match checked {
                 Ok(Ok(true)) => return ExitReason::Cancelled,
                 Ok(Ok(false)) => {}
@@ -1459,7 +1501,7 @@ mod tests {
             ));
         });
         let store = std::sync::Arc::new(std::sync::Mutex::new(store));
-        let mut sigterm = signal(SignalKind::terminate()).unwrap();
+        let mut sigterm = super::Sigterm::new(signal(SignalKind::terminate()).unwrap());
         let exit = time::timeout(
             Duration::from_secs(10),
             run_child(&invocation, &row, &home, &paths, None, &store, &mut sigterm),
@@ -1671,5 +1713,60 @@ mod tests {
 
         let final_row = store.require_task(id).unwrap();
         assert_eq!(final_row.status(), crate::domain::ProcessStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn sigterm_is_preserved_when_cancellation_is_dropped_mid_db_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let id = TaskId::new();
+        let store = Store::open(&home.db_path()).unwrap();
+        let row = store::new_queued_task(crate::store::NewTask {
+            id,
+            name: crate::domain::TaskName::parse("sigterm latch").unwrap(),
+            thread: crate::domain::ThreadId(uuid::Uuid::now_v7()),
+            workload: crate::domain::Workload::Task(crate::domain::TaskWorkload {
+                command: crate::invocation::CommandLine::try_from_argv(vec!["/bin/true".into()])
+                    .unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd: "/tmp".into(),
+            timeout: Duration::from_secs(30),
+            env: crate::domain::TaskEnv {
+                path: "/bin".into(),
+                home: "/tmp".into(),
+            },
+            binary: "/bin/true".into(),
+        });
+        store.insert_task(&row).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let mut sigterm = super::Sigterm::pre_triggered(signal(SignalKind::terminate()).unwrap());
+
+        // hold the store lock on another thread so `cancellation` blocks in
+        // `is_cancel_requested` after observing SIGTERM and gets dropped by
+        // the outer `select!`
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_store = store.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = super::lock_store(&holder_store);
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let raced = tokio::select! {
+            _ = super::cancellation(&store, id, &mut sigterm) => false,
+            () = time::sleep(Duration::from_millis(50)) => true,
+        };
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(raced, "outer select must drop cancellation mid-DB-check");
+
+        // the subsequent check must still observe the latched SIGTERM
+        assert_eq!(
+            super::pending_cancellation(&store, id, &mut sigterm).await,
+            Some(ExitReason::Signal { signal: 15 })
+        );
     }
 }

@@ -307,11 +307,11 @@ impl Drop for KillGroupOnDrop {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use nix::sys::signal::kill;
     use nix::unistd::Pid;
     use tokio::process::Command as TokioCommand;
 
     use super::{SubprocessError, SubprocessOptions, run_bounded};
+    use crate::cleanup::process_identity;
 
     fn options(timeout: Duration, output_limit: usize) -> SubprocessOptions {
         SubprocessOptions {
@@ -364,9 +364,10 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // give the kernel a moment to finish tearing down the killed group member
+        // `process_identity` treats zombies as gone, avoiding false failures
+        // when the killed descendant is waiting to be reaped by init
         let deadline = Instant::now() + Duration::from_secs(2);
-        while kill(Pid::from_raw(child_pid), None).is_ok() {
+        while process_identity(Pid::from_raw(child_pid)).is_ok() {
             assert!(
                 Instant::now() < deadline,
                 "descendant pid {child_pid} survived process-group SIGKILL"

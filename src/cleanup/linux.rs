@@ -1,7 +1,7 @@
 //! Process table access on Linux through `/proc` and pidfds
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -66,11 +66,22 @@ pub(super) fn direct_children(pid: Pid) -> io::Result<Option<Vec<Pid>>> {
         Err(error) => return Err(error),
     };
     let mut children = Vec::new();
+    // pre-size the read buffer so `/proc/<pid>/task/<tid>/children` fits in a
+    // single `read()` syscall under one kernel `tasklist_lock` instead of
+    // Rust's default 32-byte probe chunks for zero-length procfs files
+    let mut buf = Vec::with_capacity(8192);
     for entry in threads {
         let Ok(entry) = entry else {
             continue;
         };
-        let Ok(list) = fs::read_to_string(entry.path().join("children")) else {
+        let Ok(mut file) = File::open(entry.path().join("children")) else {
+            continue;
+        };
+        buf.clear();
+        if file.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let Ok(list) = std::str::from_utf8(&buf) else {
             continue;
         };
         for raw in list.split_whitespace() {

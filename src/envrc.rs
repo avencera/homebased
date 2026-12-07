@@ -377,12 +377,23 @@ impl Drop for GroupGuard {
 
 /// The nearest `.envrc` at or above `cwd`, without asking direnv
 ///
-/// With `load_dotenv`, a nearer `.env` would hide it from direnv, but whether
-/// that is on lives in direnv's config; the file export reports decides
+/// Checks both `cwd`'s logical ancestors and its canonical physical ancestors
+/// so a symlinked working directory (`alias -> project/work`) still finds
+/// `project/.envrc`, matching direnv's own lookup. With `load_dotenv`, a nearer
+/// `.env` would hide it from direnv, but whether that is on lives in direnv's
+/// config; the file export reports decides
 fn nearest_envrc(cwd: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .map(|dir| dir.join(".envrc"))
-        .find(|file| file.is_file())
+    let find_in = |start: &Path| {
+        start
+            .ancestors()
+            .map(|dir| dir.join(".envrc"))
+            .find(|file| file.is_file())
+    };
+    if let Some(found) = find_in(cwd) {
+        return Some(found);
+    }
+    let canonical = std::fs::canonicalize(cwd).ok()?;
+    (canonical != cwd).then(|| find_in(&canonical)).flatten()
 }
 
 /// Whether direnv picked an `.envrc` rather than a `.env`
@@ -436,7 +447,7 @@ mod tests {
         let fake_direnv = bin.join("direnv");
         std::fs::write(
             &fake_direnv,
-            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", invoked.display()),
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", invoked.display()),
         )
         .unwrap();
         let mut perms = std::fs::metadata(&fake_direnv).unwrap().permissions();
@@ -457,6 +468,60 @@ mod tests {
         assert!(
             !invoked.exists(),
             "direnv must not be spawned when no .envrc exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_finds_envrc_above_symlinked_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let work = project.join("work");
+        let alias = dir.path().join("alias");
+        let bin = dir.path().join("bin");
+        let invoked = dir.path().join("direnv-invoked");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let envrc_path = project.join(".envrc");
+        std::fs::write(&envrc_path, "export FOO=bar\n").unwrap();
+        std::os::unix::fs::symlink(&work, &alias).unwrap();
+
+        let found = nearest_envrc(&alias).expect("must find .envrc via canonical ancestor");
+        assert_eq!(
+            std::fs::canonicalize(&found).unwrap(),
+            std::fs::canonicalize(&envrc_path).unwrap()
+        );
+
+        let fake_direnv = bin.join("direnv");
+        std::fs::write(
+            &fake_direnv,
+            format!(
+                "#!/bin/sh\n: > '{}'\nif [ \"$1\" = \"status\" ]; then\n  printf '{{\"state\":{{\"foundRC\":{{\"path\":\"{}\",\"allowed\":1}}}}}}'\n  exit 0\nfi\nexit 1\n",
+                invoked.display(),
+                found.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_direnv).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_direnv, perms).unwrap();
+
+        let group = AtomicI32::new(0);
+        let resolved = Envrc::resolve(
+            &alias,
+            &bin.to_string_lossy(),
+            &dir.path().to_string_lossy(),
+            &[],
+            &group,
+        )
+        .await;
+
+        assert!(
+            invoked.exists(),
+            "direnv must be consulted when an .envrc exists above a symlinked cwd"
+        );
+        assert!(
+            matches!(resolved, Envrc::Skipped { .. }),
+            "expected Skipped (unallowed .envrc), got {resolved:?}"
         );
     }
 }

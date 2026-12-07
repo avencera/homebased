@@ -2,12 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use tokio::signal::unix::Signal as SignalStream;
 use tokio::time;
 use tracing::warn;
 
 use super::{
-    CANCELLATION_POLL, is_cancel_requested, lock_store, next_handle, record_exit,
+    CANCELLATION_POLL, Sigterm, is_cancel_requested, lock_store, next_handle, record_exit,
     spawn_cancel_check,
 };
 use crate::container::docker::{CreateContext, DockerCli, append_note, create_args};
@@ -39,7 +38,7 @@ pub(super) async fn run(
     workload: &ContainerWorkload,
     paths: &TaskPaths,
     entry: Entry,
-    sigterm: &mut SignalStream,
+    sigterm: &mut Sigterm,
 ) -> Result<(), AppError> {
     let id = row.id;
     let engine = DockerCli::new(row.binary.clone(), row.env.clone());
@@ -147,13 +146,13 @@ impl ContainerLedger for StoreLedger<'_> {
 struct WorkerInterrupts<'a> {
     store: &'a Arc<Mutex<Store>>,
     task: TaskId,
-    sigterm: &'a mut SignalStream,
+    sigterm: &'a mut Sigterm,
     poll: time::Interval,
     in_flight: Option<tokio::task::JoinHandle<Result<bool, AppError>>>,
 }
 
 impl<'a> WorkerInterrupts<'a> {
-    fn new(store: &'a Arc<Mutex<Store>>, task: TaskId, sigterm: &'a mut SignalStream) -> Self {
+    fn new(store: &'a Arc<Mutex<Store>>, task: TaskId, sigterm: &'a mut Sigterm) -> Self {
         let mut poll = time::interval(CANCELLATION_POLL);
         poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         Self {
@@ -180,7 +179,7 @@ impl Interrupts for WorkerInterrupts<'_> {
     async fn next(&mut self) -> Interrupt {
         loop {
             tokio::select! {
-                _ = self.sigterm.recv() => {
+                () = self.sigterm.wait() => {
                     let cancelled = match is_cancel_requested(self.store, self.task).await {
                         Ok(requested) => requested,
                         Err(error) => {
@@ -207,5 +206,81 @@ impl Interrupts for WorkerInterrupts<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::signal::unix::{SignalKind, signal};
+    use tokio::time;
+
+    use super::WorkerInterrupts;
+    use crate::container::lifecycle::{Interrupt, Interrupts};
+    use crate::domain::{TaskEnv, TaskId, TaskName, TaskWorkload, ThreadId, Workload};
+    use crate::envrc::EnvrcPolicy;
+    use crate::home::Home;
+    use crate::invocation::CommandLine;
+    use crate::runner::{Sigterm, lock_store};
+    use crate::store::{NewTask, Store, new_queued_task};
+
+    #[tokio::test]
+    async fn worker_interrupts_preserves_sigterm_when_dropped_mid_db_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let id = TaskId::new();
+        let store = Store::open(&home.db_path()).unwrap();
+        let row = new_queued_task(NewTask {
+            id,
+            name: TaskName::parse("container sigterm latch").unwrap(),
+            thread: ThreadId(uuid::Uuid::now_v7()),
+            workload: Workload::Task(TaskWorkload {
+                command: CommandLine::try_from_argv(vec!["/bin/true".into()]).unwrap(),
+                envrc: EnvrcPolicy::Ignore,
+            }),
+            cwd: "/tmp".into(),
+            timeout: Duration::from_secs(30),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: "/tmp".into(),
+            },
+            binary: "/bin/true".into(),
+        });
+        store.insert_task(&row).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let mut sigterm = Sigterm::pre_triggered(signal(SignalKind::terminate()).unwrap());
+        let mut interrupts = WorkerInterrupts::new(&store, id, &mut sigterm);
+
+        // hold the store lock on another thread so `next()` blocks in
+        // `is_cancel_requested` and gets dropped when the outer select picks
+        // another branch
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_store = store.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = lock_store(&holder_store);
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let raced = tokio::select! {
+            _ = interrupts.next() => false,
+            () = time::sleep(Duration::from_millis(50)) => true,
+        };
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(
+            raced,
+            "outer select must drop interrupts.next() mid-DB-check"
+        );
+
+        // the next poll must still observe the latched SIGTERM and detach
+        let next = time::timeout(Duration::from_secs(2), interrupts.next())
+            .await
+            .unwrap();
+        assert_eq!(next, Interrupt::Detach);
     }
 }
