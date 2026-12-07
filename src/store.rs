@@ -195,33 +195,51 @@ impl Store {
                 MigrationPolicy::NoUpgrade => {
                     // never migrate an existing older database from a CLI or worker, so a newer
                     // binary cannot upgrade a live older daemon's schema out from under it
-                    if version != 0 || has_schema_objects(&conn)? {
+                    if version != 0 {
                         return Err(schema_too_old(version));
                     }
-                    // brand-new empty file; must precede the first page write
-                    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-                    ensure_wal_mode(&conn)?;
-                    let transaction =
-                        conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    // re-check under the write lock in case another process populated the file
-                    let locked_version: i64 =
-                        transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-                    if locked_version > schema::SCHEMA_VERSION {
-                        return Err(AppError::SchemaTooNew {
-                            found: locked_version,
-                            supported: schema::SCHEMA_VERSION,
-                        });
-                    }
-                    if locked_version == 0 {
-                        if has_schema_objects(&transaction)? {
+                    if has_schema_objects(&conn)? {
+                        // re-read user_version in case the daemon initialized the file between
+                        // the initial version read and the schema-object check
+                        let current: i64 =
+                            conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                        if current > schema::SCHEMA_VERSION {
+                            return Err(AppError::SchemaTooNew {
+                                found: current,
+                                supported: schema::SCHEMA_VERSION,
+                            });
+                        }
+                        if current != schema::SCHEMA_VERSION {
+                            return Err(schema_too_old(current));
+                        }
+                        ensure_wal_mode(&conn)?;
+                    } else {
+                        // brand-new empty file; must precede the first page write
+                        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+                        ensure_wal_mode(&conn)?;
+                        let transaction =
+                            conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        // re-check under the write lock in case another process populated the file
+                        let locked_version: i64 =
+                            transaction
+                                .pragma_query_value(None, "user_version", |row| row.get(0))?;
+                        if locked_version > schema::SCHEMA_VERSION {
+                            return Err(AppError::SchemaTooNew {
+                                found: locked_version,
+                                supported: schema::SCHEMA_VERSION,
+                            });
+                        }
+                        if locked_version == 0 {
+                            if has_schema_objects(&transaction)? {
+                                return Err(schema_too_old(locked_version));
+                            }
+                            schema::migrate(&transaction)?;
+                            transaction.commit()?;
+                        } else if locked_version == schema::SCHEMA_VERSION {
+                            transaction.commit()?;
+                        } else {
                             return Err(schema_too_old(locked_version));
                         }
-                        schema::migrate(&transaction)?;
-                        transaction.commit()?;
-                    } else if locked_version == schema::SCHEMA_VERSION {
-                        transaction.commit()?;
-                    } else {
-                        return Err(schema_too_old(locked_version));
                     }
                 }
             }

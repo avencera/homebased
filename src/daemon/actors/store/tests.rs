@@ -225,6 +225,15 @@ async fn store_actor_skips_dropped_read_queries_but_still_commits_dropped_writes
     };
     assert!(!live_read.is_dropped_read());
 
+    let (dropped_reserve_tx, dropped_reserve_rx) = tokio::sync::oneshot::channel();
+    drop(dropped_reserve_rx);
+    let dropped_reserve = StoreMsg::ReserveInboxAttempt {
+        id: crate::domain::TaskId::new(),
+        seq: std::num::NonZeroU64::new(1).unwrap(),
+        reply: RpcReplyPort::from(dropped_reserve_tx),
+    };
+    assert!(dropped_reserve.is_dropped_read());
+
     let (dropped_write_tx, dropped_write_rx) = tokio::sync::oneshot::channel();
     drop(dropped_write_rx);
     let dropped_write = StoreMsg::ScheduleMessage {

@@ -438,7 +438,10 @@ impl Actor for CallbackActor {
                 }
             }
             CallbackMsg::ClaimWake { thread, reply } => {
-                send_reply(reply, Ok(state.claim_wake(thread)));
+                // skip claiming the 5-minute wake allowance if the caller already timed out
+                if !reply.is_closed() {
+                    send_reply(reply, Ok(state.claim_wake(thread)));
+                }
             }
             CallbackMsg::WakeFailed {
                 thread,
@@ -761,26 +764,12 @@ async fn dispatch_inbox_with_watch(
                 });
             };
             let class = EventClass::task(event.event);
-            // perform read-only store lookups before reserving an attempt so a
-            // transient DaemonBusy never burns one of the 3 delivery attempts
-            let hold = sleep_hold(&store, route.thread, HoldTarget::Task(id)).await?;
-            let mut line = entry
+            let base_line = entry
                 .event
                 .callback_message_line()?
                 .ok_or(AppError::Internal {
                     message: "pending inbox event has no callback payload".into(),
                 })?;
-            if let Some(held) = hold.as_ref().and_then(|hold| hold.listed_on_final())
-                && class.is_final()
-            {
-                line = with_held_events(&line, held)?;
-            }
-            let holds_event = hold.as_ref().is_some_and(|hold| hold.holds(class));
-            let resumption = if route.thread.is_detached() || holds_event {
-                None
-            } else {
-                Some(resumption(&store, route.thread).await?)
-            };
             let Some(reserved) = call(&store, |reply| StoreMsg::ReserveInboxAttempt {
                 id,
                 seq,
@@ -791,6 +780,33 @@ async fn dispatch_inbox_with_watch(
                 return Ok(false);
             };
             reserved_delivery = Some(reserved.delivery.clone());
+            // read sleep_hold after reserving so a HoldTask committed before the
+            // reservation is always observed; refund on DaemonBusy instead of
+            // burning one of the 3 delivery attempts
+            let hold = match sleep_hold(&store, route.thread, HoldTarget::Task(id)).await {
+                Ok(hold) => hold,
+                Err(AppError::DaemonBusy) => {
+                    let _ = settle_inbox_with_busy_retry(
+                        &store,
+                        id,
+                        seq,
+                        DeliveryOutcome::Deferred(
+                            "daemon busy reading sleep hold; retrying".into(),
+                        ),
+                        reserved_delivery.as_ref(),
+                    )
+                    .await?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            let mut line = base_line;
+            if let Some(held) = hold.as_ref().and_then(|hold| hold.listed_on_final())
+                && class.is_final()
+            {
+                line = with_held_events(&line, held)?;
+            }
+            let holds_event = hold.as_ref().is_some_and(|hold| hold.holds(class));
             // a connected `homebased wait` stream prints the line for the agent that
             // armed it; waking the thread as well would wake the agent twice
             if waiters.hand_off(route.thread, &entry.event, &line).await {
@@ -803,6 +819,23 @@ async fn dispatch_inbox_with_watch(
                 hold_inbox_with_busy_retry(&store, id, seq, &reserved.delivery).await?;
                 continue;
             } else {
+                let resumption = match resumption(&store, route.thread).await {
+                    Ok(resumption) => resumption,
+                    Err(AppError::DaemonBusy) => {
+                        let _ = settle_inbox_with_busy_retry(
+                            &store,
+                            id,
+                            seq,
+                            DeliveryOutcome::Deferred(
+                                "daemon busy reading thread resumption; retrying".into(),
+                            ),
+                            reserved_delivery.as_ref(),
+                        )
+                        .await?;
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
                 let paths = home.task_paths(id);
                 let pending =
                     PendingT3Send::new(paths.dir.join(format!("t3-pending-{}", seq.get())));
@@ -816,7 +849,7 @@ async fn dispatch_inbox_with_watch(
                     },
                     pending,
                     before_send: None,
-                    resumption: resumption.unwrap_or(Resumption::Likely),
+                    resumption,
                     active_turn: EventClass::task_active_turn(event.event),
                 };
                 let sessions = claude_watch
@@ -956,20 +989,32 @@ async fn settle_inbox_with_busy_retry_delay(
         {
             Ok(settled) => return Ok(settled),
             Err(AppError::DaemonBusy) if attempt < max_retries => {
-                attempt += 1;
-                let delay = base_delay.saturating_mul(u32::try_from(attempt).unwrap_or(u32::MAX));
-                warn!(
-                    %id,
-                    seq = seq.get(),
-                    attempt,
-                    "store busy while settling callback delivery; checking state before retry"
-                );
-                tokio::time::sleep(delay).await;
-                if let Some(committed) =
+                // never send a second settlement write until a store read confirms
+                // the first timed-out write did not commit (avoids double-refunding
+                // Deferred or failing on an already-settled terminal event)
+                if let Some(committed) = wait_until_settlement_state_known(
+                    store,
+                    id,
+                    seq,
+                    reserved_delivery,
+                    &mut attempt,
+                    max_retries,
+                    base_delay,
+                )
+                .await?
+                {
+                    return Ok(committed);
+                }
+            }
+            // if a prior timed-out write committed right between our read and retry,
+            // recover the committed row so fallback logs and notices still run
+            Err(error @ AppError::Usage { .. }) => {
+                if let Ok(Some(committed)) =
                     find_committed_settlement(store, id, seq, reserved_delivery).await
                 {
                     return Ok(committed);
                 }
+                return Err(error);
             }
             Err(error) => return Err(error),
         }
@@ -989,45 +1034,85 @@ async fn hold_inbox_with_busy_retry(
         match call(store, |reply| StoreMsg::HoldInboxEvent { id, seq, reply }).await {
             Ok(_) => return Ok(()),
             Err(AppError::DaemonBusy) if attempt < SETTLE_BUSY_RETRIES => {
-                attempt += 1;
-                let delay = SETTLE_BUSY_BASE_DELAY
-                    .saturating_mul(u32::try_from(attempt).unwrap_or(u32::MAX));
-                warn!(
-                    %id,
-                    seq = seq.get(),
-                    attempt,
-                    "store busy while holding callback event; checking state before retry"
-                );
-                tokio::time::sleep(delay).await;
-                if find_committed_settlement(store, id, seq, Some(reserved_delivery))
-                    .await
-                    .is_some()
+                if wait_until_settlement_state_known(
+                    store,
+                    id,
+                    seq,
+                    Some(reserved_delivery),
+                    &mut attempt,
+                    SETTLE_BUSY_RETRIES,
+                    SETTLE_BUSY_BASE_DELAY,
+                )
+                .await?
+                .is_some()
                 {
                     return Ok(());
                 }
+            }
+            Err(error @ AppError::Usage { .. }) => {
+                if let Ok(Some(_)) =
+                    find_committed_settlement(store, id, seq, Some(reserved_delivery)).await
+                {
+                    return Ok(());
+                }
+                return Err(error);
             }
             Err(error) => return Err(error),
         }
     }
 }
 
+/// Poll `InboundEvents` after a `DaemonBusy` settlement until we either observe
+/// that the write committed (`Ok(Some(entry))`) or affirmatively confirm the
+/// row is still in `reserved_delivery` (`Ok(None)`), never retrying the write
+/// blindly across repeated read timeouts
+async fn wait_until_settlement_state_known(
+    store: &ActorRef<StoreMsg>,
+    id: TaskId,
+    seq: std::num::NonZeroU64,
+    reserved_delivery: Option<&DeliveryState>,
+    attempt: &mut usize,
+    max_retries: usize,
+    base_delay: Duration,
+) -> Result<Option<InboxEvent>, AppError> {
+    while *attempt < max_retries {
+        *attempt += 1;
+        let delay = base_delay.saturating_mul(u32::try_from(*attempt).unwrap_or(u32::MAX));
+        warn!(
+            %id,
+            seq = seq.get(),
+            attempt = *attempt,
+            "store busy while settling callback delivery; checking state before retry"
+        );
+        tokio::time::sleep(delay).await;
+        match find_committed_settlement(store, id, seq, reserved_delivery).await {
+            Ok(Some(committed)) => return Ok(Some(committed)),
+            Ok(None) => return Ok(None),
+            Err(AppError::DaemonBusy) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(AppError::DaemonBusy)
+}
+
 /// Return the stored inbox entry if a timed-out settlement already committed
-/// on the store thread (distinguished by `delivery` moving off `reserved`)
+/// on the store thread (distinguished by `delivery` moving off `reserved`), or
+/// `Ok(None)` only when the store affirmatively confirms the row is unchanged
 async fn find_committed_settlement(
     store: &ActorRef<StoreMsg>,
     id: TaskId,
     seq: std::num::NonZeroU64,
     reserved_delivery: Option<&DeliveryState>,
-) -> Option<InboxEvent> {
-    let events = call(store, |reply| StoreMsg::InboundEvents { id, reply })
-        .await
-        .ok()?;
-    let entry = events.into_iter().find(|entry| entry.event.seq == seq)?;
+) -> Result<Option<InboxEvent>, AppError> {
+    let events = call(store, |reply| StoreMsg::InboundEvents { id, reply }).await?;
+    let Some(entry) = events.into_iter().find(|entry| entry.event.seq == seq) else {
+        return Ok(None);
+    };
     let changed = match reserved_delivery {
         Some(reserved) => &entry.delivery != reserved,
         None => !entry.delivery.is_unsettled(),
     };
-    changed.then_some(entry)
+    Ok(changed.then_some(entry))
 }
 
 /// The hold on `target`, unless its thread is detached and cannot sleep
@@ -1744,7 +1829,9 @@ mod tests {
         struct BusySettleStore {
             id: TaskId,
             commit_on_timeout: bool,
+            timeout_first_read: bool,
             settle_calls: Arc<AtomicUsize>,
+            read_calls: Arc<AtomicUsize>,
         }
 
         struct BusySettleState {
@@ -1795,10 +1882,18 @@ mod tests {
                         }
                     }
                     StoreMsg::InboundEvents { reply, .. } => {
-                        let _ = reply.send(Ok(vec![sample_inbox_event(
-                            self.id,
-                            state.delivery.clone(),
-                        )]));
+                        let read_num = self.read_calls.fetch_add(1, Ordering::SeqCst);
+                        if self.timeout_first_read && read_num == 0 {
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                drop(reply);
+                            });
+                        } else {
+                            let _ = reply.send(Ok(vec![sample_inbox_event(
+                                self.id,
+                                state.delivery.clone(),
+                            )]));
+                        }
                     }
                     _ => {}
                 }
@@ -1818,7 +1913,9 @@ mod tests {
             BusySettleStore {
                 id: id_a,
                 commit_on_timeout: false,
+                timeout_first_read: false,
                 settle_calls: Arc::clone(&calls_a),
+                read_calls: Arc::new(AtomicUsize::new(0)),
             },
             reserved.clone(),
         )
@@ -1843,15 +1940,19 @@ mod tests {
         store_a.stop(None);
         handle_a.await.unwrap();
 
-        // case 2: first settle times out AFTER committing -> recovered via state check without re-settling
+        // case 2: first settle AND first InboundEvents read both time out after
+        // the write committed -> never double-writes, recovers on next read
         let id_b = TaskId::new();
         let calls_b = Arc::new(AtomicUsize::new(0));
+        let reads_b = Arc::new(AtomicUsize::new(0));
         let (store_b, handle_b) = Actor::spawn(
             None,
             BusySettleStore {
                 id: id_b,
                 commit_on_timeout: true,
+                timeout_first_read: true,
                 settle_calls: Arc::clone(&calls_b),
+                read_calls: Arc::clone(&reads_b),
             },
             reserved.clone(),
         )
@@ -1873,7 +1974,60 @@ mod tests {
             DeliveryState::Delivered { attempts: 1, .. }
         ));
         assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+        assert_eq!(reads_b.load(Ordering::SeqCst), 2);
         store_b.stop(None);
         handle_b.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_claim_wake_does_not_consume_wake_allowance() {
+        use ractor::RpcReplyPort;
+
+        use super::{CallbackActor, CallbackArgs};
+        use crate::daemon::actors::{StoreActor, WaiterRegistry, call};
+        use crate::home::Home;
+
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        home.ensure().unwrap();
+        let (store, store_handle) = Actor::spawn(None, StoreActor, home.db_path().into())
+            .await
+            .unwrap();
+        let waiters = WaiterRegistry::spawn(None).await.unwrap();
+        let (callback, cb_handle) = Actor::spawn(
+            None,
+            CallbackActor,
+            CallbackArgs {
+                store: store.clone(),
+                home,
+                notifier: None,
+                machine_name: "test".into(),
+                claude_sessions: None,
+                waiters,
+            },
+        )
+        .await
+        .unwrap();
+
+        let thread = ThreadId(uuid::Uuid::now_v7());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        callback
+            .cast(CallbackMsg::ClaimWake {
+                thread,
+                reply: RpcReplyPort::from(tx),
+            })
+            .unwrap();
+
+        // a subsequent live ClaimWake must still succeed because the dropped one was skipped
+        let claimed = call(&callback, |reply| CallbackMsg::ClaimWake { thread, reply })
+            .await
+            .unwrap();
+        assert!(claimed);
+
+        callback.stop(None);
+        cb_handle.await.unwrap();
+        store.stop(None);
+        store_handle.await.unwrap();
     }
 }

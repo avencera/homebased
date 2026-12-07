@@ -10,7 +10,7 @@ use crate::install::{
     HostUnitState, WEB_LISTEN_ENV, agent_paths, binary_path, classify_configured_home,
     installer_path, web_listen_env,
 };
-use crate::pool::boot::{SYSTEMD_SERVICE_LIFETIME, SYSTEMD_UNIT_START_LIMITS};
+use crate::pool::boot::SYSTEMD_SERVICE_LIFETIME;
 
 /// Unit file path.
 #[must_use]
@@ -115,11 +115,14 @@ fn render_with(
             quote_systemd_environment(CONFIG_ENV, &path.display().to_string())?
         ));
     }
+    // with RestartSec=2, allowing 10 restarts per 60s lets transient failures
+    // recover without immediately exhausting systemd's default 5-in-10s limit
     Ok(format!(
         "[Unit]\n\
          Description=homebased task supervisor\n\
          After=default.target\n\
-         {SYSTEMD_UNIT_START_LIMITS}\
+         StartLimitIntervalSec=60\n\
+         StartLimitBurst=10\n\
          \n\
          [Service]\n\
          ExecStart={} daemon serve --home {}\n\

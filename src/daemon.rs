@@ -181,6 +181,11 @@ fn commit_origin(temporary: bool) -> Result<crate::queue::ci::CommitOrigin, AppE
 #[cfg(unix)]
 const TARGET_NOFILE: libc::rlim_t = 65_536;
 
+/// Fallback `RLIMIT_NOFILE` matching macOS's traditional `OPEN_MAX` ceiling
+/// when `setrlimit` rejects higher soft limits despite `rlim_max == RLIM_INFINITY`
+#[cfg(target_os = "macos")]
+const MACOS_NOFILE_FALLBACK: libc::rlim_t = 10_240;
+
 /// Size above which the daemon's stderr log file is rotated on daemon start
 const MAX_DAEMON_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -730,10 +735,10 @@ fn raise_nofile_limit() {
         return;
     }
     let error = std::io::Error::last_os_error();
-    // macOS can reject values above OPEN_MAX even when rlim_max is RLIM_INFINITY
+    // macOS can reject values above its OPEN_MAX ceiling even when rlim_max is RLIM_INFINITY
     #[cfg(target_os = "macos")]
     {
-        let fallback = (libc::OPEN_MAX as libc::rlim_t).min(desired);
+        let fallback = MACOS_NOFILE_FALLBACK.min(desired);
         if fallback > current.rlim_cur && fallback < desired {
             let macos_updated = libc::rlimit {
                 rlim_cur: fallback,
@@ -787,6 +792,9 @@ fn rotate_daemon_log_if_oversized(path: &Path, max_bytes: u64) {
     let backup = path.with_extension("log.1");
     if let Err(err) = std::fs::copy(path, &backup) {
         warn!(path = %path.display(), "copy oversized daemon log: {err}");
+        // remove any partial backup and keep the original diagnostics intact
+        let _ = std::fs::remove_file(&backup);
+        return;
     }
     match OpenOptions::new().write(true).open(path) {
         Ok(file) => {

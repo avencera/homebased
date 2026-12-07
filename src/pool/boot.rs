@@ -33,15 +33,6 @@ const UNIT_FILE: &str = "/etc/systemd/system/homebased.service";
 pub const DEFAULT_LINK_LISTEN: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7678));
 
-/// Systemd `[Unit]` start-limit settings shared by host and temporary-machine units
-///
-/// With `RestartSec=2`, allowing 10 restarts per 60s lets transient failures
-/// recover without immediately exhausting systemd's default 5-in-10s limit
-pub(crate) const SYSTEMD_UNIT_START_LIMITS: &str = "\
-StartLimitIntervalSec=60
-StartLimitBurst=10
-";
-
 /// Systemd `[Service]` worker-lifetime and restart settings shared by host and
 /// temporary-machine units
 ///
@@ -283,12 +274,15 @@ min_free_disk_gib = {min_free_disk_gib}
 }
 
 fn render_unit() -> String {
+    // temporary machines have a bounded cloudlease lifetime; disable systemd's
+    // start-rate cap so transient startup failures never leave a leased machine
+    // stuck down while RestartSec throttles retries
     format!(
         "[Unit]\n\
          Description=Homebased on a temporary machine\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
-         {SYSTEMD_UNIT_START_LIMITS}\
+         StartLimitIntervalSec=0\n\
          \n\
          [Service]\n\
          Environment=HOME=/root\n\
@@ -396,8 +390,7 @@ mod tests {
             "Restart=on-failure",
             "RestartSec=2",
             "TimeoutStopSec=15",
-            "StartLimitIntervalSec=60",
-            "StartLimitBurst=10",
+            "StartLimitIntervalSec=0",
         ] {
             assert!(
                 payload.files[1].content.contains(setting),

@@ -265,9 +265,11 @@ A systemd drop-in that sets `HOMEBASED_WEB_LISTEN` overrides the unit, so
 change it there too.
 
 Link streams from Fleet peers are served directly in-process and do not require
-`HOMEBASED_WEB_LISTEN` to be on. The CLI uses the daemon's Unix socket and does
-not need it either. A loopback or disabled listener is not announced over mDNS,
-so peers reach the machine only over the link.
+`HOMEBASED_WEB_LISTEN` to be on (temporary pool machines are the exception and
+still bind loopback `127.0.0.1:7677`, configured automatically by their boot
+data). The CLI uses the daemon's Unix socket and does not need it either. A
+loopback or disabled listener is not announced over mDNS, so peers reach the
+machine only over the link.
 
 Cloud machines join the Fleet for a while as
 [temporary machines](temporary-machines.md): they reach only their pool's

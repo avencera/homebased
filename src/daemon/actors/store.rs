@@ -1120,13 +1120,17 @@ pub(crate) enum StoreMsg {
 }
 
 impl StoreMsg {
-    /// Whether this message is a read-only query whose caller already dropped
-    /// its reply port (for example after `CALL_TIMEOUT`)
+    /// Whether this message may be skipped when its caller already dropped the
+    /// reply port (for example after `CALL_TIMEOUT`)
     ///
-    /// Mutating and side-effectful messages always return `false` so timed-out
-    /// writes still commit cleanly
+    /// Covers all read-only queries plus `ReserveInboxAttempt`, where a timed-out
+    /// caller will never run a delivery attempt and committing the reservation
+    /// would burn the 3-attempt delivery budget for nothing. All other mutating
+    /// and side-effectful messages always return `false` so timed-out writes
+    /// still commit cleanly
     pub(crate) fn is_dropped_read(&self) -> bool {
         match self {
+            Self::ReserveInboxAttempt { reply, .. } => reply.is_closed(),
             Self::QueueEvents { reply, .. } => reply.is_closed(),
             Self::GpuIdleTargets { reply, .. } => reply.is_closed(),
             Self::LeaseGuardTargets { reply, .. } => reply.is_closed(),
@@ -1269,7 +1273,6 @@ impl StoreMsg {
             | Self::CompactOldEventPayloads { .. }
             | Self::AcknowledgeOutbound { .. }
             | Self::OrphanOutboundRoute { .. }
-            | Self::ReserveInboxAttempt { .. }
             | Self::SettleInboxAttempt { .. }
             | Self::HoldInboxEvent { .. }
             | Self::InsertOriginRoute { .. }

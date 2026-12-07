@@ -57,7 +57,7 @@ transports = ["http", "iroh"] # omitted: entry's configured transports, HTTP fir
 - Every `transports` entry requires its matching key (`address` or `iroh`) and vice versa (`config validate` enforces this).
 - Only endpoint ids in `[[fleet.machines]]` or `[fleet.iroh].peers` are allowed. List each peer on both sides so callbacks return over the link.
 - An entry without `http` is link-only once a probe confirms its `iroh` id (`fleet machines`); confirm with both transports before dropping `http`.
-- To disable LAN HTTP on a link-only machine, set `HOMEBASED_WEB_LISTEN=off` (link streams are served directly without a TCP listener), or `HOMEBASED_WEB_LISTEN=127.0.0.1:7677` to keep only the local dashboard.
+- To disable LAN HTTP on a link-only machine, set `HOMEBASED_WEB_LISTEN=off` (link streams are served directly without a TCP listener; temporary pool machines still bind `127.0.0.1:7677` automatically), or `HOMEBASED_WEB_LISTEN=127.0.0.1:7677` to keep only the local dashboard.
 - `fleet machines` shows `local.iroh` and each peer's confirmed `iroh` id. Restart the daemon after config edits.
 
 ### Private relay
