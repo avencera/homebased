@@ -87,16 +87,37 @@ impl Store {
         &mut self,
         now: DateTime<Utc>,
     ) -> Result<Vec<ScheduledMessage>, AppError> {
-        self.claim_due_scheduled_messages_limited(now, MAX_IN_FLIGHT)
+        self.claim_due_scheduled_messages_with_capacity(now, MAX_IN_FLIGHT)
+    }
+
+    /// Reclaim any expired in-flight claims and claim due waiting messages,
+    /// capped by both `MAX_IN_FLIGHT` total active rows and `max_new_claims`
+    /// local capacity so a send that outlives its lease cannot push in-process
+    /// concurrency above `MAX_IN_FLIGHT`
+    ///
+    /// # Errors
+    ///
+    /// `internal` for a row that does not decode
+    pub fn claim_due_scheduled_messages_with_capacity(
+        &mut self,
+        now: DateTime<Utc>,
+        max_new_claims: usize,
+    ) -> Result<Vec<ScheduledMessage>, AppError> {
+        self.claim_due_scheduled_messages_limited(now, MAX_IN_FLIGHT, max_new_claims)
     }
 
     /// Reclaim expired in-flight claims and claim due waiting messages up to
-    /// `max_in_flight` total concurrent sending rows
+    /// `max_in_flight` total concurrent sending rows and at most
+    /// `max_new_claims` newly claimed rows
     pub(crate) fn claim_due_scheduled_messages_limited(
         &mut self,
         now: DateTime<Utc>,
         max_in_flight: usize,
+        max_new_claims: usize,
     ) -> Result<Vec<ScheduledMessage>, AppError> {
+        if max_new_claims == 0 {
+            return Ok(Vec::new());
+        }
         // the fire loop asks after every commit, so the write lock waits
         // until a waiting message is due or an in-flight claim expires
         if self
@@ -128,7 +149,9 @@ impl Store {
                 active_sending += 1;
             }
         }
-        let slots = max_in_flight.saturating_sub(active_sending);
+        let slots = max_in_flight
+            .saturating_sub(active_sending)
+            .min(max_new_claims);
         if slots == 0 {
             if reclaimed_any {
                 tx.commit()?;
@@ -597,5 +620,53 @@ mod tests {
         );
         let next_batch = store.claim_due_scheduled_messages(all_due).unwrap();
         assert_eq!(next_batch.len(), 1);
+    }
+
+    #[test]
+    fn expired_claim_respects_remaining_local_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let now: DateTime<Utc> = "2026-12-04T21:00:00Z".parse().unwrap();
+        let first_due = now + TimeDelta::minutes(1);
+        let lease = TimeDelta::from_std(CLAIM_LEASE).unwrap();
+        let mut store = Store::open(&path).unwrap();
+
+        // one send starts and outlives its lease while still blocked in-process
+        let blocked = store
+            .schedule_message(reminder(first_due, "blocked send"), now)
+            .unwrap();
+        let initial = store.claim_due_scheduled_messages(first_due).unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].id(), blocked.id());
+
+        // by the time its lease expires, a full MAX_IN_FLIGHT backlog of other
+        // messages is also due
+        let after_expiry = first_due + lease;
+        for index in 0..MAX_IN_FLIGHT {
+            store
+                .schedule_message(
+                    reminder(
+                        first_due + TimeDelta::seconds(i64::try_from(index + 1).unwrap()),
+                        &format!("new due {index}"),
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+
+        // with 1 blocked attempt still running locally, only MAX_IN_FLIGHT - 1
+        // new claims may be returned even though the expired DB claim dropped
+        // active_sending back to 0
+        let remaining_local = MAX_IN_FLIGHT - 1;
+        let claimed = store
+            .claim_due_scheduled_messages_with_capacity(after_expiry, remaining_local)
+            .unwrap();
+        assert_eq!(claimed.len(), remaining_local);
+        assert!(
+            store
+                .claim_due_scheduled_messages_with_capacity(after_expiry, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

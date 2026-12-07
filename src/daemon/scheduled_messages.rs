@@ -120,12 +120,14 @@ pub(super) async fn run(state: AppState) {
         while let Some(joined) = attempts.try_join_next() {
             in_flight.finish(joined);
         }
-        if attempts.len() >= MAX_IN_FLIGHT {
+        let available = MAX_IN_FLIGHT.saturating_sub(attempts.len());
+        if available == 0 {
             continue;
         }
         next_due = Some(Instant::now() + RETRY_AFTER);
         let due = match call(&state.store, |reply| StoreMsg::ClaimDueScheduledMessages {
             now: Utc::now(),
+            max_claims: available,
             reply,
         })
         .await

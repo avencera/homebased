@@ -503,9 +503,10 @@ pub(crate) enum StoreMsg {
         now: DateTime<Utc>,
         reply: RpcReplyPort<Result<ScheduledMessage, AppError>>,
     },
-    /// Start an attempt for every scheduled message due by `now`
+    /// Start an attempt for due scheduled messages up to `max_claims` local slots
     ClaimDueScheduledMessages {
         now: DateTime<Utc>,
+        max_claims: usize,
         reply: RpcReplyPort<Result<Vec<ScheduledMessage>, AppError>>,
     },
     /// Record how one scheduled message's attempt ended
@@ -1586,8 +1587,15 @@ impl Actor for StoreActor {
             StoreMsg::CancelScheduledMessage { id, now, reply } => {
                 send_reply(reply, state.cancel_scheduled_message(id, now));
             }
-            StoreMsg::ClaimDueScheduledMessages { now, reply } => {
-                send_reply(reply, state.claim_due_scheduled_messages(now));
+            StoreMsg::ClaimDueScheduledMessages {
+                now,
+                max_claims,
+                reply,
+            } => {
+                send_reply(
+                    reply,
+                    state.claim_due_scheduled_messages_with_capacity(now, max_claims),
+                );
             }
             StoreMsg::SettleScheduledMessage {
                 id,
