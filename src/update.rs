@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use tar::{Archive, EntryType};
 
 use crate::error::AppError;
@@ -245,7 +245,7 @@ impl<R: Read> Read for BoundedReader<R> {
 
 fn extract_archive_with_limit(archive: &Path, dest: &Path, limit: u64) -> Result<(), AppError> {
     let file = std::fs::File::open(archive)?;
-    let decoder = BoundedReader::new(GzDecoder::new(file), limit);
+    let decoder = BoundedReader::new(MultiGzDecoder::new(file), limit);
     let mut tar = Archive::new(decoder);
 
     {
@@ -688,6 +688,67 @@ mod tests {
         }
         let out = tempfile::tempdir().unwrap();
         let err = super::extract_archive_with_limit(&pax_path, out.path(), 4096).unwrap_err();
+        assert!(err.to_string().contains("decompressed size limit"), "{err}");
+
+        // multi-member valid gzip archive decompresses cleanly
+        let multi_path = dir.path().join("multi-member.tar.gz");
+        {
+            let mut raw_tar = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut raw_tar);
+                let mut header = tar::Header::new_gnu();
+                let payload = b"#!/bin/sh\necho multi\n";
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "homebased", payload.as_slice())
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+            let mid = raw_tar.len() / 2;
+            let mut combined = Vec::new();
+            for part in [&raw_tar[..mid], &raw_tar[mid..]] {
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                std::io::Write::write_all(&mut enc, part).unwrap();
+                combined.extend_from_slice(&enc.finish().unwrap());
+            }
+            fs::write(&multi_path, &combined).unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        extract_archive(&multi_path, out.path()).unwrap();
+        assert_eq!(
+            fs::read(out.path().join("homebased")).unwrap(),
+            b"#!/bin/sh\necho multi\n"
+        );
+
+        // damaged second gzip member appended after a valid first member must fail
+        let bad_second_path = dir.path().join("bad-second-member.tar.gz");
+        let mut with_bad_second = bytes.clone();
+        with_bad_second.extend_from_slice(&bytes[..bytes.len() - 4]);
+        fs::write(&bad_second_path, &with_bad_second).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = extract_archive(&bad_second_path, out.path()).unwrap_err();
+        assert!(err.to_string().contains("gzip integrity"), "{err}");
+
+        // single oversized file and combined multiple files exceeding limit both fail
+        let one_big = dir.path().join("one-big.tar.gz");
+        write_tar_gz(&one_big, &[("homebased", &vec![b'a'; 6000], 0o755)]);
+        let out = tempfile::tempdir().unwrap();
+        let err = super::extract_archive_with_limit(&one_big, out.path(), 4096).unwrap_err();
+        assert!(err.to_string().contains("decompressed size limit"), "{err}");
+
+        let multi_small = dir.path().join("multi-small.tar.gz");
+        write_tar_gz(
+            &multi_small,
+            &[
+                ("part1", &vec![b'b'; 2000], 0o644),
+                ("homebased", &vec![b'c'; 2000], 0o755),
+            ],
+        );
+        let out = tempfile::tempdir().unwrap();
+        let err = super::extract_archive_with_limit(&multi_small, out.path(), 4096).unwrap_err();
         assert!(err.to_string().contains("decompressed size limit"), "{err}");
     }
 

@@ -297,9 +297,16 @@ fn configure_curl_proxies(
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
-    let no_proxy = read("no_proxy")
-        .or_else(|| read("NO_PROXY"))
-        .and_then(|value| NoProxy::from_string(&value));
+    let no_proxy_raw = read("no_proxy").or_else(|| read("NO_PROXY"));
+    if no_proxy_raw
+        .as_deref()
+        .is_some_and(|raw| raw.split(',').any(|entry| entry.trim() == "*"))
+    {
+        // reqwest's NoProxy `*` only matches hostnames, not IP literals; curl
+        // treats `*` as bypassing proxies for every host and IP address
+        return builder;
+    }
+    let no_proxy = no_proxy_raw.and_then(|value| NoProxy::from_string(&value));
 
     if let Some(url) = read("http_proxy").map(normalize_proxy_url)
         && let Ok(proxy) = Proxy::http(url)
@@ -850,7 +857,7 @@ mod tests {
         let origin_hits = Arc::new(AtomicUsize::new(0));
         let origin_hits_srv = Arc::clone(&origin_hits);
         let origin_server = thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut stream, _) = origin_listener.accept().unwrap();
                 origin_hits_srv.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 1024];
@@ -926,6 +933,19 @@ mod tests {
             .unwrap();
         assert_eq!(res.body, "origin");
 
+        // NO_PROXY=* must bypass proxies for IPv4/IPv6 literals as well as hostnames
+        let wildcard_no_proxy_client =
+            super::build_client_with_env(false, super::ProxyMode::Env, |key| match key {
+                "http_proxy" => Some(proxy_url.clone()),
+                "NO_PROXY" => Some("*".into()),
+                _ => None,
+            })
+            .unwrap();
+        let res = super::execute_request(&wildcard_no_proxy_client, &make_req(&origin_url))
+            .await
+            .unwrap();
+        assert_eq!(res.body, "origin");
+
         // lowercase http_proxy without no_proxy routes through the proxy
         let lower_client =
             super::build_client_with_env(false, super::ProxyMode::Env, |key| match key {
@@ -940,7 +960,7 @@ mod tests {
 
         origin_server.join().unwrap();
         proxy_server.join().unwrap();
-        assert_eq!(origin_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 4);
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
     }
 
