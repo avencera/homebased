@@ -303,7 +303,18 @@ fn configure_curl_proxies(
         // treats exact `*` as bypassing proxies for every host and IP address
         return builder;
     }
-    let no_proxy = no_proxy_raw.and_then(|value| NoProxy::from_string(&value));
+    // strip standalone `*` from mixed lists because curl only treats `*` as a
+    // wildcard when it is the entire NO_PROXY value
+    let no_proxy = no_proxy_raw
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty() && *entry != "*")
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|cleaned| !cleaned.is_empty())
+        .and_then(|value| NoProxy::from_string(&value));
 
     if let Some(url) = read("http_proxy").map(normalize_proxy_url)
         && let Ok(proxy) = Proxy::http(url)
@@ -872,7 +883,7 @@ mod tests {
         let proxy_hits = Arc::new(AtomicUsize::new(0));
         let proxy_hits_srv = Arc::clone(&proxy_hits);
         let proxy_server = thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (mut stream, _) = proxy_listener.accept().unwrap();
                 proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 1024];
@@ -945,7 +956,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.body, "origin");
 
-        // NO_PROXY=*,localhost must not disable proxies for unmatched IPs (matches curl)
+        // NO_PROXY=*,localhost must not disable proxies for unmatched IPs or hostnames
         let list_wildcard_client =
             super::build_client_with_env(false, super::ProxyMode::Env, |key| match key {
                 "http_proxy" => Some(proxy_url.clone()),
@@ -956,6 +967,13 @@ mod tests {
         let res = super::execute_request(&list_wildcard_client, &make_req(&origin_url))
             .await
             .unwrap();
+        assert_eq!(res.body, "proxy");
+        let res = super::execute_request(
+            &list_wildcard_client,
+            &make_req("http://example.test/check"),
+        )
+        .await
+        .unwrap();
         assert_eq!(res.body, "proxy");
 
         // lowercase http_proxy without no_proxy routes through the proxy
@@ -973,7 +991,7 @@ mod tests {
         origin_server.join().unwrap();
         proxy_server.join().unwrap();
         assert_eq!(origin_hits.load(Ordering::SeqCst), 4);
-        assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 3);
     }
 
     fn closed_addr() -> std::net::SocketAddr {
