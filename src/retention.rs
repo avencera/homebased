@@ -481,6 +481,13 @@ pub struct GcReport {
 }
 
 impl GcReport {
+    /// Whether the pass removed everything it decided to and its T3 part
+    /// completed; `homebased gc` exits non-zero otherwise
+    #[must_use]
+    pub fn completed(&self) -> bool {
+        self.failures.is_empty() && self.t3.as_ref().is_none_or(T3Report::completed)
+    }
+
     /// Bytes pruned, or that would be under `--dry-run`
     #[must_use]
     pub fn freed(&self) -> u64 {

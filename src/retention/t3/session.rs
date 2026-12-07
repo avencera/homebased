@@ -9,6 +9,10 @@
 //! Unlike a wake, which makes one call per session, a pass issues one session,
 //! opens one socket, sends every `thread.delete` over it with its own request
 //! id, and revokes the session when it is dropped
+//!
+//! T3 keeps a receipt of every command id it has seen and answers a repeated
+//! id with that receipt, a refusal included, so each pass sends its deletes
+//! under ids of its own: a delete T3 refused once is judged again next pass
 
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind, Read, Write};
@@ -27,7 +31,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tungstenite::handshake::HandshakeError;
 use tungstenite::{Message, WebSocket};
-use uuid::Builder;
+use uuid::{Builder, Uuid};
 
 use crate::curl::{self, CurlMethod, CurlRequest};
 use crate::t3::T3Env;
@@ -73,6 +77,8 @@ pub(super) struct Session {
     // fields drop in order: the socket closes before the session is revoked
     socket: WebSocket<DeadlineStream>,
     next_request: u64,
+    /// Scopes this pass's command ids
+    pass: Uuid,
     _token: IssuedToken,
 }
 
@@ -88,18 +94,19 @@ impl Session {
         Ok(Self {
             socket,
             next_request: 1,
+            pass: Uuid::now_v7(),
             _token: token,
         })
     }
 
     /// Soft-delete one thread with T3's own `thread.delete`
     ///
-    /// The command id derives from the thread, so a delete retried after a
-    /// lost reply is one command to T3
+    /// The command id derives from the pass and the thread, so the same delete
+    /// sent twice in one pass is one command to T3
     pub(super) fn delete_thread(&mut self, thread: &str) -> Result<(), DeleteError> {
         let payload = json!({
             "type": "thread.delete",
-            "commandId": command_id(thread),
+            "commandId": command_id(self.pass, thread),
             "threadId": thread,
         });
         match self.call(DISPATCH_METHOD, &payload)? {
@@ -133,11 +140,12 @@ impl Session {
     }
 }
 
-/// `commandId` of the delete of `thread`
-pub(super) fn command_id(thread: &str) -> String {
+/// `commandId` of the delete of `thread` in `pass`
+pub(super) fn command_id(pass: Uuid, thread: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"homebased-t3-retention-delete");
     hasher.update([0]);
+    hasher.update(pass.as_bytes());
     hasher.update(thread.as_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 16];

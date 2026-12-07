@@ -314,12 +314,9 @@ fn a_pass_prunes_only_ended_output_nothing_needs_and_tombstones_its_rows() {
     let report = fixture.pass(&config, PassMode::Apply);
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(report.pruned.len(), 5);
-    // a home without T3 skips only the T3 part
-    assert!(
-        matches!(&report.t3, Some(super::T3Report::Skipped { reason }) if reason.contains("not installed")),
-        "{:?}",
-        report.t3
-    );
+    // a home without T3 has no T3 part to do, and the pass completes
+    assert_eq!(report.t3, Some(super::T3Report::Absent));
+    assert!(report.completed());
     for id in &pruned_old {
         assert!(!fixture.task_dir(*id).exists());
     }

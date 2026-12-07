@@ -26,9 +26,18 @@
 //! - `orchestration_v2_projection_threads` has `updated_at`, `archived_at`,
 //!   `deleted_at`, and `payload_json` with `pinnedAt`, `snoozedUntil`,
 //!   `lineage.parentThreadId`, `lineage.relationshipToParent`,
-//!   `lineage.sideChat`, and `forkedFrom.threadId`. Run, request, subagent,
-//!   and effect statuses outside the terminal sets below count as busy, so a
-//!   status a later T3 adds keeps its thread
+//!   `lineage.sideChat`, `forkedFrom.threadId`, and `pullRequests[].watch`.
+//!   Run, request, subagent, turn item, and effect statuses outside the
+//!   terminal sets below count as busy, so a status a later T3 adds keeps its
+//!   thread
+//! - A finished subagent's result reaches its parent later:
+//!   `orchestration_v2_projection_subagents.completion_delivery_state` stays
+//!   `pending` or `claimed` until then. A provider-native subagent has none
+//! - Background work outlives the run that started it: a command, monitor,
+//!   tool, or subagent turn item that has not ended, a provider thread's
+//!   `pendingBackgroundTasks`, and a watched pull request link
+//! - T3 keeps a receipt per `commandId` and answers a repeated id with it, so
+//!   a refusal would come back for every later delete under the same id
 
 mod session;
 
@@ -88,6 +97,8 @@ impl Default for T3Rule {
 pub enum T3Report {
     /// `[retention.t3] enabled = false`
     Disabled,
+    /// T3 Code is not installed here: there is no `statev2.sqlite`
+    Absent,
     /// T3's state could not be read, so nothing was planned or deleted
     Skipped {
         /// Why
@@ -98,12 +109,26 @@ pub enum T3Report {
 }
 
 impl T3Report {
+    /// Whether the T3 part did everything it set out to: it is off, T3 Code is
+    /// not installed, or every planned delete was sent and succeeded
+    ///
+    /// An unreadable `statev2.sqlite` or an unreachable server with threads to
+    /// delete is not, so `homebased gc` says so in its exit status
+    #[must_use]
+    pub fn completed(&self) -> bool {
+        match self {
+            Self::Disabled | Self::Absent => true,
+            Self::Skipped { .. } => false,
+            Self::Planned(pass) => pass.unavailable.is_none() && pass.failures.is_empty(),
+        }
+    }
+
     /// Deletes that failed
     #[must_use]
     pub fn failures(&self) -> &[T3Failure] {
         match self {
             Self::Planned(pass) => &pass.failures,
-            Self::Disabled | Self::Skipped { .. } => &[],
+            Self::Disabled | Self::Absent | Self::Skipped { .. } => &[],
         }
     }
 }
@@ -195,10 +220,15 @@ pub enum T3KeepReason {
     ActiveRun,
     /// It waits on a question, an approval, or a request to link a machine
     PendingRequest,
-    /// It is the child of a delegated task that a live parent has not settled
+    /// A delegated task has not settled: it is the task's child and its live
+    /// parent has not settled it, or the task's result has not reached it
     OpenDelegatedTask,
     /// T3 still has effects to run for it
     PendingEffects,
+    /// T3 still runs background work for it after its run ended: a command,
+    /// monitor, tool, or subagent, a provider background task, or a pull
+    /// request watch
+    BackgroundWork,
     /// homebased still names it: an open child-thread link, a live watch, a
     /// sleeping thread, a live service, or a task or job not yet ended and
     /// reported
@@ -225,6 +255,7 @@ impl T3KeepReason {
             Self::PendingRequest => "pending_request",
             Self::OpenDelegatedTask => "open_delegated_task",
             Self::PendingEffects => "pending_effects",
+            Self::BackgroundWork => "background_work",
             Self::Homebased => "homebased",
             Self::Recent => "recent",
             Self::KeptLast => "kept_last",
@@ -236,7 +267,8 @@ impl T3KeepReason {
 /// Run the T3 part of a pass
 ///
 /// Every T3 problem ends in [`T3Report::Skipped`] or a report entry, never an
-/// error, so it cannot fail the rest of the pass
+/// error, so it cannot stop the rest of the pass; [`T3Report::completed`]
+/// tells `gc` whether it did all it set out to
 pub(super) fn run(
     env: &T3Env,
     store: &Store,
@@ -250,9 +282,7 @@ pub(super) fn run(
     }
     let state = env.userdata().join("statev2.sqlite");
     if !state.is_file() {
-        return T3Report::Skipped {
-            reason: "T3 Code is not installed: no statev2.sqlite".into(),
-        };
+        return T3Report::Absent;
     }
     let snapshot = match read_snapshot(&state) {
         Ok(snapshot) => snapshot,
@@ -441,6 +471,7 @@ struct Snapshot {
     scheduled: HashSet<String>,
     open_tasks: HashSet<String>,
     pending_effects: HashSet<String>,
+    background_work: HashSet<String>,
     /// Agent session ids of each thread's provider threads
     sessions: HashMap<String, Vec<String>>,
     storage: T3Storage,
@@ -449,6 +480,17 @@ struct Snapshot {
 const RUN_DONE: &str = "('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')";
 const REQUEST_DONE: &str = "('resolved', 'expired', 'cancelled')";
 const TASK_DONE: &str = "('completed', 'failed', 'cancelled', 'interrupted')";
+// T3 settles a task only once its result reached the parent; a provider-native
+// subagent has no delivery state, and one a later T3 adds counts as owed
+const DELIVERY_OWED: &str = "(completion_delivery_state IS NOT NULL
+     AND completion_delivery_state NOT IN ('acknowledged', 'delivered', 'disposed'))";
+// matches the predicate of T3's `turn_items_shell_pending_idx`; a command,
+// monitor, tool, or subagent item can outlive the run that started it
+const ITEM_BUSY: &str = "(type IN ('command_execution', 'dynamic_tool', 'subagent')
+     AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled'))";
+// matches the predicate of T3's `provider_threads_pending_tasks_idx`
+const PROVIDER_TASKS: &str = "CASE WHEN json_valid(payload_json)
+     THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0 ELSE 0 END";
 // the purge itself and title generation need nothing a delete removes
 const EFFECT_BUSY: &str = "status NOT IN ('succeeded', 'cancelled', 'failed')
      AND effect_type NOT IN ('thread-content.purge', 'thread-title.generate')";
@@ -483,6 +525,16 @@ const THREADS_SQL: &str = concat!(
      FROM orchestration_v2_projection_threads t
      WHERE t.deleted_at IS NULL"
 );
+
+// a watched pull request link of the thread's payload; T3 drops the watch of a
+// link a stack dismissed
+const WATCHES: &str = "json_each(CASE WHEN json_valid(t.payload_json) THEN t.payload_json END,
+                          '$.pullRequests') link";
+// the first line matches the predicate of T3's `threads_pull_requests_idx`
+const WATCHED: &str = "(CASE WHEN json_valid(t.payload_json)
+          THEN json_type(t.payload_json, '$.pullRequests[0]') END) IS NOT NULL
+     AND json_type(link.value, '$.watch') IS NOT NULL
+     AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'";
 
 const FORKS_SQL: &str = "SELECT source_thread_id, target_thread_id
      FROM orchestration_v2_projection_context_transfers WHERE type = 'fork'";
@@ -528,13 +580,30 @@ fn pending_requests_sql() -> String {
     )
 }
 
-// T3's purge keeps a child whose open task a live parent still settles
+// T3's purge keeps a child whose open task a live parent still settles, and a
+// finished task's result waits in its record until it reaches the parent
 fn open_tasks_sql() -> String {
     format!(
-        "SELECT DISTINCT s.child_thread_id FROM orchestration_v2_projection_subagents s
+        "SELECT s.child_thread_id FROM orchestration_v2_projection_subagents s
          JOIN orchestration_v2_projection_threads p ON p.thread_id = s.thread_id
          WHERE s.child_thread_id IS NOT NULL AND p.deleted_at IS NULL
-           AND s.status NOT IN {TASK_DONE}"
+           AND (s.status NOT IN {TASK_DONE} OR {DELIVERY_OWED})
+         UNION SELECT thread_id FROM orchestration_v2_projection_subagents
+         WHERE {DELIVERY_OWED}"
+    )
+}
+
+// T3 keeps monitors, background commands and tasks, and pull request watches
+// going after a run ends, and wakes the thread when they report
+fn background_work_sql() -> String {
+    format!(
+        "SELECT thread_id FROM orchestration_v2_projection_turn_items
+         INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx
+         WHERE {ITEM_BUSY}
+         UNION SELECT thread_id FROM orchestration_v2_projection_provider_threads
+         WHERE thread_id IS NOT NULL AND {PROVIDER_TASKS}
+         UNION SELECT t.thread_id FROM orchestration_v2_projection_threads t, {WATCHES}
+         WHERE t.deleted_at IS NULL AND ({WATCHED})"
     )
 }
 
@@ -608,6 +677,7 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
     let scheduled = ids(SCHEDULED_SQL, "scheduled tasks")?;
     let open_tasks = ids(&open_tasks_sql(), "subagents")?;
     let pending_effects = ids(&pending_effects_sql(), "effect outbox")?;
+    let background_work = ids(&background_work_sql(), "background work")?;
     let storage = read_storage(&db).map_err(|error| failed("page counts", error))?;
 
     Ok(Snapshot {
@@ -618,6 +688,7 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
         scheduled,
         open_tasks,
         pending_effects,
+        background_work,
         sessions,
         storage,
     })
@@ -841,6 +912,8 @@ fn own_reason(
         T3KeepReason::OpenDelegatedTask
     } else if snapshot.pending_effects.contains(id) {
         T3KeepReason::PendingEffects
+    } else if snapshot.background_work.contains(id) {
+        T3KeepReason::BackgroundWork
     } else if named {
         T3KeepReason::Homebased
     } else if age(now, activity.last) < rule.max_age {
@@ -1030,9 +1103,17 @@ fn busy_sql() -> String {
              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
                         JOIN orchestration_v2_projection_threads p ON p.thread_id = s.thread_id
                         WHERE s.child_thread_id = ?1 AND p.deleted_at IS NULL
-                          AND s.status NOT IN {TASK_DONE})
+                          AND (s.status NOT IN {TASK_DONE} OR {DELIVERY_OWED}))
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents
+                        WHERE thread_id = ?1 AND {DELIVERY_OWED})
              OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
-                        WHERE thread_id = ?1 AND {EFFECT_BUSY})"
+                        WHERE thread_id = ?1 AND {EFFECT_BUSY})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
+                        WHERE thread_id = ?1 AND {ITEM_BUSY})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads
+                        WHERE thread_id = ?1 AND {PROVIDER_TASKS})
+             OR EXISTS (SELECT 1 FROM orchestration_v2_projection_threads t, {WATCHES}
+                        WHERE t.thread_id = ?1 AND ({WATCHED}))"
     )
 }
 

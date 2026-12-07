@@ -225,6 +225,6 @@ fn log_pass(report: &GcReport) {
             }
         }
         Some(T3Report::Skipped { reason }) => warn!(%reason, "retention skipped T3 threads"),
-        Some(T3Report::Disabled) | None => {}
+        Some(T3Report::Disabled | T3Report::Absent) | None => {}
     }
 }

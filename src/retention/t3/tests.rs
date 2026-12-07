@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -79,7 +79,8 @@ impl State {
                 payload_json TEXT NOT NULL DEFAULT '{}');
              CREATE TABLE orchestration_v2_projection_subagents (
                 subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, child_thread_id TEXT,
-                status TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}');
+                status TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',
+                completion_delivery_state TEXT);
              CREATE TABLE orchestration_v2_effect_outbox (
                 effect_id TEXT PRIMARY KEY, thread_id TEXT, effect_type TEXT NOT NULL,
                 status TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}');
@@ -97,6 +98,10 @@ impl State {
                 turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, type TEXT NOT NULL,
                 status TEXT NOT NULL, updated_at TEXT NOT NULL,
                 payload_json TEXT NOT NULL DEFAULT '{}');
+             CREATE INDEX orchestration_v2_projection_turn_items_shell_pending_idx
+                ON orchestration_v2_projection_turn_items(thread_id)
+                WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
+                  AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled');
              CREATE TABLE scheduled_tasks (
                 task_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, thread_id TEXT);",
         )
@@ -176,6 +181,58 @@ impl State {
         )
     }
 
+    /// A delegated task of `parent`, with T3 `0.1.14`'s delivery state of its
+    /// result to `parent`
+    fn task(
+        &self,
+        id: &str,
+        parent: &str,
+        child: Option<&str>,
+        status: &str,
+        delivery: Option<&str>,
+    ) -> &Self {
+        self.0
+            .execute(
+                "INSERT INTO orchestration_v2_projection_subagents
+                 (subagent_id, thread_id, child_thread_id, status, completion_delivery_state)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, parent, child, status, delivery],
+            )
+            .unwrap();
+        self
+    }
+
+    fn turn_item(
+        &self,
+        id: &str,
+        thread: &str,
+        kind: &str,
+        status: &str,
+        payload: &Value,
+    ) -> &Self {
+        self.sql(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             (turn_item_id, thread_id, type, status, updated_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, '2026-10-01T00:00:00Z', ?5)",
+            &[id, thread, kind, status, &payload.to_string()],
+        )
+    }
+
+    /// A provider thread of `thread` with the background tasks its provider
+    /// reports still running
+    fn background_tasks(&self, thread: &str, tasks: &Value) -> &Self {
+        self.sql(
+            "INSERT INTO orchestration_v2_projection_provider_threads
+             (provider_thread_id, thread_id, provider, updated_at, payload_json)
+             VALUES (?1, ?2, 'claudeAgent', '2026-10-01T00:00:00Z', ?3)",
+            &[
+                &format!("background-{thread}"),
+                thread,
+                &json!({ "pendingBackgroundTasks": tasks }).to_string(),
+            ],
+        )
+    }
+
     fn deleted(&self) -> HashSet<String> {
         let mut statement = self
             .0
@@ -208,8 +265,20 @@ struct Seen {
 struct MockT3 {
     origin: String,
     seen: Arc<Mutex<Seen>>,
+    refuse: Arc<Mutex<HashSet<String>>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// What the mock keeps between connections, as T3 keeps it in its database
+struct Server {
+    state: PathBuf,
+    /// Threads whose delete T3 refuses for now
+    refuse: Arc<Mutex<HashSet<String>>>,
+    /// Whether each `commandId` T3 has seen was accepted; T3 replays a stored
+    /// receipt, refusal included, for a command id it has seen
+    receipts: Mutex<HashMap<String, bool>>,
+    seen: Arc<Mutex<Seen>>,
 }
 
 impl MockT3 {
@@ -219,12 +288,20 @@ impl MockT3 {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Seen::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let refuse: HashSet<String> = refuse.iter().map(|id| (*id).to_owned()).collect();
-        let (record, stopped) = (Arc::clone(&seen), Arc::clone(&stop));
+        let refuse = Arc::new(Mutex::new(
+            refuse.iter().map(|id| (*id).to_owned()).collect(),
+        ));
+        let server = Server {
+            state,
+            refuse: Arc::clone(&refuse),
+            receipts: Mutex::new(HashMap::new()),
+            seen: Arc::clone(&seen),
+        };
+        let stopped = Arc::clone(&stop);
         let worker = thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve(stream, &state, &refuse, &record),
+                    Ok((stream, _)) => serve(stream, &server),
                     Err(_) => thread::sleep(Duration::from_millis(5)),
                 }
             }
@@ -232,9 +309,15 @@ impl MockT3 {
         Self {
             origin,
             seen,
+            refuse,
             stop,
             worker: Some(worker),
         }
+    }
+
+    /// Stop refusing the delete of `thread`
+    fn allow(&self, thread: &str) {
+        self.refuse.lock().unwrap().remove(thread);
     }
 
     fn seen(&self) -> Seen {
@@ -259,7 +342,8 @@ impl Drop for MockT3 {
     }
 }
 
-fn serve(mut stream: TcpStream, state: &Path, refuse: &HashSet<String>, seen: &Mutex<Seen>) {
+fn serve(mut stream: TcpStream, server: &Server) {
+    let seen = &server.seen;
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -304,7 +388,7 @@ fn serve(mut stream: TcpStream, state: &Path, refuse: &HashSet<String>, seen: &M
         let Ok(mut socket) = tungstenite::accept(replay) else {
             return;
         };
-        let db = Connection::open(state).unwrap();
+        let db = Connection::open(&server.state).unwrap();
         let mut sequence = 0;
         while let Ok(message) = socket.read() {
             let Message::Text(text) = message else {
@@ -317,22 +401,35 @@ fn serve(mut stream: TcpStream, state: &Path, refuse: &HashSet<String>, seen: &M
             assert_eq!(request["tag"], "orchestration.dispatchCommand");
             let payload = request["payload"].clone();
             let thread = payload["threadId"].as_str().unwrap().to_owned();
+            let command = payload["commandId"].as_str().unwrap().to_owned();
             seen.lock().unwrap().deletes.push(payload);
             // a ping before each reply, which the client must answer
             let _ = socket.send(Message::text(json!({ "_tag": "Ping" }).to_string()));
-            let exit = if refuse.contains(&thread) {
+            let mut receipts = server.receipts.lock().unwrap();
+            let accepted = match receipts.get(&command) {
+                Some(&accepted) => accepted,
+                None => {
+                    let accepted = !server.refuse.lock().unwrap().contains(&thread);
+                    if accepted {
+                        db.execute(
+                            "UPDATE orchestration_v2_projection_threads SET deleted_at = ?2
+                             WHERE thread_id = ?1",
+                            params![thread, stamp(Utc::now())],
+                        )
+                        .unwrap();
+                    }
+                    receipts.insert(command, accepted);
+                    accepted
+                }
+            };
+            drop(receipts);
+            let exit = if accepted {
+                sequence += 1;
+                json!({ "_tag": "Success", "value": { "sequence": sequence } })
+            } else {
                 json!({ "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": {
                     "_tag": "OrchestrationV2DispatchCommandError", "message": "no such thread"
                 }}]})
-            } else {
-                db.execute(
-                    "UPDATE orchestration_v2_projection_threads SET deleted_at = ?2
-                     WHERE thread_id = ?1",
-                    params![thread, stamp(Utc::now())],
-                )
-                .unwrap();
-                sequence += 1;
-                json!({ "_tag": "Success", "value": { "sequence": sequence } })
             };
             let reply = json!({ "_tag": "Exit", "requestId": request["id"], "exit": exit });
             let _ = socket.send(Message::text(reply.to_string()));
@@ -774,7 +871,9 @@ fn a_dry_run_sends_nothing_and_a_pass_deletes_the_same_threads_over_one_session(
         "a dry run issues no session"
     );
 
-    let applied = planned(setup.pass(&rule, PassMode::Apply));
+    let report = setup.pass(&rule, PassMode::Apply);
+    assert!(report.completed(), "{report:?}");
+    let applied = planned(report);
     assert_eq!(ids(&applied), DELETE_ORDER);
     assert!(applied.failures.is_empty(), "{:?}", applied.failures);
     assert_eq!(server.deleted_ids(), DELETE_ORDER);
@@ -786,11 +885,15 @@ fn a_dry_run_sends_nothing_and_a_pass_deletes_the_same_threads_over_one_session(
         ["fake-session"],
         "revoked at the end"
     );
+    let mut commands = HashSet::new();
     for payload in &seen.deletes {
         let thread = payload["threadId"].as_str().unwrap();
+        let command = payload["commandId"].as_str().unwrap();
+        assert!(Uuid::parse_str(command).is_ok(), "{command}");
+        assert!(commands.insert(command.to_owned()), "one id per delete");
         assert_eq!(
             payload,
-            &json!({ "type": "thread.delete", "commandId": command_id(thread), "threadId": thread })
+            &json!({ "type": "thread.delete", "commandId": command, "threadId": thread })
         );
     }
     let mut expected: HashSet<String> = DELETE_ORDER.iter().map(|id| (*id).to_owned()).collect();
@@ -843,7 +946,9 @@ fn a_refused_delete_keeps_its_parent_and_the_pass_goes_on() {
     let state = mixed_state(&setup);
     let server = setup.serve(&["old-sub"]);
 
-    let pass = planned(setup.pass(&T3Rule::default(), PassMode::Apply));
+    let report = setup.pass(&T3Rule::default(), PassMode::Apply);
+    assert!(!report.completed());
+    let pass = planned(report);
     assert_eq!(ids(&pass), ["older", "woke", "archived"]);
     assert_eq!(pass.failures.len(), 1);
     assert_eq!(pass.failures[0].thread, "old-sub");
@@ -861,43 +966,62 @@ fn a_refused_delete_keeps_its_parent_and_the_pass_goes_on() {
 }
 
 #[test]
-fn an_unreachable_server_deletes_nothing_without_failing() {
+fn an_unreachable_server_deletes_nothing_and_leaves_the_pass_incomplete() {
     let setup = Setup::new();
     let state = mixed_state(&setup);
     // a live pid at an origin nothing listens on
     write_runtime(&setup.t3.userdata(), "http://127.0.0.1:1", live_pid());
 
-    let pass = planned(setup.pass(&T3Rule::default(), PassMode::Apply));
+    let report = setup.pass(&T3Rule::default(), PassMode::Apply);
+    assert!(!report.completed(), "gc fails when it could not delete");
+    let pass = planned(report);
     assert!(pass.deleted.is_empty());
     assert!(pass.failures.is_empty());
     assert!(pass.unavailable.is_some());
     assert_eq!(pass.eligible, 5);
     assert_eq!(state.deleted(), HashSet::from(["gone".to_owned()]));
+
+    // with nothing to delete, the server is never needed
+    let patient = T3Rule {
+        max_age: 365 * crate::retention::DAY,
+        ..T3Rule::default()
+    };
+    let idle = setup.pass(&patient, PassMode::Apply);
+    assert!(idle.completed(), "{idle:?}");
+    assert_eq!(planned(idle).unavailable, None);
+    // nor by a dry run
+    assert!(setup.pass(&T3Rule::default(), PassMode::DryRun).completed());
 }
 
 #[test]
-fn a_missing_or_foreign_state_database_and_a_disabled_rule_skip_t3() {
+fn a_machine_without_t3_completes_and_an_unreadable_state_database_does_not() {
     let setup = Setup::new();
-    assert!(matches!(
-        setup.pass(&T3Rule::default(), PassMode::Apply),
-        T3Report::Skipped { reason } if reason.contains("not installed")
-    ));
+    let absent = setup.pass(&T3Rule::default(), PassMode::Apply);
+    assert_eq!(absent, T3Report::Absent);
+    assert!(absent.completed(), "gc succeeds where T3 is not installed");
 
     // a database without T3's tables is never guessed at
     Connection::open(setup.state_path())
         .unwrap()
         .execute_batch("CREATE TABLE unrelated (id INTEGER)")
         .unwrap();
-    assert!(matches!(
-        setup.pass(&T3Rule::default(), PassMode::Apply),
-        T3Report::Skipped { reason } if reason.contains("threads")
-    ));
+    let foreign = setup.pass(&T3Rule::default(), PassMode::Apply);
+    assert!(
+        matches!(&foreign, T3Report::Skipped { reason } if reason.contains("threads")),
+        "{foreign:?}"
+    );
+    assert!(
+        !foreign.completed(),
+        "gc fails when T3's state is unreadable"
+    );
 
     let disabled = T3Rule {
         enabled: false,
         ..T3Rule::default()
     };
-    assert_eq!(setup.pass(&disabled, PassMode::Apply), T3Report::Disabled);
+    let off = setup.pass(&disabled, PassMode::Apply);
+    assert_eq!(off, T3Report::Disabled);
+    assert!(off.completed());
 }
 
 /// Records deletes, and lets a test change the state between them
@@ -1096,4 +1220,221 @@ fn remote_work_keeps_its_thread_until_it_ends_or_is_refused() {
     deleted.sort_unstable();
     assert_eq!(deleted, ["finished-job", "refused-task"]);
     assert_eq!(pass.kept.get(&T3KeepReason::Homebased), Some(&4));
+}
+
+/// A pull request link of T3 `0.1.14`'s thread payload, watched when `watch`
+fn pull_request(number: u64, source: &str, watch: bool) -> Value {
+    let mut link = json!({
+        "host": "github.com", "repository": "owner/repo", "number": number,
+        "url": format!("https://github.com/owner/repo/pull/{number}"),
+        "source": source, "linkedAt": "2026-10-01T00:00:00Z", "snapshot": null
+    });
+    if watch {
+        link["watch"] = json!({ "until": "merged", "checksPending": true });
+    }
+    link
+}
+
+#[test]
+fn a_result_not_yet_delivered_keeps_its_task_and_parent() {
+    let setup = Setup::new();
+    let state = setup.state();
+    for (name, status, delivery) in [
+        ("pending", "completed", Some("pending")),
+        ("claimed", "failed", Some("claimed")),
+        // a delivery state a later T3 adds counts as not delivered
+        ("future", "completed", Some("redelivering")),
+        ("delivered", "completed", Some("delivered")),
+        ("acknowledged", "cancelled", Some("acknowledged")),
+        ("disposed", "interrupted", Some("disposed")),
+        // a provider-native subagent has no delivery of its own
+        ("native", "completed", None),
+    ] {
+        let (parent, child) = (format!("boss-{name}"), format!("sub-{name}"));
+        state
+            .thread(&parent, 20)
+            .subagent(&child, &parent, 20)
+            .task(
+                &format!("task-{name}"),
+                &parent,
+                Some(&child),
+                status,
+                delivery,
+            );
+    }
+    // a result owed to a parent whose child thread is gone
+    state.thread("owed-parent", 20).task(
+        "task-orphan",
+        "owed-parent",
+        None,
+        "completed",
+        Some("claimed"),
+    );
+
+    let pass = planned(setup.pass(&T3Rule::default(), PassMode::DryRun));
+    let mut deleted = ids(&pass);
+    deleted.sort_unstable();
+    assert_eq!(
+        deleted,
+        [
+            "boss-acknowledged",
+            "boss-delivered",
+            "boss-disposed",
+            "boss-native",
+            "sub-acknowledged",
+            "sub-delivered",
+            "sub-disposed",
+            "sub-native",
+        ]
+    );
+    // each owed result keeps its child and its parent, and the parent owed
+    // one without a child thread
+    assert_eq!(pass.kept.get(&T3KeepReason::OpenDelegatedTask), Some(&7));
+    assert_eq!(pass.kept.get(&T3KeepReason::Dependent), None);
+}
+
+#[test]
+fn background_work_keeps_its_thread() {
+    let setup = Setup::new();
+    let state = setup.state();
+    state
+        .thread("monitor", 20)
+        .turn_item("item-1", "monitor", "command_execution", "running", &json!({ "monitor": true }))
+        .thread("tool", 20)
+        .turn_item("item-2", "tool", "dynamic_tool", "waiting", &json!({}))
+        .thread("native-task", 20)
+        .background_tasks("native-task", &json!([{ "taskId": "bg-1", "kind": "background_task" }]))
+        .thread_with(
+            "pr-watch",
+            20,
+            &json!({ "pullRequests": [pull_request(1, "created", false), pull_request(2, "agent", true)] }),
+        )
+        // ended work, no background tasks, an unwatched or dismissed link
+        .thread("finished-command", 20)
+        .turn_item("item-3", "finished-command", "command_execution", "completed", &json!({}))
+        .thread("no-tasks", 20)
+        .background_tasks("no-tasks", &json!([]))
+        .thread_with("pr-link", 20, &json!({ "pullRequests": [pull_request(3, "created", false)] }))
+        .thread_with(
+            "pr-dismissed",
+            20,
+            &json!({ "pullRequests": [pull_request(4, "stack-dismissed", true)] }),
+        );
+
+    let pass = planned(setup.pass(&T3Rule::default(), PassMode::DryRun));
+    let mut deleted = ids(&pass);
+    deleted.sort_unstable();
+    assert_eq!(
+        deleted,
+        ["finished-command", "no-tasks", "pr-dismissed", "pr-link"]
+    );
+    assert_eq!(pass.kept.get(&T3KeepReason::BackgroundWork), Some(&4));
+}
+
+#[test]
+fn a_thread_owed_a_result_or_given_background_work_after_the_plan_is_not_deleted() {
+    let setup = Setup::new();
+    let state = setup.state();
+    state
+        .thread("first", 30)
+        .thread("keeper", 1)
+        .subagent("owed-child", "keeper", 25)
+        .thread("owed-parent", 24)
+        .thread("monitors", 23)
+        .thread("background", 22)
+        .thread("watches", 21);
+    let snapshot = read_snapshot(&setup.state_path()).unwrap();
+    let now = Utc::now();
+    let plan = plan(&T3Rule::default(), now, &snapshot, &References::default());
+    assert_eq!(plan.order.len(), 6);
+
+    let watched = json!({ "pullRequests": [pull_request(5, "agent", true)] }).to_string();
+    let writer = State(Connection::open(setup.state_path()).unwrap());
+    let on_delete = |thread: &str| {
+        if thread != "first" {
+            return;
+        }
+        writer
+            .task(
+                "task-1",
+                "keeper",
+                Some("owed-child"),
+                "completed",
+                Some("pending"),
+            )
+            .task("task-2", "owed-parent", None, "completed", Some("claimed"))
+            .turn_item(
+                "item-1",
+                "monitors",
+                "command_execution",
+                "running",
+                &json!({ "monitor": true }),
+            )
+            .background_tasks(
+                "background",
+                &json!([{ "taskId": "bg-1", "kind": "subagent" }]),
+            )
+            .sql(
+                "UPDATE orchestration_v2_projection_threads SET payload_json = ?1
+                 WHERE thread_id = 'watches'",
+                &[&watched],
+            );
+    };
+    let mut recorder = Recorder {
+        deleted: Vec::new(),
+        on_delete: &on_delete,
+    };
+    let applied = apply(
+        &setup.state_path(),
+        &snapshot,
+        &plan,
+        &plan.order,
+        now - chrono::Duration::days(7),
+        &mut recorder,
+        &|| false,
+    );
+    assert_eq!(recorder.deleted, ["first"]);
+    assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+}
+
+#[test]
+fn a_refusal_is_not_replayed_to_a_later_pass() {
+    if !curl_available() {
+        return;
+    }
+    let setup = Setup::new();
+    let state = mixed_state(&setup);
+    let server = setup.serve(&["old-sub"]);
+
+    let first = planned(setup.pass(&T3Rule::default(), PassMode::Apply));
+    assert_eq!(ids(&first), ["older", "woke", "archived"]);
+    assert_eq!(first.failures.len(), 1);
+
+    // T3 would now accept it, and keeps the refusal under the first command id
+    server.allow("old-sub");
+    let second = planned(setup.pass(&T3Rule::default(), PassMode::Apply));
+    assert!(second.failures.is_empty(), "{:?}", second.failures);
+    assert_eq!(ids(&second), ["old-sub", "old"]);
+    assert!(state.deleted().contains("old"));
+
+    let attempts: Vec<Value> = server
+        .seen()
+        .deletes
+        .into_iter()
+        .filter(|payload| payload["threadId"] == "old-sub")
+        .map(|payload| payload["commandId"].clone())
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_ne!(
+        attempts[0], attempts[1],
+        "each pass sends its own command id"
+    );
+}
+
+#[test]
+fn a_delete_command_id_is_stable_within_a_pass_and_new_in_the_next() {
+    let (pass, next) = (Uuid::now_v7(), Uuid::now_v7());
+    assert_eq!(command_id(pass, "thread-1"), command_id(pass, "thread-1"));
+    assert_ne!(command_id(pass, "thread-1"), command_id(pass, "thread-2"));
+    assert_ne!(command_id(pass, "thread-1"), command_id(next, "thread-1"));
 }

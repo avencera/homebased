@@ -27,8 +27,11 @@ const LISTED: usize = 15;
 /// T3 threads idle longer than `retention.t3.max_age` (7 days by default) are
 /// deleted through T3's own `thread.delete`, at most `retention.t3.batch_limit`
 /// per pass, so T3 purges their history. Pinned, snoozed, running, waiting, and
-/// recent threads, threads homebased still uses, and threads whose subagents or
-/// side chats are kept are never deleted
+/// recent threads, threads with background work or an undelivered subagent
+/// result, threads homebased still uses, and threads whose subagents or side
+/// chats are kept are never deleted. `gc` exits non-zero when T3's state is
+/// unreadable or T3 is unreachable with threads to delete, but not on a machine
+/// without T3 Code
 #[derive(Debug, Args)]
 #[command(after_help = crate::cli::AFTER_HELP)]
 pub struct GcArgs {
@@ -53,11 +56,7 @@ pub async fn run(ctx: &Ctx, args: GcArgs) -> Result<ExitCode, AppError> {
         OutputMode::Human => print_human(&report),
     }
 
-    let t3_failed = report
-        .t3
-        .as_ref()
-        .is_some_and(|t3| !t3.failures().is_empty());
-    Ok(if report.failures.is_empty() && !t3_failed {
+    Ok(if report.completed() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -141,7 +140,8 @@ fn print_human(report: &GcReport) {
 
     match &report.t3 {
         Some(T3Report::Planned(pass)) => print_t3(report.dry_run, pass),
-        Some(T3Report::Skipped { reason }) => println!("\nT3 threads: skipped, {reason}"),
+        Some(T3Report::Skipped { reason }) => eprintln!("\ncould not read T3 threads: {reason}"),
+        Some(T3Report::Absent) => println!("\nT3 threads: none, T3 Code is not installed"),
         Some(T3Report::Disabled) => {
             println!("\nT3 threads: off (`[retention.t3] enabled = false`)")
         }

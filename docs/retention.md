@@ -101,8 +101,13 @@ A pass never deletes a thread that:
   with it
 - has a run that has not ended, or waits on a question, an approval, or a
   request to link a machine
-- is the child of a delegated task that its live parent has not settled
+- is the child of a delegated task that its live parent has not settled, or
+  is owed a finished task's result that T3 has not delivered yet, or is that
+  task's child
 - has effects T3 has not run yet
+- has background work T3 keeps going after a run ends: a command, monitor,
+  tool, or subagent still running, a provider background task, or a pull
+  request watch
 - homebased still uses: an open child-thread link that has not reported, a
   live watch, a sleeping thread, a live service, or a task or job that has not
   ended and been reported, including one running on another Fleet machine or
@@ -115,16 +120,20 @@ A pass never deletes a thread that:
 Subagents and side chats are deleted before the thread they came from, oldest
 first. Right before each delete the pass reads the thread again and skips it if
 it woke, was pinned or snoozed, gained a child, a schedule, or a link request
-since the pass planned. A run or request status that a later T3 adds counts as
+since the pass planned, or gained a result to deliver or background work. A
+run, request, task, item, or delivery status that a later T3 adds counts as
 busy. T3 has no conditional delete, so a pin or run that lands in the moment
 between that read and the delete is still lost, and the pass reads what
 homebased uses once, when it plans.
 
-If `statev2.sqlite` is missing, cannot be read, or lacks the tables the pass
-reads, the pass skips T3 threads and says why. If T3's server is not running or
-cannot be reached, it deletes nothing and says so. Neither stops the rest of the
-pass. A delete T3 refuses is listed, and the pass goes on with threads that do
-not depend on it.
+Without `statev2.sqlite`, T3 Code is not installed and the pass has no T3
+part. If the file cannot be read or lacks the tables the pass reads, the pass
+skips T3 threads and says why. If T3's server is not running or cannot be
+reached when there are threads to delete, it deletes nothing and says so.
+Neither stops the rest of the pass. A delete T3 refuses is listed, and the pass
+goes on with threads that do not depend on it. Each pass sends its deletes
+under command ids of its own, since T3 answers a command id it has seen with
+its first answer, so a delete T3 refused once is tried afresh next pass.
 
 Deleted rows free pages inside the file, which T3 reuses before the file grows
 again. T3 returns free pages to disk only when the file has
@@ -152,4 +161,6 @@ by reason, lists the deleted threads, and shows `statev2.sqlite`'s size and
 free space. `--json` lists every pruned entry and deleted thread. A vacuum holds the database while it
 runs, so other daemon work waits for it; run it only when the report shows
 free space worth returning. `gc` exits non-zero when it could not remove
-something or T3 failed a delete, and the next pass tries again.
+something, could not read `statev2.sqlite`, could not reach T3's server with
+threads to delete, or T3 refused a delete, and the next pass tries again. A
+machine without T3 Code does not make it fail.
