@@ -1206,25 +1206,24 @@ pub(crate) fn thread_index(env: &T3Env, freshness: Freshness) -> Result<Arc<T3Sn
 }
 
 /// Answer `lookup` from the snapshot this process shares for the T3 install
-/// at `userdata`, asking again at T3's latest commit when it finds nothing,
-/// since a recent snapshot may predate what the caller just made
+/// at `userdata`, at T3's latest commit
+///
+/// Point lookups pick where a callback goes, and a recent snapshot can name
+/// a thread a session has since left. Checking for a new commit costs one
+/// pragma, so only a T3 that wrote since pays for a refresh
 ///
 /// `None` when the process shares none, so the caller reads the file itself
 fn shared_lookup<T>(
     userdata: &Path,
-    lookup: impl Fn(&T3Snapshot) -> Option<T>,
+    lookup: impl FnOnce(&T3Snapshot) -> Option<T>,
 ) -> Option<Result<Option<T>, String>> {
     let state = T3State::installed(userdata)?;
-    let answer = |freshness| {
+    Some(
         state
-            .view(freshness)
+            .view(Freshness::Latest)
             .snapshot()
-            .map(|snapshot| lookup(&snapshot))
-    };
-    Some(match answer(Freshness::Recent) {
-        Ok(None) => answer(Freshness::Latest),
-        found => found,
-    })
+            .map(|snapshot| lookup(&snapshot)),
+    )
 }
 
 /// Running T3 server, thread, and bearer token for one provider session

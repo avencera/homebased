@@ -523,6 +523,8 @@ impl T3Snapshot {
         });
 
         let mut listed: Vec<OpenThread> = Vec::new();
+        let mut sessions = HashSet::new();
+        let mut threads = HashSet::new();
         for (driver, native, thread) in provider_rows.chain(legacy_rows) {
             let Some(thread) = open(thread) else {
                 continue;
@@ -535,18 +537,18 @@ impl T3Snapshot {
             else {
                 continue;
             };
-            let seen = listed
-                .iter()
-                .any(|open| open.session.id() == session.id() || open.t3_thread == thread.id);
-            if !seen {
-                listed.push(OpenThread {
-                    session,
-                    t3_thread: thread.id.clone(),
-                    title: thread.title.clone(),
-                    settled: false,
-                    details: thread.details.clone(),
-                });
+            if sessions.contains(&session.id()) || threads.contains(thread.id.as_str()) {
+                continue;
             }
+            sessions.insert(session.id());
+            threads.insert(thread.id.as_str());
+            listed.push(OpenThread {
+                session,
+                t3_thread: thread.id.clone(),
+                title: thread.title.clone(),
+                settled: false,
+                details: thread.details.clone(),
+            });
         }
         listed
     }

@@ -206,7 +206,11 @@ impl T3State {
             Err(detail) => return T3View::Unreadable(detail),
         };
         if let Err(detail) = &open.reader.required {
-            return T3View::Unreadable(detail.clone());
+            let detail = detail.clone();
+            // T3 may yet create what it lacks in the same file, so the next
+            // read checks again
+            *inner = Inner::Closed;
+            return T3View::Unreadable(detail);
         }
         match self.refresh(open) {
             Ok(snapshot) => T3View::Ready(snapshot),
@@ -901,6 +905,9 @@ fn update(
         changed |= put(&mut tables.threads, record.id.clone(), record);
     }
 
+    // rows past the previous read's last one, which the provider threads of a
+    // moved thread below must not move past before the scan for them
+    let since = marks.provider_rowid;
     // a thread moves with each write to its provider threads
     for thread in &touched {
         let fresh = session.rows(THREAD_PROVIDERS_SQL, [thread], provider_from_row)?;
@@ -916,7 +923,7 @@ fn update(
         }
     }
     // and a provider thread with no thread moves nothing
-    for row in session.rows(NEW_PROVIDERS_SQL, [marks.provider_rowid], provider_from_row)? {
+    for row in session.rows(NEW_PROVIDERS_SQL, [since], provider_from_row)? {
         marks.provider_rowid = marks.provider_rowid.max(row.rowid);
         changed |= put(&mut tables.providers, row.id.clone(), row);
     }
@@ -1146,6 +1153,22 @@ mod tests {
             Some(OTHER)
         );
         assert_eq!(snapshot.title_of(CHILD_SESSION), Some("Imported"));
+
+        // a provider thread with no thread, added before one that moves a thread
+        fixture.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads
+             (provider_thread_id, thread_id, provider, driver, updated_at, payload_json)
+             VALUES ('provider-thread:orphan', NULL, 'antigravity', 'antigravity',
+                     '2026-10-05T00:00:00Z',
+                     json_object('nativeThreadRef',
+                                 json_object('driver', 'antigravity', 'nativeId', ?1)))",
+            [SESSION],
+        );
+        let fixture = fixture.native("codex", "77777777-7777-4777-8777-777777777777", OTHER);
+        let snapshot = assert_matches_full_read(&state, &userdata);
+        assert!(
+            snapshot.has_recorded_session(ProviderThread::Antigravity(SESSION.parse().unwrap()))
+        );
         drop(fixture);
     }
 
@@ -1288,6 +1311,33 @@ mod tests {
             view(&home.path().join("elsewhere"), Freshness::Latest),
             T3View::Absent
         ));
+    }
+
+    #[test]
+    fn tables_t3_creates_after_a_failed_read_are_read_next_time() {
+        let home = TempDir::new().unwrap();
+        let userdata = userdata(&home);
+        let path = state_path(&userdata);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE migrations (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let state = T3State::install_with(&userdata, Duration::ZERO, Duration::from_secs(3600));
+        assert!(matches!(
+            state.view(Freshness::Latest),
+            T3View::Unreadable(_)
+        ));
+
+        // T3 migrates the same file in place
+        let fixture = V2State::create(&path).thread(PARENT, "Parent", false);
+        assert_eq!(
+            ready(state.view(Freshness::Latest))
+                .thread(PARENT)
+                .unwrap()
+                .title,
+            "Parent"
+        );
+        drop(fixture);
     }
 
     /// `EXPLAIN QUERY PLAN` of `sql` against T3's own schema, one step a line

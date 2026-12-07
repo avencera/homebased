@@ -95,6 +95,7 @@ impl Harness {
              CREATE TABLE IF NOT EXISTS orchestration_v2_projection_subagents (
                 subagent_id TEXT PRIMARY KEY,
                 thread_id TEXT NOT NULL,
+                run_id TEXT,
                 child_thread_id TEXT,
                 origin TEXT NOT NULL,
                 status TEXT NOT NULL,
