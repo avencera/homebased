@@ -367,11 +367,16 @@ async fn dashboard_reads_each_fleet_machine_on_its_own() {
 #[tokio::test(flavor = "multi_thread")]
 async fn large_remote_task_log_streams_and_pages_beyond_default_body_limit() {
     let viewer = Daemon::start("biglog-viewer", true);
+    let origin = Daemon::start("biglog-origin", true);
     let executor = Daemon::start("biglog-executor", true);
+    wait_for_probe(&origin.address()).await;
     wait_for_probe(&executor.address()).await;
+    add_peer(&viewer, &origin);
     add_peer(&viewer, &executor);
 
     let task = TaskId::new();
+    let spec = remote_spec(&executor, vec!["/bin/echo", "big-log"]);
+    seed_origin_route(&origin, &executor, task, &spec);
     seed_inspection_row(&executor, task);
     let mut big = String::with_capacity(1_600_000);
     big.push_str("START-MARKER\n");
@@ -407,12 +412,18 @@ async fn large_remote_task_log_streams_and_pages_beyond_default_body_limit() {
     assert!(text.ends_with("END-MARKER\n"));
 
     // json mode returns a bounded first page with cursor metadata, and --offset pages forward
+    // while keeping the resolved origin_machine from page 0 intact
     let (ok, page0) = inspect_cli(&viewer, "log", task);
     assert!(ok, "{page0}");
     assert_eq!(page0["has_more"], true, "{page0}");
     assert_eq!(page0["truncated"], true, "{page0}");
     assert_eq!(page0["offset"], 0, "{page0}");
     assert_eq!(page0["total_bytes"], big.len() as u64, "{page0}");
+    assert_eq!(page0["origin_machine"], origin.machine_id().to_string());
+    assert_eq!(
+        page0["execution_machine"],
+        executor.machine_id().to_string()
+    );
     let next = page0["next_offset"].as_u64().unwrap();
     assert!(next > 0 && next < big.len() as u64, "{page0}");
 
@@ -439,6 +450,11 @@ async fn large_remote_task_log_streams_and_pages_beyond_default_body_limit() {
     assert_eq!(page1["offset"], next, "{page1}");
     assert_eq!(page1["log"].as_str().unwrap().len(), 4096);
     assert_eq!(page1["has_more"], true, "{page1}");
+    assert_eq!(page1["origin_machine"], origin.machine_id().to_string());
+    assert_eq!(
+        page1["execution_machine"],
+        executor.machine_id().to_string()
+    );
 
     // explicit plain-text pages emit exact bytes with no synthetic newline appended
     let slice_a = viewer

@@ -769,9 +769,6 @@ struct LogQuery {
     offset: Option<u64>,
     #[serde(default)]
     limit: Option<usize>,
-    /// Optional resolved execution machine UUID to avoid repeating Fleet-wide discovery on paged reads
-    #[serde(default)]
-    machine: Option<crate::machine::MachineId>,
 }
 
 async fn log(
@@ -780,7 +777,7 @@ async fn log(
     Query(query): Query<LogQuery>,
 ) -> Result<Json<Value>, AppError> {
     let mode = LogReadMode::from_query(query.tail, query.offset, query.limit)?;
-    crate::daemon::inspection::log(&state, id, mode, query.machine)
+    crate::daemon::inspection::log(&state, id, mode)
         .await
         .map(Json)
 }

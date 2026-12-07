@@ -1180,28 +1180,28 @@ async fn log_cmd(
                 crate::home::MAX_LOG_CHUNK_BYTES
             ))
             .await?;
+        if value.get("offset").is_none() {
+            return Err(AppError::Usage {
+                message: "local daemon is on an older release that does not support paged log reads; restart the daemon after updating, or use --tail".into(),
+            });
+        }
         ctx.print_json(value)?;
         return Ok(ExitCode::SUCCESS);
     }
     // stream full logs in bounded chunks so both daemon and CLI stay O(chunk_size)
     let mut cursor = 0_u64;
-    let mut machine: Option<String> = None;
     let mut stdout = io::stdout().lock();
     let mut ends_with_newline = false;
     loop {
-        let mut path = format!(
+        let path = format!(
             "/v1/tasks/{id}/log?offset={cursor}&limit={}",
             crate::home::MAX_LOG_CHUNK_BYTES
         );
-        if let Some(ref resolved_machine) = machine {
-            path.push_str(&format!("&machine={resolved_machine}"));
-        }
         let value = client.get(&path).await?;
-        if machine.is_none() {
-            machine = value
-                .get("execution_machine")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        if cursor == 0 && value.get("offset").is_none() {
+            return Err(AppError::Usage {
+                message: "local daemon is on an older release that does not support paged log reads; restart the daemon after updating, or use --tail".into(),
+            });
         }
         let text = value
             .get("log")

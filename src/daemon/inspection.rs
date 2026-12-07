@@ -1,6 +1,8 @@
 //! Fleet task inspection through the caller's local daemon
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use serde::Deserialize;
@@ -303,37 +305,101 @@ async fn unlaunched_detail(state: &AppState, id: TaskId) -> Result<Option<Value>
     Ok(Some(value))
 }
 
+const LOG_OWNER_CACHE_TTL: Duration = Duration::from_secs(60);
+const LOG_OWNER_CACHE_MAX: usize = 256;
+
+#[derive(Clone)]
+struct CachedLogOwner {
+    origin: MachineId,
+    execution: MachineId,
+    destination: VerifiedDestination,
+    cached_at: Instant,
+}
+
+fn log_owner_cache() -> &'static Mutex<HashMap<(MachineId, TaskId), CachedLogOwner>> {
+    static CACHE: OnceLock<Mutex<HashMap<(MachineId, TaskId), CachedLogOwner>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_log_owner(local: MachineId, id: TaskId) -> Option<CachedLogOwner> {
+    let mut cache = log_owner_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let entry = cache.get(&(local, id))?;
+    if entry.cached_at.elapsed() >= LOG_OWNER_CACHE_TTL {
+        cache.remove(&(local, id));
+        return None;
+    }
+    Some(entry.clone())
+}
+
+fn remember_log_owner(local: MachineId, id: TaskId, owner: CachedLogOwner) {
+    let mut cache = log_owner_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    cache.retain(|_, entry| now.duration_since(entry.cached_at) < LOG_OWNER_CACHE_TTL);
+    if cache.len() >= LOG_OWNER_CACHE_MAX
+        && !cache.contains_key(&(local, id))
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.cached_at)
+            .map(|(key, _)| *key)
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert((local, id), owner);
+}
+
+fn evict_log_owner(local: MachineId, id: TaskId) {
+    let mut cache = log_owner_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cache.remove(&(local, id));
+}
+
 /// Read a task log through the local socket and its execution owner
 pub(super) async fn log(
     state: &AppState,
     id: TaskId,
     mode: LogReadMode,
-    machine_hint: Option<MachineId>,
 ) -> Result<Value, AppError> {
+    let local = state.machine.identity.machine;
     if call(&state.store, |reply| StoreMsg::GetTask { id, reply })
         .await?
         .is_some()
     {
         let mut value =
             serde_json::to_value(crate::daemon::api::local_log_page(state, id, mode).await?)?;
-        let machine = state.machine.identity.machine;
-        let origin = local_identity_origin(state, id).await?.unwrap_or(machine);
-        annotate(&mut value, origin, machine, machine, "available");
+        let origin = local_identity_origin(state, id).await?.unwrap_or(local);
+        annotate(&mut value, origin, local, local, "available");
         return Ok(value);
     }
-    // when paging a remote log, reuse the already-resolved executor directly
-    // instead of repeating a Fleet-wide task lookup on every chunk
-    if let Some(machine) = machine_hint
-        && machine != state.machine.identity.machine
-        && let Some(fleet) = state.fleet.handle()
-        && let Ok(destination) = fleet.connect(machine).await
+    // continuation pages (offset > 0) reuse the verified (origin, executor, destination)
+    // cached by page 0 instead of repeating a Fleet-wide task lookup on every chunk
+    if matches!(mode, LogReadMode::Chunk { offset, .. } if offset > 0)
+        && let Some(cached) = cached_log_owner(local, id)
     {
-        let mut value = remote_log_read(&destination, machine, id, mode)
-            .await
-            .map_err(|error| preserve_remote_log_error(error, id, machine))?;
-        let origin = local_origin_machine(state, id).await?.unwrap_or(machine);
-        annotate(&mut value, origin, machine, machine, "available");
-        return Ok(value);
+        match remote_log_read(&cached.destination, cached.execution, id, mode).await {
+            Ok(mut value) => {
+                annotate(
+                    &mut value,
+                    cached.origin,
+                    cached.execution,
+                    cached.execution,
+                    "available",
+                );
+                return Ok(value);
+            }
+            Err(
+                error @ (AppError::OutputPruned { .. }
+                | AppError::Usage { .. }
+                | AppError::Permission { .. }
+                | AppError::Internal { .. }),
+            ) => return Err(error),
+            // stale destination or vanished task: evict and fall through to full lookup
+            Err(_) => evict_log_owner(local, id),
+        }
     }
     let records = lookup(state, id).await?;
     if let Some((machine, _)) = records.executions.first_key_value() {
@@ -351,24 +417,23 @@ pub(super) async fn log(
         let mut value = remote_log_read(&destination, *machine, id, mode)
             .await
             .map_err(|error| preserve_remote_log_error(error, id, *machine))?;
-        annotate(
-            &mut value,
-            origin_for(&records, *machine),
-            *machine,
-            *machine,
-            "available",
-        );
+        let origin = origin_for(&records, *machine);
+        if matches!(mode, LogReadMode::Chunk { .. }) {
+            remember_log_owner(
+                local,
+                id,
+                CachedLogOwner {
+                    origin,
+                    execution: *machine,
+                    destination,
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+        annotate(&mut value, origin, *machine, *machine, "available");
         return Ok(value);
     }
     execution_missing(id, &records)
-}
-
-async fn local_origin_machine(state: &AppState, id: TaskId) -> Result<Option<MachineId>, AppError> {
-    Ok(
-        call(&state.store, |reply| StoreMsg::OriginRoute { id, reply })
-            .await?
-            .map(|route| route.origin_machine),
-    )
 }
 
 async fn remote_log_read(
@@ -384,24 +449,11 @@ async fn remote_log_read(
     }
     match remote_get_destination(destination, machine, &path, id, LOG_MAX_BODY).await {
         Ok(value) => Ok(value),
-        Err(RemoteReadError::UnsupportedLogPaging) => match mode {
-            LogReadMode::Chunk { offset: 0, .. } => {
-                // older executors reject `offset`/`limit` on ClusterLogQuery; fall back
-                // to the compatible unpaged route during a rolling upgrade
-                let fallback = format!("/v1/cluster/tasks/{id}/log");
-                remote_get_destination(destination, machine, &fallback, id, LOG_MAX_BODY)
-                    .await
-                    .map_err(RemoteReadError::into_app_error)
-            }
-            LogReadMode::Chunk { .. } => Err(AppError::Usage {
-                message: format!(
-                    "remote machine {machine} is on an older homebased release that does not support paged log offsets; update that machine or use --tail"
-                ),
-            }),
-            LogReadMode::BoundedFull | LogReadMode::Tail(_) => {
-                Err(AppError::TaskUnavailable { task: id, machine })
-            }
-        },
+        Err(RemoteReadError::UnsupportedLogPaging) => Err(AppError::Usage {
+            message: format!(
+                "remote machine {machine} is on an older homebased release that does not support paged log reads; update that machine or use --tail"
+            ),
+        }),
         Err(error) => Err(error.into_app_error()),
     }
 }
