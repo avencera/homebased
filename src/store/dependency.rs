@@ -74,15 +74,31 @@ fn save_route_on(conn: &Connection, route: &OriginRoute) -> Result<(), AppError>
     Ok(())
 }
 
-/// Newest non-rejected route with the same coalesce key and execution machine
-/// that supersedes `route`, if any
+/// How a newer route with the same coalesce key and execution machine affects a
+/// waiting route about to launch
+enum CoalescedSuperseder {
+    /// No newer non-rejected route exists; the waiting route may launch
+    None,
+    /// A newer route is still awaiting its first executor decision (`Launching`,
+    /// or a dependency-free `Waiting` route mid-`hold_and_send`); defer without
+    /// launching or cancelling until it resolves
+    Pending,
+    /// A newer route was definitively accepted or held on dependencies; cancel
+    /// the older route atomically
+    Confirmed(TaskId),
+}
+
+/// Inspect the newest non-rejected route with the same coalesce key and
+/// execution machine to decide whether `route` may launch, must defer, or is
+/// superseded
 ///
 /// A route that the executor rejected was never accepted and must not cancel
-/// older valid waiting work
+/// older valid waiting work; one still awaiting its executor decision defers
+/// `route` so neither double-launch nor premature cancellation can happen
 fn superseding_coalesced_task_on(
     conn: &Connection,
     route: &OriginRoute,
-) -> Result<Option<TaskId>, AppError> {
+) -> Result<CoalescedSuperseder, AppError> {
     let key: Option<String> = conn
         .query_row(
             "SELECT coalesce_key FROM origin_routes WHERE task_id = ?1",
@@ -92,11 +108,11 @@ fn superseding_coalesced_task_on(
         .optional()?
         .flatten();
     let Some(key) = key else {
-        return Ok(None);
+        return Ok(CoalescedSuperseder::None);
     };
-    let newer: Option<String> = conn
+    let newer: Option<(String, String, bool)> = conn
         .query_row(
-            "SELECT task_id FROM origin_routes
+            "SELECT task_id, route_json, after_json IS NOT NULL FROM origin_routes
              WHERE coalesce_key = ?1 AND task_id > ?2 AND json_valid(route_json)
                AND json_extract(route_json, '$.execution_machine') = ?3
                AND json_extract(route_json, '$.submission.type') <> 'rejected'
@@ -107,16 +123,28 @@ fn superseding_coalesced_task_on(
                 route.task.to_string(),
                 route.execution_machine.to_string()
             ],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    newer
-        .map(|task| {
-            task.parse().map_err(|_| AppError::Internal {
-                message: format!("invalid task id {task} in origin routes"),
-            })
-        })
-        .transpose()
+    let Some((task, route_json, has_after)) = newer else {
+        return Ok(CoalescedSuperseder::None);
+    };
+    let by: TaskId = task.parse().map_err(|_| AppError::Internal {
+        message: format!("invalid task id {task} in origin routes"),
+    })?;
+    let newer_route = decode_route(&route_json)?;
+    match newer_route.submission {
+        SubmissionState::Rejected { .. } => Ok(CoalescedSuperseder::None),
+        SubmissionState::Held {
+            phase: HeldPhase::Launching,
+        } => Ok(CoalescedSuperseder::Pending),
+        SubmissionState::Held {
+            phase: HeldPhase::Waiting,
+        } if !has_after => Ok(CoalescedSuperseder::Pending),
+        SubmissionState::Accepted
+        | SubmissionState::AcceptanceUnknown
+        | SubmissionState::Held { .. } => Ok(CoalescedSuperseder::Confirmed(by)),
+    }
 }
 
 /// Save how a task ended; the first terminal outcome wins
@@ -637,23 +665,31 @@ impl Store {
                     message: format!("local held task {task} has no remote launch"),
                 });
             }
-            if let Some(by) = superseding_coalesced_task_on(&tx, &route)? {
-                let cause = HeldCancellation::Superseded { by };
-                route.submission = SubmissionState::Held {
-                    phase: HeldPhase::Cancelled { cause },
-                };
-                append_unlaunched_event_on(
-                    &tx,
-                    &self.tasks_dir,
-                    &mut route,
-                    UnlaunchedEnding::Cancelled(cause),
-                )?;
-            } else {
-                route.submission = SubmissionState::Held {
-                    phase: HeldPhase::Launching,
-                };
-                route.last_updated_at = Utc::now();
-                save_route_on(&tx, &route)?;
+            match superseding_coalesced_task_on(&tx, &route)? {
+                CoalescedSuperseder::Confirmed(by) => {
+                    let cause = HeldCancellation::Superseded { by };
+                    route.submission = SubmissionState::Held {
+                        phase: HeldPhase::Cancelled { cause },
+                    };
+                    append_unlaunched_event_on(
+                        &tx,
+                        &self.tasks_dir,
+                        &mut route,
+                        UnlaunchedEnding::Cancelled(cause),
+                    )?;
+                }
+                CoalescedSuperseder::Pending => {
+                    // leave the older route waiting until the newer replacement
+                    // either gets accepted (cancelling this route) or rejected
+                    // (allowing this route to launch)
+                }
+                CoalescedSuperseder::None => {
+                    route.submission = SubmissionState::Held {
+                        phase: HeldPhase::Launching,
+                    };
+                    route.last_updated_at = Utc::now();
+                    save_route_on(&tx, &route)?;
+                }
             }
         }
         tx.commit()?;
@@ -995,7 +1031,42 @@ mod tests {
             .insert_origin_route_with(&newer, &machine_terms(Some("fleet-update")))
             .unwrap();
 
-        // attempting to release `older` atomically cancels it as superseded instead of launching
+        // while `newer` has not yet been confirmed by its executor, `older`
+        // defers in `Waiting` (neither launching nor prematurely cancelling)
+        let deferred = store.begin_held_launch(older.task).unwrap();
+        assert!(matches!(
+            deferred.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Waiting
+            }
+        ));
+
+        // unrelated keys, other machines, and the newest route still launch normally
+        for unaffected in [&different_key, &different_machine, &newer] {
+            let launched = store.begin_held_launch(unaffected.task).unwrap();
+            assert!(matches!(
+                launched.submission,
+                SubmissionState::Held {
+                    phase: HeldPhase::Launching
+                }
+            ));
+        }
+
+        // while `newer` is `Launching`, `older` still defers so a later rejection
+        // of `newer` cannot leave both tasks dead
+        let still_deferred = store.begin_held_launch(older.task).unwrap();
+        assert!(matches!(
+            still_deferred.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Waiting
+            }
+        ));
+
+        // once `newer` is accepted, attempting to release `older` atomically
+        // cancels `older` as superseded instead of launching
+        store
+            .resolve_origin_route(newer.task, SubmissionState::Accepted)
+            .unwrap();
         let older_result = store.begin_held_launch(older.task).unwrap();
         assert!(matches!(
             older_result.submission,
@@ -1012,36 +1083,26 @@ mod tests {
             Some(HeldCancellation::Superseded { by: newer.task })
         );
 
-        // unrelated keys, other machines, and the newest route still launch normally
-        for unaffected in [&different_key, &different_machine, &newer] {
-            let launched = store.begin_held_launch(unaffected.task).unwrap();
-            assert!(matches!(
-                launched.submission,
-                SubmissionState::Held {
-                    phase: HeldPhase::Launching
-                }
-            ));
-        }
-
-        // even after `newer` is resolved as Accepted, an older waiting route still cannot release
+        // a newer coalesced route held on dependencies is already accepted by
+        // the origin, so it immediately cancels an older waiting route on release
+        let older_dep = held_route(machine);
+        let newer_dep = held_route(machine);
         store
-            .resolve_origin_route(newer.task, SubmissionState::Accepted)
+            .insert_origin_route_with(&older_dep, &machine_terms(Some("dep-coalesce")))
             .unwrap();
-        let very_old = held_route(machine);
-        // backdate by picking a task id earlier than `newer`
-        let mut backdated = very_old;
-        backdated.task = TaskId(uuid::Uuid::from_u128(newer.task.0.as_u128() - 1));
+        let mut newer_dep_terms = machine_terms(Some("dep-coalesce"));
+        newer_dep_terms.after = Some(after());
         store
-            .insert_origin_route_with(&backdated, &machine_terms(Some("fleet-update")))
+            .insert_origin_route_with(&newer_dep, &newer_dep_terms)
             .unwrap();
-        let cancelled = store.begin_held_launch(backdated.task).unwrap();
+        let cancelled = store.begin_held_launch(older_dep.task).unwrap();
         assert!(matches!(
             cancelled.submission,
             SubmissionState::Held {
                 phase: HeldPhase::Cancelled {
                     cause: HeldCancellation::Superseded { by }
                 }
-            } if by == newer.task
+            } if by == newer_dep.task
         ));
     }
 
@@ -1060,6 +1121,14 @@ mod tests {
             .insert_origin_route_with(&rejected, &machine_terms(Some("fleet-update")))
             .unwrap();
         store.begin_held_launch(rejected.task).unwrap();
+        // while `rejected` is still Launching, `valid` defers rather than cancelling
+        let deferred = store.begin_held_launch(valid.task).unwrap();
+        assert!(matches!(
+            deferred.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Waiting
+            }
+        ));
         store
             .resolve_origin_route(
                 rejected.task,
@@ -1069,6 +1138,7 @@ mod tests {
             )
             .unwrap();
 
+        // once `rejected` is rejected, `valid` launches normally
         let launched = store.begin_held_launch(valid.task).unwrap();
         assert!(matches!(
             launched.submission,

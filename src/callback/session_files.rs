@@ -264,10 +264,20 @@ impl Tree {
                 }
             };
             let path = entry.path();
+            // stat explicitly so permission errors (e.g. a mode-0400 directory)
+            // propagate as retryable errors rather than being discarded
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::debug!("stat {}: {error}", path.display());
+                    return Err(error);
+                }
+            };
             // a symlinked day directory is followed
-            if path.is_dir() {
+            if metadata.is_dir() {
                 listing.directories.push(path);
-            } else if is_rollout_file(&path) {
+            } else if metadata.is_file() && has_rollout_name(&path) {
                 if let Some(id) = rollout_id(&path) {
                     listing.rollouts.push((ThreadId(id), path));
                 } else {
@@ -279,12 +289,10 @@ impl Tree {
     }
 }
 
-fn is_rollout_file(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+fn has_rollout_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
 }
 
 /// Thread id in a `rollout-<timestamp>-<thread id>.jsonl` file name

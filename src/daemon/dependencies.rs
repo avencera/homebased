@@ -289,6 +289,12 @@ pub(super) async fn cancel(
 /// at the earliest backoff's end, and every [`POLL_INTERVAL`] while a route
 /// waits on something outside the store
 pub(super) async fn run(state: AppState) {
+    // reconcile any superseded waiting routes left behind by a crash between
+    // saving a newer held route and cancelling older ones; at startup no
+    // `hold_and_send` from a prior process is in flight
+    if let Err(error) = reconcile_startup_coalesced(&state).await {
+        warn!("startup coalesced route reconciliation: {error}");
+    }
     let changes = StoreChanges::subscribe(&state.store).await;
     let mut retries: Backoffs<TaskId> = Backoffs::default();
     let mut job_retries: Backoffs<JobId> = Backoffs::default();
@@ -770,6 +776,53 @@ async fn release_by_memory(
         state.memory.cast(MemoryMsg::Settle {
             grant: Grant::Task(task),
         })?;
+    }
+    Ok(())
+}
+
+/// At daemon startup, cancel older waiting coalesced routes when a newer
+/// waiting route with the same machine and coalesce key was saved before a
+/// crash interrupted `supersede`
+///
+/// Skipping `Launching` routes preserves the guarantee that a replacement whose
+/// executor reply is still unknown never cancels valid waiting work prematurely
+async fn reconcile_startup_coalesced(state: &AppState) -> Result<(), AppError> {
+    let routes = call(&state.store, |reply| StoreMsg::HeldRoutes { reply }).await?;
+    let mut per_machine: HashMap<MachineId, usize> = HashMap::new();
+    for held in &routes {
+        if held.waits_for_machine {
+            *per_machine.entry(held.route.execution_machine).or_insert(0) += 1;
+        }
+    }
+    if per_machine.values().all(|&count| count < 2) {
+        return Ok(());
+    }
+    let mut newest_waiting_by_key: HashMap<(MachineId, CoalesceKey), TaskId> = HashMap::new();
+    for held in &routes {
+        let machine = held.route.execution_machine;
+        if !held.waits_for_machine
+            || per_machine.get(&machine).copied().unwrap_or(0) < 2
+            || !matches!(
+                held.route.submission,
+                SubmissionState::Held {
+                    phase: HeldPhase::Waiting
+                }
+            )
+        {
+            continue;
+        }
+        let id = held.route.task;
+        let Some(terms) = call(&state.store, |reply| StoreMsg::RouteTerms { id, reply }).await?
+        else {
+            continue;
+        };
+        if let Some(key) = terms.machine_wait.and_then(|wait| wait.coalesce) {
+            // `routes` are ordered by ascending UUID v7 task id, so later entries are newer
+            newest_waiting_by_key.insert((machine, key), id);
+        }
+    }
+    for ((_, key), newest) in newest_waiting_by_key {
+        let _ = try_supersede(state, &key, newest).await?;
     }
     Ok(())
 }

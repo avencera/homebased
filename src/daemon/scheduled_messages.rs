@@ -7,10 +7,11 @@
 //! in a [`JoinSet`] that the loop owns, so stopping the loop stops them; the
 //! next start puts any attempt left in flight back in line
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
-use tokio::task::JoinSet;
+use tokio::task::{Id as TaskJoinId, JoinSet};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -100,6 +101,7 @@ pub(super) async fn run(state: AppState) {
     }
     let changes = StoreChanges::subscribe(&state.store).await;
     let mut attempts = JoinSet::new();
+    let mut in_flight = InFlight::default();
     // the first wait returns at once, so a message that fell due while the
     // daemon was down goes out at start
     let mut next_due: Option<Instant> = None;
@@ -108,9 +110,7 @@ pub(super) async fn run(state: AppState) {
         tokio::select! {
             () = changes.changed_or(next_due), if !saturated => {}
             Some(joined) = attempts.join_next() => {
-                if let Err(error) = joined {
-                    warn!("scheduled message attempt panicked: {error}");
-                }
+                in_flight.finish(joined);
                 if !saturated {
                     continue;
                 }
@@ -118,9 +118,7 @@ pub(super) async fn run(state: AppState) {
         }
         // reap finished attempts before checking capacity so freed slots count immediately
         while let Some(joined) = attempts.try_join_next() {
-            if let Err(error) = joined {
-                warn!("scheduled message attempt panicked: {error}");
-            }
+            in_flight.finish(joined);
         }
         if attempts.len() >= MAX_IN_FLIGHT {
             continue;
@@ -139,7 +137,16 @@ pub(super) async fn run(state: AppState) {
             }
         };
         for message in due {
-            attempts.spawn(attempt(state.clone(), message));
+            let id = message.id();
+            if in_flight.contains(id) {
+                // a previous attempt for this message is still running in this
+                // process; skip spawning a duplicate so one blocked delivery
+                // cannot multiply on lease expiry and exhaust every slot
+                warn!(%id, "skipping duplicate scheduled message claim while prior attempt is still running");
+                continue;
+            }
+            let handle = attempts.spawn(attempt(state.clone(), message));
+            in_flight.insert(handle.id(), id);
         }
         // a settled attempt commits, so a retry it schedules wakes this loop
         // to read its new due time; an unsettled claim wakes at its lease expiry
@@ -154,7 +161,37 @@ pub(super) async fn run(state: AppState) {
     }
 }
 
-async fn attempt(state: AppState, message: ScheduledMessage) {
+/// Live in-process attempts tracked by tokio task id so a blocked message that
+/// outlives its claim lease cannot spawn duplicate tasks and starve other sends
+#[derive(Default)]
+struct InFlight {
+    by_task: HashMap<TaskJoinId, MessageId>,
+}
+
+impl InFlight {
+    fn contains(&self, id: MessageId) -> bool {
+        self.by_task.values().any(|&active| active == id)
+    }
+
+    fn insert(&mut self, task: TaskJoinId, id: MessageId) {
+        self.by_task.insert(task, id);
+    }
+
+    fn finish(&mut self, joined: Result<(TaskJoinId, MessageId), tokio::task::JoinError>) {
+        match joined {
+            Ok((task, _)) => {
+                self.by_task.remove(&task);
+            }
+            Err(error) => {
+                self.by_task.remove(&error.id());
+                warn!("scheduled message attempt panicked: {error}");
+            }
+        }
+    }
+}
+
+async fn attempt(state: AppState, message: ScheduledMessage) -> (TaskJoinId, MessageId) {
+    let task_id = tokio::task::id();
     let id = message.id();
     let claim_expires = message.state.claim_expires_at();
     // let `message_sender::send` finish under its own bounded remote/local
@@ -169,7 +206,7 @@ async fn attempt(state: AppState, message: ScheduledMessage) {
     // cannot overwrite a newer reclaimed attempt
     if claim_expires.is_some_and(|expires| now + SETTLE_SAFETY_MARGIN >= expires) {
         warn!(%id, "scheduled message claim near or past expiry before settlement");
-        return;
+        return (task_id, id);
     }
     let settled = call(&state.store, |reply| StoreMsg::SettleScheduledMessage {
         id,
@@ -205,5 +242,49 @@ async fn attempt(state: AppState, message: ScheduledMessage) {
         }) => warn!(%id, "scheduled message failed: {}", error.message),
         Ok(_) => {}
         Err(error) => warn!(%id, "settle scheduled message: {error}"),
+    }
+    (task_id, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::task::JoinSet;
+
+    use super::InFlight;
+    use crate::message::MessageId;
+
+    #[tokio::test]
+    async fn in_flight_prevents_duplicate_spawns_and_cleans_up_on_exit_and_panic() {
+        let mut attempts = JoinSet::new();
+        let mut in_flight = InFlight::default();
+        let blocked = MessageId::new();
+        let panicking = MessageId::new();
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let blocked_handle = attempts.spawn(async move {
+            let task = tokio::task::id();
+            let _ = release_rx.await;
+            (task, blocked)
+        });
+        in_flight.insert(blocked_handle.id(), blocked);
+        assert!(in_flight.contains(blocked));
+
+        // a panicking attempt still cleans up its slot by task id
+        let panic_handle = attempts.spawn(async move {
+            let _ = panicking;
+            panic!("simulated attempt panic");
+        });
+        in_flight.insert(panic_handle.id(), panicking);
+        assert!(in_flight.contains(panicking));
+
+        let joined = attempts.join_next().await.unwrap();
+        in_flight.finish(joined);
+        assert!(!in_flight.contains(panicking));
+        assert!(in_flight.contains(blocked));
+
+        let _ = release_tx.send(());
+        let joined = attempts.join_next().await.unwrap();
+        in_flight.finish(joined);
+        assert!(!in_flight.contains(blocked));
     }
 }

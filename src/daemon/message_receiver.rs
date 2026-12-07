@@ -738,6 +738,15 @@ mod tests {
         );
         assert!(err.retryable());
 
+        // mode 0400 (readable, non-searchable): read_dir lists entries, stat returns EACCES
+        std::fs::set_permissions(&day, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let err = super::resolve_thread_in(home, || Ok(sessions_root.clone()), target).unwrap_err();
+        assert!(
+            matches!(err, crate::error::AppError::MessageUnavailable { .. }),
+            "expected retryable MessageUnavailable for mode 0400, got {err:?}"
+        );
+        assert!(err.retryable());
+
         // restoring directory permissions allows the next lookup to succeed
         std::fs::set_permissions(&day, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (resolved, cwd) =
