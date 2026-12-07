@@ -996,6 +996,14 @@ fn a_done_t3_target_never_fires_and_its_watch_ends_after_an_hour_of_quiet() {
     let fired = &h.watch_events(&watch)[0].0;
     assert_eq!(fired["event"], "THREAD_CONTEXT_OVER", "{fired}");
     assert_eq!(fired["watch_ended"], false, "{fired}");
+    // delivery is at least once, so a restart while it is in flight would send
+    // it again; the sender starts on the event's commit, so let it settle first
+    assert!(
+        wait_until(Duration::from_secs(10), || h.watch_events(&watch)[0]
+            .1
+            .is_some()),
+        "the fired event was not delivered"
+    );
 
     // its task ends; activity keeps the watch while the quiet hour, made 4
     // seconds here, has not passed
