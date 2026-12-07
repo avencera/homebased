@@ -789,11 +789,17 @@ fn rotate_daemon_log_if_oversized(path: &Path, max_bytes: u64) {
     if meta.len() <= max_bytes {
         return;
     }
+    let staging = path.with_extension("log.1.tmp");
     let backup = path.with_extension("log.1");
-    if let Err(err) = std::fs::copy(path, &backup) {
+    if let Err(err) = std::fs::copy(path, &staging) {
         warn!(path = %path.display(), "copy oversized daemon log: {err}");
-        // remove any partial backup and keep the original diagnostics intact
-        let _ = std::fs::remove_file(&backup);
+        // remove only the staging file so any prior valid backup stays intact
+        let _ = std::fs::remove_file(&staging);
+        return;
+    }
+    if let Err(err) = std::fs::rename(&staging, &backup) {
+        warn!(path = %path.display(), "replace daemon log backup: {err}");
+        let _ = std::fs::remove_file(&staging);
         return;
     }
     match OpenOptions::new().write(true).open(path) {

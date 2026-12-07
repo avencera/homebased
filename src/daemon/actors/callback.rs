@@ -781,91 +781,77 @@ async fn dispatch_inbox_with_watch(
             };
             reserved_delivery = Some(reserved.delivery.clone());
             // read sleep_hold after reserving so a HoldTask committed before the
-            // reservation is always observed; refund on DaemonBusy instead of
-            // burning one of the 3 delivery attempts
-            let hold = match sleep_hold(&store, route.thread, HoldTarget::Task(id)).await {
-                Ok(hold) => hold,
-                Err(AppError::DaemonBusy) => {
-                    let _ = settle_inbox_with_busy_retry(
-                        &store,
-                        id,
-                        seq,
-                        DeliveryOutcome::Deferred(
-                            "daemon busy reading sleep hold; retrying".into(),
-                        ),
-                        reserved_delivery.as_ref(),
-                    )
-                    .await?;
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
-            let mut line = base_line;
-            if let Some(held) = hold.as_ref().and_then(|hold| hold.listed_on_final())
-                && class.is_final()
-            {
-                line = with_held_events(&line, held)?;
-            }
-            let holds_event = hold.as_ref().is_some_and(|hold| hold.holds(class));
-            // a connected `homebased wait` stream prints the line for the agent that
-            // armed it; waking the thread as well would wake the agent twice
-            if waiters.hand_off(route.thread, &entry.event, &line).await {
-                AttemptOutcome::Settle(DeliveryOutcome::Delivered)
-            } else if route.thread.is_detached() {
-                // no session can receive it; the inbox keeps the event for inspection
-                AttemptOutcome::Settle(DeliveryOutcome::Delivered)
-            } else if holds_event {
-                // the sleeping thread reads it on the final event instead
-                hold_inbox_with_busy_retry(&store, id, seq, &reserved.delivery).await?;
-                continue;
-            } else {
-                let resumption = match resumption(&store, route.thread).await {
-                    Ok(resumption) => resumption,
-                    Err(AppError::DaemonBusy) => {
-                        let _ = settle_inbox_with_busy_retry(
-                            &store,
-                            id,
-                            seq,
-                            DeliveryOutcome::Deferred(
-                                "daemon busy reading thread resumption; retrying".into(),
-                            ),
-                            reserved_delivery.as_ref(),
-                        )
-                        .await?;
-                        return Ok(false);
+            // reservation is always observed; any store read error before delivery
+            // settles as Deferred via the shared settlement path below (refunding
+            // the attempt and writing fallback/notice if the wait limit expired)
+            match sleep_hold(&store, route.thread, HoldTarget::Task(id)).await {
+                Err(error) => AttemptOutcome::Settle(DeliveryOutcome::Deferred(format!(
+                    "store error reading sleep hold before callback delivery: {error}"
+                ))),
+                Ok(hold) => {
+                    let mut line = base_line;
+                    if let Some(held) = hold.as_ref().and_then(|hold| hold.listed_on_final())
+                        && class.is_final()
+                    {
+                        line = with_held_events(&line, held)?;
                     }
-                    Err(error) => return Err(error),
-                };
-                let paths = home.task_paths(id);
-                let pending =
-                    PendingT3Send::new(paths.dir.join(format!("t3-pending-{}", seq.get())));
-                let attempt = OriginAttempt {
-                    context: route.callback.clone(),
-                    thread: route.thread,
-                    line,
-                    paths: CallbackPaths {
-                        callback_log: paths.callback_log,
-                        delivery_lock: paths.delivery_lock,
-                    },
-                    pending,
-                    before_send: None,
-                    resumption,
-                    active_turn: EventClass::task_active_turn(event.event),
-                };
-                let sessions = claude_watch
-                    .as_ref()
-                    .map(|watch| watch.sessions_path().to_path_buf());
-                match attempt.run_with_claude(&callback, sessions).await {
-                    Ok((outcome, wait_baseline)) => {
-                        claude_wait = wait_baseline;
-                        outcome
+                    let holds_event = hold.as_ref().is_some_and(|hold| hold.holds(class));
+                    // a connected `homebased wait` stream prints the line for the agent that
+                    // armed it; waking the thread as well would wake the agent twice
+                    if waiters.hand_off(route.thread, &entry.event, &line).await {
+                        AttemptOutcome::Settle(DeliveryOutcome::Delivered)
+                    } else if route.thread.is_detached() {
+                        // no session can receive it; the inbox keeps the event for inspection
+                        AttemptOutcome::Settle(DeliveryOutcome::Delivered)
+                    } else if holds_event {
+                        // the sleeping thread reads it on the final event instead
+                        hold_inbox_with_busy_retry(&store, id, seq, &reserved.delivery).await?;
+                        continue;
+                    } else {
+                        match resumption(&store, route.thread).await {
+                            Err(error) => {
+                                AttemptOutcome::Settle(DeliveryOutcome::Deferred(format!(
+                                    "store error reading thread resumption before callback delivery: {error}"
+                                )))
+                            }
+                            Ok(resumption) => {
+                                let paths = home.task_paths(id);
+                                let pending = PendingT3Send::new(
+                                    paths.dir.join(format!("t3-pending-{}", seq.get())),
+                                );
+                                let attempt = OriginAttempt {
+                                    context: route.callback.clone(),
+                                    thread: route.thread,
+                                    line,
+                                    paths: CallbackPaths {
+                                        callback_log: paths.callback_log,
+                                        delivery_lock: paths.delivery_lock,
+                                    },
+                                    pending,
+                                    before_send: None,
+                                    resumption,
+                                    active_turn: EventClass::task_active_turn(event.event),
+                                };
+                                let sessions = claude_watch
+                                    .as_ref()
+                                    .map(|watch| watch.sessions_path().to_path_buf());
+                                match attempt.run_with_claude(&callback, sessions).await {
+                                    Ok((outcome, wait_baseline)) => {
+                                        claude_wait = wait_baseline;
+                                        outcome
+                                    }
+                                    // refund the reserved attempt when local daemon actors timed
+                                    // out rather than letting the attempt leak out of the budget
+                                    Err(AppError::DaemonBusy) => {
+                                        AttemptOutcome::Settle(DeliveryOutcome::Deferred(
+                                            "daemon busy during callback delivery; retrying".into(),
+                                        ))
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                        }
                     }
-                    // refund the reserved attempt when local daemon actors timed
-                    // out rather than letting the attempt leak out of the budget
-                    Err(AppError::DaemonBusy) => AttemptOutcome::Settle(DeliveryOutcome::Deferred(
-                        "daemon busy during callback delivery; retrying".into(),
-                    )),
-                    Err(error) => return Err(error),
                 }
             }
         };
