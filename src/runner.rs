@@ -709,7 +709,7 @@ async fn run_child(
                 });
                 // recorded descendants still lead to what they started since
                 finish_observing(&mut descendants, &mut observing).await;
-                observe_blocking(&mut descendants).await;
+                observe_final_blocking(&mut descendants).await;
                 // direct-child exit is not proof the process group is empty
                 let process_group_exit_evidence = cleanup_process_group(child_pgid).await;
                 stop_leftovers(id, store, descendants).await;
@@ -770,7 +770,7 @@ async fn run_child(
     // the tree is intact until the group is signalled, so this catches
     // descendants started since the last poll
     finish_observing(&mut descendants, &mut observing).await;
-    observe_blocking(&mut descendants).await;
+    observe_final_blocking(&mut descendants).await;
     let exit = stop_child(&mut child, child_pgid, reason).await;
     stop_leftovers(id, store, descendants).await;
     Ok(exit)
@@ -822,18 +822,18 @@ async fn finish_observing(
     }
 }
 
-async fn observe_blocking(descendants: &mut Option<DescendantTracker>) {
+async fn observe_final_blocking(descendants: &mut Option<DescendantTracker>) {
     let Some(mut tracker) = descendants.take() else {
         return;
     };
     match tokio::task::spawn_blocking(move || {
-        tracker.observe();
+        tracker.observe_final();
         tracker
     })
     .await
     {
         Ok(tracker) => *descendants = Some(tracker),
-        Err(error) => warn!("observe run descendants: {error}"),
+        Err(error) => warn!("observe final run descendants: {error}"),
     }
 }
 
@@ -848,16 +848,24 @@ async fn pending_cancellation(
     id: TaskId,
     sigterm: &mut Sigterm,
 ) -> Option<ExitReason> {
-    let signalled = sigterm.poll_pending().await;
+    let signalled_before = sigterm.poll_pending().await;
     match is_cancel_requested(store, id).await {
-        Ok(true) => Some(ExitReason::Cancelled),
-        _ if signalled => Some(ExitReason::Signal { signal: 15 }),
-        Ok(false) => None,
-        Err(err) => {
-            warn!(%id, "read cancellation state: {err}");
-            None
-        }
+        Ok(true) => return Some(ExitReason::Cancelled),
+        Ok(false) => {}
+        Err(err) => warn!(%id, "read cancellation state: {err}"),
     }
+    if signalled_before {
+        return Some(ExitReason::Signal { signal: 15 });
+    }
+    // re-check SIGTERM after the async DB read so a signal arriving during the
+    // read still prevents spawning the command
+    if sigterm.poll_pending().await {
+        return match is_cancel_requested(store, id).await {
+            Ok(true) => Some(ExitReason::Cancelled),
+            _ => Some(ExitReason::Signal { signal: 15 }),
+        };
+    }
+    None
 }
 
 async fn cancellation(store: &Arc<Mutex<Store>>, id: TaskId, sigterm: &mut Sigterm) -> ExitReason {

@@ -386,14 +386,11 @@ impl PidExitWatcher {
         }
         // SAFETY: kernel just returned this descriptor and nothing else owns it
         let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        // XNU rejects `F_SETFL(O_NONBLOCK)` on kqueue descriptors with ENOTTY;
+        // `kevent` with a zero timeout is already non-blocking
         nix::fcntl::fcntl(
             &owned,
             nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
-        )
-        .map_err(io::Error::from)?;
-        nix::fcntl::fcntl(
-            &owned,
-            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
         )
         .map_err(io::Error::from)?;
 

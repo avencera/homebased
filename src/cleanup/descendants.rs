@@ -111,6 +111,18 @@ impl DescendantTracker {
         }
     }
 
+    /// Final pre-cleanup observation using a full process-table pass
+    ///
+    /// Runs once right before group teardown so a child skipped by a concurrent
+    /// sibling exit during Linux `/proc/<tid>/children` iteration cannot escape
+    /// cleanup while its tree is still intact
+    pub fn observe_final(&mut self) {
+        let mut source = OsDescendantSource;
+        if let Err(error) = self.try_observe_full_with(&mut source) {
+            warn!(root = %self.root, "record final run descendants: {error}");
+        }
+    }
+
     fn try_observe(&mut self) -> io::Result<()> {
         let mut source = OsDescendantSource;
         self.try_observe_with(&mut source)

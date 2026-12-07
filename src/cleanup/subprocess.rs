@@ -152,7 +152,8 @@ pub async fn wait_bounded(
                 Ok(status)
             }
             Ok(Err(error)) => {
-                guard.disarm();
+                // the child may still be running (e.g. Tokio I/O driver shutdown);
+                // keep `guard` armed so Drop kills the whole process group
                 Err(SubprocessError::Wait(error))
             }
             Err(()) => {
