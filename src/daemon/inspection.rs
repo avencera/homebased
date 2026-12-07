@@ -1,12 +1,13 @@
 //! Fleet task inspection through the caller's local daemon
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::cancellation::{CancellationOwner, CancellationRoute};
@@ -320,46 +321,86 @@ struct CachedLogOwner {
     cached_at: Instant,
 }
 
-fn log_owner_cache() -> &'static Mutex<HashMap<(MachineId, TaskId), CachedLogOwner>> {
-    static CACHE: OnceLock<Mutex<HashMap<(MachineId, TaskId), CachedLogOwner>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+enum LogOwnerCacheMsg {
+    Get {
+        key: (MachineId, TaskId),
+        reply: oneshot::Sender<Option<CachedLogOwner>>,
+    },
+    Remember {
+        key: (MachineId, TaskId),
+        owner: CachedLogOwner,
+    },
+    Evict {
+        key: (MachineId, TaskId),
+    },
 }
 
-fn cached_log_owner(local: MachineId, id: TaskId) -> Option<CachedLogOwner> {
-    let mut cache = log_owner_cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let entry = cache.get(&(local, id))?;
-    if entry.cached_at.elapsed() >= LOG_OWNER_CACHE_TTL {
-        cache.remove(&(local, id));
-        return None;
-    }
-    Some(entry.clone())
+fn log_owner_cache() -> &'static mpsc::UnboundedSender<LogOwnerCacheMsg> {
+    static CACHE: OnceLock<mpsc::UnboundedSender<LogOwnerCacheMsg>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<LogOwnerCacheMsg>();
+        let _ = std::thread::Builder::new()
+            .name("log-owner-cache".into())
+            .spawn(move || {
+                let mut cache: HashMap<(MachineId, TaskId), CachedLogOwner> = HashMap::new();
+                while let Some(msg) = rx.blocking_recv() {
+                    match msg {
+                        LogOwnerCacheMsg::Get { key, reply } => {
+                            let found = cache.get(&key).and_then(|entry| {
+                                (entry.cached_at.elapsed() < LOG_OWNER_CACHE_TTL)
+                                    .then(|| entry.clone())
+                            });
+                            if found.is_none() {
+                                cache.remove(&key);
+                            }
+                            let _ = reply.send(found);
+                        }
+                        LogOwnerCacheMsg::Remember { key, owner } => {
+                            let now = Instant::now();
+                            cache.retain(|_, entry| {
+                                now.saturating_duration_since(entry.cached_at) < LOG_OWNER_CACHE_TTL
+                            });
+                            if cache.len() >= LOG_OWNER_CACHE_MAX
+                                && !cache.contains_key(&key)
+                                && let Some(oldest) = cache
+                                    .iter()
+                                    .min_by_key(|(_, entry)| entry.cached_at)
+                                    .map(|(oldest_key, _)| *oldest_key)
+                            {
+                                cache.remove(&oldest);
+                            }
+                            cache.insert(key, owner);
+                        }
+                        LogOwnerCacheMsg::Evict { key } => {
+                            cache.remove(&key);
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+async fn cached_log_owner(local: MachineId, id: TaskId) -> Option<CachedLogOwner> {
+    let (reply, rx) = oneshot::channel();
+    log_owner_cache()
+        .send(LogOwnerCacheMsg::Get {
+            key: (local, id),
+            reply,
+        })
+        .ok()?;
+    rx.await.ok().flatten()
 }
 
 fn remember_log_owner(local: MachineId, id: TaskId, owner: CachedLogOwner) {
-    let mut cache = log_owner_cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let now = Instant::now();
-    cache.retain(|_, entry| now.duration_since(entry.cached_at) < LOG_OWNER_CACHE_TTL);
-    if cache.len() >= LOG_OWNER_CACHE_MAX
-        && !cache.contains_key(&(local, id))
-        && let Some(oldest) = cache
-            .iter()
-            .min_by_key(|(_, entry)| entry.cached_at)
-            .map(|(key, _)| *key)
-    {
-        cache.remove(&oldest);
-    }
-    cache.insert((local, id), owner);
+    let _ = log_owner_cache().send(LogOwnerCacheMsg::Remember {
+        key: (local, id),
+        owner,
+    });
 }
 
 fn evict_log_owner(local: MachineId, id: TaskId) {
-    let mut cache = log_owner_cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    cache.remove(&(local, id));
+    let _ = log_owner_cache().send(LogOwnerCacheMsg::Evict { key: (local, id) });
 }
 
 /// Read a task log through the local socket and its execution owner
@@ -384,7 +425,7 @@ pub(super) async fn log(
     // routing updates and duplicate-identity rejections still apply without repeating
     // a Fleet-wide task lookup
     if matches!(mode, LogReadMode::Chunk { offset, .. } if offset > 0)
-        && let Some(cached) = cached_log_owner(local, id)
+        && let Some(cached) = cached_log_owner(local, id).await
         && let Some(fleet) = state.fleet.handle()
     {
         let resolved = match fleet.connect(cached.execution).await {

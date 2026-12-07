@@ -438,20 +438,44 @@ fn update_installs_archive_and_restarts_daemon() {
 }
 
 fn serve_http_bytes(body: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+    use sha2::{Digest, Sha256};
+
+    let digest: String = Sha256::digest(&body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-        let mut buf = [0u8; 2048];
-        let _ = stream.read(&mut buf);
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = stream.write_all(header.as_bytes());
-        let _ = stream.write_all(&body);
+        // serve both the archive and its sibling .sha256 checksum asset
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            let response_body = if let Some(stem) = path
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".sha256"))
+            {
+                format!("{digest}  {stem}.tar.gz\n").into_bytes()
+            } else {
+                body.clone()
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&response_body);
+        }
     });
     (format!("http://{addr}"), handle)
 }
