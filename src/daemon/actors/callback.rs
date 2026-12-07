@@ -677,6 +677,16 @@ impl AttemptOutcome {
     }
 }
 
+/// How an attempt's result should update the Claude session registry watcher
+enum ClaudeWatchUpdate {
+    /// Attempt ended before checking the origin session; keep any existing watch
+    Keep,
+    /// Attempt targeted a Claude session; watch with this pre-lookup baseline
+    Watch(Option<RegistrySnapshot>),
+    /// Attempt targeted a non-Claude route (or pending T3 send); stop watching
+    Clear,
+}
+
 /// Drain one task's inbox in sequence using only its saved origin route
 ///
 /// Returns `false` when the worker stops before the inbox is drained, for
@@ -745,7 +755,7 @@ async fn dispatch_inbox_with_watch(
         } else {
             None
         };
-        let mut claude_wait: Option<Option<RegistrySnapshot>> = None;
+        let mut claude_watch_update = ClaudeWatchUpdate::Keep;
         let mut reserved_delivery: Option<DeliveryState> = None;
         let outcome = if attempts >= 3 {
             AttemptOutcome::Settle(DeliveryOutcome::Permanent(last_error.unwrap_or_else(
@@ -837,7 +847,10 @@ async fn dispatch_inbox_with_watch(
                                     .map(|watch| watch.sessions_path().to_path_buf());
                                 match attempt.run_with_claude(&callback, sessions).await {
                                     Ok((outcome, wait_baseline)) => {
-                                        claude_wait = wait_baseline;
+                                        claude_watch_update = match wait_baseline {
+                                            Some(baseline) => ClaudeWatchUpdate::Watch(baseline),
+                                            None => ClaudeWatchUpdate::Clear,
+                                        };
                                         outcome
                                     }
                                     // refund the reserved attempt when local daemon actors timed
@@ -899,9 +912,10 @@ async fn dispatch_inbox_with_watch(
             }
             DeliveryState::AwaitingThread { .. } => {
                 if let Some(watch) = &claude_watch {
-                    match claude_wait {
-                        Some(baseline) => watch.mark_waiting(id, baseline),
-                        None => watch.clear(id),
+                    match claude_watch_update {
+                        ClaudeWatchUpdate::Keep => {}
+                        ClaudeWatchUpdate::Watch(baseline) => watch.mark_waiting(id, baseline),
+                        ClaudeWatchUpdate::Clear => watch.clear(id),
                     }
                 }
                 if let Some(failure @ WakeFailure::Waiting { .. }) = failed_wake {
