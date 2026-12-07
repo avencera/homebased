@@ -1000,6 +1000,13 @@ fn a_machine_without_t3_completes_and_an_unreadable_state_database_does_not() {
     assert_eq!(absent, T3Report::Absent);
     assert!(absent.completed(), "gc succeeds where T3 is not installed");
 
+    // something there that is not a database is not the same as nothing
+    std::fs::create_dir(setup.state_path()).unwrap();
+    let odd = setup.pass(&T3Rule::default(), PassMode::Apply);
+    assert!(matches!(&odd, T3Report::Skipped { .. }), "{odd:?}");
+    assert!(!odd.completed());
+    std::fs::remove_dir(setup.state_path()).unwrap();
+
     // a database without T3's tables is never guessed at
     Connection::open(setup.state_path())
         .unwrap()
@@ -1236,7 +1243,7 @@ fn pull_request(number: u64, source: &str, watch: bool) -> Value {
 }
 
 #[test]
-fn a_result_not_yet_delivered_keeps_its_task_and_parent() {
+fn a_result_not_yet_delivered_or_fetched_keeps_its_task_and_parent() {
     let setup = Setup::new();
     let state = setup.state();
     for (name, status, delivery) in [
@@ -1270,6 +1277,15 @@ fn a_result_not_yet_delivered_keeps_its_task_and_parent() {
         "completed",
         Some("claimed"),
     );
+    // a task delegated from another machine, whose parent reads its result
+    // from here whenever that machine is back
+    state.thread_with(
+        "remote-child",
+        20,
+        &json!({ "delegatedFrom": {
+            "environmentId": "elsewhere", "threadId": "parent-there", "title": "parent"
+        }}),
+    );
 
     let pass = planned(setup.pass(&T3Rule::default(), PassMode::DryRun));
     let mut deleted = ids(&pass);
@@ -1287,9 +1303,9 @@ fn a_result_not_yet_delivered_keeps_its_task_and_parent() {
             "sub-native",
         ]
     );
-    // each owed result keeps its child and its parent, and the parent owed
-    // one without a child thread
-    assert_eq!(pass.kept.get(&T3KeepReason::OpenDelegatedTask), Some(&7));
+    // each owed result keeps its child and its parent, the parent owed one
+    // without a child thread, and the child of another machine's task
+    assert_eq!(pass.kept.get(&T3KeepReason::OpenDelegatedTask), Some(&8));
     assert_eq!(pass.kept.get(&T3KeepReason::Dependent), None);
 }
 
@@ -1309,7 +1325,10 @@ fn background_work_keeps_its_thread() {
             20,
             &json!({ "pullRequests": [pull_request(1, "created", false), pull_request(2, "agent", true)] }),
         )
-        // ended work, no background tasks, an unwatched or dismissed link
+        // ended work, an idle subagent T3 counts as no work, no background
+        // tasks, an unwatched or dismissed link
+        .thread("idle-subagent", 20)
+        .turn_item("item-4", "idle-subagent", "subagent", "idle", &json!({}))
         .thread("finished-command", 20)
         .turn_item("item-3", "finished-command", "command_execution", "completed", &json!({}))
         .thread("no-tasks", 20)
@@ -1326,7 +1345,13 @@ fn background_work_keeps_its_thread() {
     deleted.sort_unstable();
     assert_eq!(
         deleted,
-        ["finished-command", "no-tasks", "pr-dismissed", "pr-link"]
+        [
+            "finished-command",
+            "idle-subagent",
+            "no-tasks",
+            "pr-dismissed",
+            "pr-link"
+        ]
     );
     assert_eq!(pass.kept.get(&T3KeepReason::BackgroundWork), Some(&4));
 }

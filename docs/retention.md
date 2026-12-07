@@ -103,11 +103,12 @@ A pass never deletes a thread that:
   request to link a machine
 - is the child of a delegated task that its live parent has not settled, or
   is owed a finished task's result that T3 has not delivered yet, or is that
-  task's child
+  task's child, or runs a task another machine delegated to this one, whose
+  parent reads the result from here whenever that machine is back
 - has effects T3 has not run yet
 - has background work T3 keeps going after a run ends: a command, monitor,
-  tool, or subagent still running, a provider background task, or a pull
-  request watch
+  tool, or subagent still running (not idle), a provider background task, or
+  a pull request watch
 - homebased still uses: an open child-thread link that has not reported, a
   live watch, a sleeping thread, a live service, or a task or job that has not
   ended and been reported, including one running on another Fleet machine or
@@ -127,7 +128,7 @@ between that read and the delete is still lost, and the pass reads what
 homebased uses once, when it plans.
 
 Without `statev2.sqlite`, T3 Code is not installed and the pass has no T3
-part. If the file cannot be read or lacks the tables the pass reads, the pass
+part. If something else is at that path, or the file cannot be read or lacks the tables the pass reads, the pass
 skips T3 threads and says why. If T3's server is not running or cannot be
 reached when there are threads to delete, it deletes nothing and says so.
 Neither stops the rest of the pass. A delete T3 refuses is listed, and the pass

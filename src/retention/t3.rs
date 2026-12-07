@@ -33,9 +33,11 @@
 //! - A finished subagent's result reaches its parent later:
 //!   `orchestration_v2_projection_subagents.completion_delivery_state` stays
 //!   `pending` or `claimed` until then. A provider-native subagent has none
+//! - A thread with `delegatedFrom` runs a task another machine delegated; that
+//!   machine reads its result from here later and leaves no receipt here
 //! - Background work outlives the run that started it: a command, monitor,
-//!   tool, or subagent turn item that has not ended, a provider thread's
-//!   `pendingBackgroundTasks`, and a watched pull request link
+//!   tool, or subagent turn item that has not ended or gone idle, a provider
+//!   thread's `pendingBackgroundTasks`, and a watched pull request link
 //! - T3 keeps a receipt per `commandId` and answers a repeated id with it, so
 //!   a refusal would come back for every later delete under the same id
 
@@ -221,7 +223,8 @@ pub enum T3KeepReason {
     /// It waits on a question, an approval, or a request to link a machine
     PendingRequest,
     /// A delegated task has not settled: it is the task's child and its live
-    /// parent has not settled it, or the task's result has not reached it
+    /// parent has not settled it, or the task's result has not reached it, or
+    /// it runs a task another machine delegated, which reads its result later
     OpenDelegatedTask,
     /// T3 still has effects to run for it
     PendingEffects,
@@ -281,8 +284,21 @@ pub(super) fn run(
         return T3Report::Disabled;
     }
     let state = env.userdata().join("statev2.sqlite");
-    if !state.is_file() {
-        return T3Report::Absent;
+    // only a missing file means T3 is not installed; anything else there
+    // that cannot be read is a problem to report
+    match std::fs::metadata(&state) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T3Report::Absent,
+        Ok(_) => {
+            return T3Report::Skipped {
+                reason: "statev2.sqlite is not a file".into(),
+            };
+        }
+        Err(error) => {
+            return T3Report::Skipped {
+                reason: format!("statev2.sqlite cannot be read: {error}"),
+            };
+        }
     }
     let snapshot = match read_snapshot(&state) {
         Ok(snapshot) => snapshot,
@@ -484,10 +500,12 @@ const TASK_DONE: &str = "('completed', 'failed', 'cancelled', 'interrupted')";
 // subagent has no delivery state, and one a later T3 adds counts as owed
 const DELIVERY_OWED: &str = "(completion_delivery_state IS NOT NULL
      AND completion_delivery_state NOT IN ('acknowledged', 'delivered', 'disposed'))";
-// matches the predicate of T3's `turn_items_shell_pending_idx`; a command,
-// monitor, tool, or subagent item can outlive the run that started it
+// the first two lines match the predicate of T3's
+// `turn_items_shell_pending_idx`; a command, monitor, tool, or subagent item
+// can outlive the run that started it, and T3 counts an idle one as no work
 const ITEM_BUSY: &str = "(type IN ('command_execution', 'dynamic_tool', 'subagent')
-     AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled'))";
+     AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+     AND status <> 'idle')";
 // matches the predicate of T3's `provider_threads_pending_tasks_idx`
 const PROVIDER_TASKS: &str = "CASE WHEN json_valid(payload_json)
      THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0 ELSE 0 END";
@@ -581,7 +599,10 @@ fn pending_requests_sql() -> String {
 }
 
 // T3's purge keeps a child whose open task a live parent still settles, and a
-// finished task's result waits in its record until it reaches the parent
+// finished task's result waits in its record until it reaches the parent. A
+// task delegated from another machine is recorded only there, and its parent
+// reads the result from here whenever it is back, with no receipt here; T3
+// sets `delegatedFrom` at launch, so the plan alone sees it
 fn open_tasks_sql() -> String {
     format!(
         "SELECT s.child_thread_id FROM orchestration_v2_projection_subagents s
@@ -589,7 +610,10 @@ fn open_tasks_sql() -> String {
          WHERE s.child_thread_id IS NOT NULL AND p.deleted_at IS NULL
            AND (s.status NOT IN {TASK_DONE} OR {DELIVERY_OWED})
          UNION SELECT thread_id FROM orchestration_v2_projection_subagents
-         WHERE {DELIVERY_OWED}"
+         WHERE {DELIVERY_OWED}
+         UNION SELECT thread_id FROM orchestration_v2_projection_threads
+         WHERE deleted_at IS NULL AND CASE WHEN json_valid(payload_json)
+               THEN json_type(payload_json, '$.delegatedFrom') END = 'object'"
     )
 }
 
