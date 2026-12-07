@@ -1,5 +1,6 @@
 //! `task-run`: lock, setsid, spawn, process-group cleanup, `exit.json`, event
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
@@ -7,6 +8,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use nix::errno::Errno;
@@ -43,7 +45,8 @@ mod container;
 const KILL_GRACE: Duration = Duration::from_secs(10);
 const KILL_REAP_GRACE: Duration = Duration::from_secs(2);
 const GROUP_POLL: Duration = Duration::from_millis(50);
-const CANCELLATION_POLL: Duration = Duration::from_millis(250);
+/// Fallback DB poll for a persisted cancel marker when SIGTERM was missed
+pub(crate) const CANCELLATION_POLL: Duration = Duration::from_secs(5);
 /// How often the worker records the child's descendants; long-lived leftovers
 /// such as MCP servers are seen on the first poll after they start
 const DESCENDANT_POLL: Duration = Duration::from_secs(1);
@@ -94,9 +97,53 @@ pub(crate) fn set_task_run_executable_for_tests(executable: std::path::PathBuf) 
     *TASK_RUN_EXECUTABLE_FOR_TESTS.lock().unwrap() = Some(executable);
 }
 
+struct SpawnedWorker {
+    pid: u32,
+    exited: tokio::sync::watch::Receiver<bool>,
+}
+
+fn spawned_workers() -> &'static Mutex<HashMap<TaskId, SpawnedWorker>> {
+    static WORKERS: OnceLock<Mutex<HashMap<TaskId, SpawnedWorker>>> = OnceLock::new();
+    WORKERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_spawned_worker(id: TaskId, pid: u32, exited: tokio::sync::watch::Receiver<bool>) {
+    let mut map = spawned_workers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.insert(id, SpawnedWorker { pid, exited });
+}
+
+fn clear_spawned_worker(id: TaskId, pid: u32) {
+    let mut map = spawned_workers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.get(&id).is_some_and(|worker| worker.pid == pid) {
+        map.remove(&id);
+    }
+}
+
+/// Exit notification for a `task-run` worker spawned by this daemon process
+pub(crate) fn spawned_worker_exit(id: TaskId) -> Option<(u32, tokio::sync::watch::Receiver<bool>)> {
+    let map = spawned_workers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(&id)
+        .map(|worker| (worker.pid, worker.exited.clone()))
+}
+
 /// Spawn `homebased task-run` with an inherited exclusive flock
 pub fn spawn_task_run(home: &Home, id: TaskId, lock: File) -> Result<u32, AppError> {
     let exe = task_run_executable()?;
+    spawn_task_run_with_executable(&exe, home, id, lock)
+}
+
+fn spawn_task_run_with_executable(
+    exe: &Path,
+    home: &Home,
+    id: TaskId,
+    lock: File,
+) -> Result<u32, AppError> {
     let fd = lock.as_raw_fd();
     // an error that stops the worker before `exit.json` is otherwise lost with it
     let worker_stderr = match OpenOptions::new()
@@ -110,8 +157,8 @@ pub fn spawn_task_run(home: &Home, id: TaskId, lock: File) -> Result<u32, AppErr
             Stdio::null()
         }
     };
-    let mut cmd = StdCommand::new(&exe);
-    run_env::scrub(&mut cmd)
+    let mut std_cmd = StdCommand::new(exe);
+    run_env::scrub(&mut std_cmd)
         .arg("task-run")
         .arg("--home")
         .arg(home.root())
@@ -123,19 +170,43 @@ pub fn spawn_task_run(home: &Home, id: TaskId, lock: File) -> Result<u32, AppErr
         .stdout(Stdio::null())
         .stderr(worker_stderr);
     unsafe {
-        cmd.pre_exec(move || prepare_worker(fd));
+        std_cmd.pre_exec(move || prepare_worker(fd));
     }
-    let child = cmd.spawn().map_err(|err| AppError::Internal {
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mut cmd = TokioCommand::from(std_cmd);
+        // workers must outlive daemon shutdown and restart
+        cmd.kill_on_drop(false);
+        let mut child = cmd.spawn().map_err(|err| AppError::Internal {
+            message: format!("spawn task-run: {err}"),
+        })?;
+        let pid = child.id().ok_or_else(|| AppError::Internal {
+            message: "spawned task-run exited before pid was read".into(),
+        })?;
+        // closing the parent's descriptor keeps the lock: the worker inherited the
+        // same open file description
+        drop(lock);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        record_spawned_worker(id, pid, rx);
+        handle.spawn(async move {
+            // reap the direct child on Tokio's SIGCHLD driver so it does not
+            // linger as a zombie and costs no dedicated OS thread
+            if let Err(err) = child.wait().await {
+                warn!("reap task-run: {err}");
+            }
+            let _ = tx.send(true);
+            clear_spawned_worker(id, pid);
+        });
+        return Ok(pid);
+    }
+
+    let child = std_cmd.spawn().map_err(|err| AppError::Internal {
         message: format!("spawn task-run: {err}"),
     })?;
     let pid = child.id();
-    // closing the parent's descriptor keeps the lock: the worker inherited the
-    // same open file description
     drop(lock);
     std::thread::spawn(move || {
         let mut child = child;
-        // reap the direct child so it does not linger as a zombie; the worker
-        // outlives this process and its exit status is read from exit.json
         if let Err(err) = child.wait() {
             warn!("reap task-run: {err}");
         }
@@ -208,13 +279,14 @@ pub async fn run(home: Home, id: TaskId, lock_fd: i32) -> Result<(), AppError> {
     let pid = std::process::id() as i32;
     store.set_pid(id, pid)?;
     let paths = home.task_paths(id);
+    let store = Arc::new(Mutex::new(store));
     if let Workload::Container(workload) = &row.workload {
         let entry = if adopt_container {
             container::Entry::Adopt
         } else {
             container::Entry::Launch
         };
-        let configured = store
+        let configured = lock_store(&store)
             .run_checkpoint(id)?
             .map(|checkpoint| checkpoint.container_workload(&home, workload))
             .transpose()?;
@@ -234,11 +306,33 @@ pub async fn run(home: Home, id: TaskId, lock_fd: i32) -> Result<(), AppError> {
     .await
 }
 
+pub(crate) fn lock_store(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
+    store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) async fn is_cancel_requested(
+    store: &Arc<Mutex<Store>>,
+    id: TaskId,
+) -> Result<bool, AppError> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        lock_store(&store)
+            .require_task(id)
+            .map(|row| row.cancel_requested_at.is_some())
+    })
+    .await
+    .map_err(|err| AppError::Internal {
+        message: format!("read cancellation state: {err}"),
+    })?
+}
+
 async fn run_host_workload(
     row: &TaskRow,
     home: &Home,
     paths: &TaskPaths,
-    store: &Store,
+    store: &Arc<Mutex<Store>>,
     sigterm: &mut SignalStream,
 ) -> Result<TaskRunExit, AppError> {
     let invocation = match invocation_from_workload(
@@ -280,7 +374,7 @@ async fn run_host_workload(
 ///
 /// The file lets the daemon apply the exit if this worker stops before the commit
 async fn record_exit(
-    store: &Store,
+    store: &Arc<Mutex<Store>>,
     id: TaskId,
     paths: &TaskPaths,
     reason: &ExitReason,
@@ -289,9 +383,10 @@ async fn record_exit(
 ) -> Result<(), AppError> {
     store::write_exit_json(&paths.exit_json, reason, evidence.clone())?;
     let gpu_end = read_gpu_end(store, id).await;
-    record_usage(store, row, paths);
+    let store_guard = lock_store(store);
+    record_usage(&store_guard, row, paths);
     let worker_thread = worker_thread(row, paths);
-    if store
+    if store_guard
         .cas_worker_exit(
             id,
             ProcessStatus::Running,
@@ -302,7 +397,7 @@ async fn record_exit(
         )?
         .is_none()
     {
-        let current = store.require_task(id)?;
+        let current = store_guard.require_task(id)?;
         warn!(%id, status = %current.status(), "cas_exit failed");
     }
     Ok(())
@@ -318,8 +413,8 @@ const GPU_END_READ_BUDGET: Duration = Duration::from_secs(2);
 /// and is bounded by [`GPU_END_READ_BUDGET`]. The exit commit saves it in the
 /// same transaction, so it adds no write of its own. Like usage, it is an
 /// observation: a failure leaves the watcher's totals in place
-async fn read_gpu_end(store: &Store, id: TaskId) -> Option<EndReading> {
-    let watch = match store.gpu_idle_watch(id) {
+async fn read_gpu_end(store: &Arc<Mutex<Store>>, id: TaskId) -> Option<EndReading> {
+    let watch = match lock_store(store).gpu_idle_watch(id) {
         Ok(Some(watch)) => watch,
         Ok(None) => return None,
         Err(err) => {
@@ -422,7 +517,7 @@ async fn run_child(
     home: &Home,
     paths: &TaskPaths,
     feed: Option<Vec<u8>>,
-    store: &Store,
+    store: &Arc<Mutex<Store>>,
     sigterm: &mut SignalStream,
 ) -> Result<TaskRunExit, AppError> {
     let id = row.id;
@@ -432,7 +527,7 @@ async fn run_child(
         .open(&paths.output)?;
     // a cancel during a slow `.envrc` stops it rather than waiting it out;
     // dropping the lookup kills direnv's group, which is then confirmed gone
-    let run_vars = run_variables(store, home, id)?;
+    let run_vars = run_variables(&lock_store(store), home, id)?;
     let envrc_group = AtomicI32::new(0);
     let envrc = tokio::select! {
         envrc = task_envrc(row, &run_vars, &envrc_group) => envrc,
@@ -515,13 +610,14 @@ async fn run_child(
             process_group_exit_evidence: ProcessGroupExitEvidence::Unconfirmed,
         });
     };
-    let child_identity = record_child_identity(store, id, child_pgid);
+    let child_identity = record_child_identity(&lock_store(store), id, child_pgid);
     // only agent CLIs are expected to end everything they start; a plain task
     // may leave a shared server, such as a build cache daemon, that others use
     let mut descendants = child_identity
         .filter(|_| matches!(row.workload, Workload::Agent(_)))
         .map(DescendantTracker::new);
-    if let Err(error) = store.confirm_job_run_started(id) {
+    let confirmed = lock_store(store).confirm_job_run_started(id);
+    if let Err(error) = confirmed {
         let (evidence, _) = cancel_child_group(&mut child, child_pgid).await;
         return Ok(TaskRunExit {
             reason: ExitReason::SpawnFailed {
@@ -545,8 +641,14 @@ async fn run_child(
 
     let mut cancellation_poll = time::interval(CANCELLATION_POLL);
     cancellation_poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut descendant_poll = time::interval(DESCENDANT_POLL);
-    descendant_poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut descendant_poll = descendants.is_some().then(|| {
+        let mut interval = time::interval(DESCENDANT_POLL);
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        interval
+    });
+    let mut observing: Option<tokio::task::JoinHandle<DescendantTracker>> = None;
+    let mut cancel_check: Option<tokio::task::JoinHandle<Result<bool, AppError>>> = None;
+
     let cause = loop {
         tokio::select! {
             status = child.wait() => {
@@ -556,28 +658,46 @@ async fn run_child(
                     }
                 });
                 // recorded descendants still lead to what they started since
-                observe(descendants.as_mut());
+                finish_observing(&mut descendants, &mut observing).await;
+                observe_blocking(&mut descendants).await;
                 // direct-child exit is not proof the process group is empty
                 let process_group_exit_evidence = cleanup_process_group(child_pgid).await;
                 stop_leftovers(id, store, descendants).await;
                 return Ok(TaskRunExit { reason, process_group_exit_evidence });
             }
-            _ = descendant_poll.tick() => observe(descendants.as_mut()),
-            _ = sigterm.recv() => break ChildCancellationCause::Signal,
-            _ = cancellation_poll.tick() => match store.require_task(id) {
-                Ok(row) if row.cancel_requested_at.is_some() => {
-                    break ChildCancellationCause::PersistedMarker;
+            observed = next_handle(&mut observing) => match observed {
+                Ok(tracker) => descendants = Some(tracker),
+                Err(err) => warn!(%id, "descendant observer task: {err}"),
+            },
+            () = next_tick(&mut descendant_poll) => {
+                if observing.is_none()
+                    && let Some(mut tracker) = descendants.take()
+                {
+                    observing = Some(tokio::task::spawn_blocking(move || {
+                        tracker.observe();
+                        tracker
+                    }));
                 }
-                Ok(_) => {}
-                Err(err) => warn!(%id, "read cancellation state: {err}"),
+            }
+            _ = sigterm.recv() => break ChildCancellationCause::Signal,
+            checked = next_handle(&mut cancel_check) => match checked {
+                Ok(Ok(true)) => break ChildCancellationCause::PersistedMarker,
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => warn!(%id, "read cancellation state: {err}"),
+                Err(err) => warn!(%id, "cancellation check task: {err}"),
+            },
+            _ = cancellation_poll.tick() => {
+                if cancel_check.is_none() {
+                    cancel_check = Some(spawn_cancel_check(store, id));
+                }
             }
         }
     };
 
     let cancelled = match cause {
         ChildCancellationCause::PersistedMarker => true,
-        ChildCancellationCause::Signal => match store.require_task(id) {
-            Ok(row) => row.cancel_requested_at.is_some(),
+        ChildCancellationCause::Signal => match is_cancel_requested(store, id).await {
+            Ok(requested) => requested,
             Err(err) => {
                 warn!(%id, "read cancellation state: {err}");
                 false
@@ -599,10 +719,72 @@ async fn run_child(
     };
     // the tree is intact until the group is signalled, so this catches
     // descendants started since the last poll
-    observe(descendants.as_mut());
+    finish_observing(&mut descendants, &mut observing).await;
+    observe_blocking(&mut descendants).await;
     let exit = stop_child(&mut child, child_pgid, reason).await;
     stop_leftovers(id, store, descendants).await;
     Ok(exit)
+}
+
+pub(crate) async fn next_handle<T>(
+    handle: &mut Option<tokio::task::JoinHandle<T>>,
+) -> Result<T, tokio::task::JoinError> {
+    match handle.as_mut() {
+        Some(join) => {
+            let result = join.await;
+            *handle = None;
+            result
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_tick(interval: &mut Option<time::Interval>) {
+    match interval.as_mut() {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) fn spawn_cancel_check(
+    store: &Arc<Mutex<Store>>,
+    id: TaskId,
+) -> tokio::task::JoinHandle<Result<bool, AppError>> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        lock_store(&store)
+            .require_task(id)
+            .map(|row| row.cancel_requested_at.is_some())
+    })
+}
+
+async fn finish_observing(
+    descendants: &mut Option<DescendantTracker>,
+    observing: &mut Option<tokio::task::JoinHandle<DescendantTracker>>,
+) {
+    if let Some(handle) = observing.take() {
+        match handle.await {
+            Ok(tracker) => *descendants = Some(tracker),
+            Err(error) => warn!("join descendant observer: {error}"),
+        }
+    }
+}
+
+async fn observe_blocking(descendants: &mut Option<DescendantTracker>) {
+    let Some(mut tracker) = descendants.take() else {
+        return;
+    };
+    match tokio::task::spawn_blocking(move || {
+        tracker.observe();
+        tracker
+    })
+    .await
+    {
+        Ok(tracker) => *descendants = Some(tracker),
+        Err(error) => warn!("observe run descendants: {error}"),
+    }
 }
 
 /// Resolve once the worker is told to stop before its child exists, with the
@@ -612,7 +794,7 @@ async fn run_child(
 /// cancellation marker
 /// A stop that is already pending, checked once without waiting
 async fn pending_cancellation(
-    store: &Store,
+    store: &Arc<Mutex<Store>>,
     id: TaskId,
     sigterm: &mut SignalStream,
 ) -> Option<ExitReason> {
@@ -621,10 +803,10 @@ async fn pending_cancellation(
         _ = sigterm.recv() => true,
         () = std::future::ready(()) => false,
     };
-    match store.require_task(id) {
-        Ok(row) if row.cancel_requested_at.is_some() => Some(ExitReason::Cancelled),
+    match is_cancel_requested(store, id).await {
+        Ok(true) => Some(ExitReason::Cancelled),
         _ if signalled => Some(ExitReason::Signal { signal: 15 }),
-        Ok(_) => None,
+        Ok(false) => None,
         Err(err) => {
             warn!(%id, "read cancellation state: {err}");
             None
@@ -632,21 +814,32 @@ async fn pending_cancellation(
     }
 }
 
-async fn cancellation(store: &Store, id: TaskId, sigterm: &mut SignalStream) -> ExitReason {
+async fn cancellation(
+    store: &Arc<Mutex<Store>>,
+    id: TaskId,
+    sigterm: &mut SignalStream,
+) -> ExitReason {
     let mut poll = time::interval(CANCELLATION_POLL);
     poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut check: Option<tokio::task::JoinHandle<Result<bool, AppError>>> = None;
     loop {
         tokio::select! {
             _ = sigterm.recv() => break,
-            _ = poll.tick() => match store.require_task(id) {
-                Ok(row) if row.cancel_requested_at.is_some() => return ExitReason::Cancelled,
-                Ok(_) => {}
-                Err(err) => warn!(%id, "read cancellation state: {err}"),
+            checked = next_handle(&mut check) => match checked {
+                Ok(Ok(true)) => return ExitReason::Cancelled,
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => warn!(%id, "read cancellation state: {err}"),
+                Err(err) => warn!(%id, "cancellation check task: {err}"),
             },
+            _ = poll.tick() => {
+                if check.is_none() {
+                    check = Some(spawn_cancel_check(store, id));
+                }
+            }
         }
     }
-    match store.require_task(id) {
-        Ok(row) if row.cancel_requested_at.is_some() => ExitReason::Cancelled,
+    match is_cancel_requested(store, id).await {
+        Ok(true) => ExitReason::Cancelled,
         _ => ExitReason::Signal { signal: 15 },
     }
 }
@@ -713,12 +906,6 @@ fn record_child_identity(store: &Store, id: TaskId, pid: i32) -> Option<cleanup:
     Some(identity)
 }
 
-fn observe(descendants: Option<&mut DescendantTracker>) {
-    if let Some(tracker) = descendants {
-        tracker.observe();
-    }
-}
-
 /// Stop what an agent run left outside the child's process group
 ///
 /// Group cleanup cannot reach these: processes that carry the run marker after
@@ -726,11 +913,15 @@ fn observe(descendants: Option<&mut DescendantTracker>) {
 /// such as the MCP servers Codex starts. Workers that hold their run lock are
 /// never signalled, whatever the record says. The sweep logs what it stopped
 /// and why it could not finish
-async fn stop_leftovers(id: TaskId, store: &Store, descendants: Option<DescendantTracker>) {
+async fn stop_leftovers(
+    id: TaskId,
+    store: &Arc<Mutex<Store>>,
+    descendants: Option<DescendantTracker>,
+) {
     let Some(tracker) = descendants else {
         return;
     };
-    let protected = match store.cleanup_protected_pids() {
+    let protected = match lock_store(store).cleanup_protected_pids() {
         Ok(pids) => pids.into_iter().map(Pid::from_raw).collect(),
         Err(err) => {
             warn!(%id, "read workers to protect; skipping leftover cleanup: {err}");
@@ -1267,9 +1458,10 @@ mod tests {
                 store::CancelResult::SignalWorker(_)
             ));
         });
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
         let mut sigterm = signal(SignalKind::terminate()).unwrap();
         let exit = time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(10),
             run_child(&invocation, &row, &home, &paths, None, &store, &mut sigterm),
         )
         .await
@@ -1369,5 +1561,115 @@ mod tests {
         let exit = stop_child(&mut child, pgid, ExitReason::Cancelled).await;
         assert_eq!(exit.reason, ExitReason::Cancelled);
         assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn spawn_task_run_reaps_async_and_signals_exit_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let id = TaskId::new();
+        let paths = home.prepare_task(id).unwrap();
+        let lock = home::flock_exclusive(&paths.runner_lock, LockMode::Blocking).unwrap();
+
+        let fake_worker = dir.path().join("fake-worker.sh");
+        std::fs::write(&fake_worker, "#!/bin/sh\nsleep 0.1\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_worker).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_worker, perms).unwrap();
+        }
+        let pid = super::spawn_task_run_with_executable(&fake_worker, &home, id, lock).unwrap();
+        let (recorded_pid, mut exited) = super::spawned_worker_exit(id).unwrap();
+        assert_eq!(recorded_pid, pid);
+
+        time::timeout(Duration::from_secs(5), async {
+            while !*exited.borrow_and_update() {
+                if exited.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(*exited.borrow());
+    }
+
+    #[tokio::test]
+    async fn worker_reacts_immediately_to_sigterm_without_waiting_for_fallback_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+        let id = TaskId::new();
+        let paths = home.prepare_task(id).unwrap();
+        let store = Store::open(&home.db_path()).unwrap();
+        let row = store::new_queued_task(crate::store::NewTask {
+            id,
+            name: crate::domain::TaskName::parse("sigterm fast cancel").unwrap(),
+            thread: crate::domain::ThreadId(uuid::Uuid::now_v7()),
+            workload: crate::domain::Workload::Task(crate::domain::TaskWorkload {
+                command: crate::invocation::CommandLine::try_from_argv(vec![
+                    "/bin/sleep".into(),
+                    "30".into(),
+                ])
+                .unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd: "/tmp".into(),
+            timeout: Duration::from_secs(30),
+            env: crate::domain::TaskEnv {
+                path: "/bin".into(),
+                home: "/tmp".into(),
+            },
+            binary: "/bin/sleep".into(),
+        });
+        store.insert_task(&row).unwrap();
+        let lock = home::flock_exclusive(&paths.runner_lock, LockMode::Blocking).unwrap();
+        let exe = crate::test_support::homebased_binary();
+        let pid = super::spawn_task_run_with_executable(&exe, &home, id, lock).unwrap();
+        let (_, mut exited) = super::spawned_worker_exit(id).unwrap();
+
+        // wait until the worker has transitioned the task to Running and recorded its child
+        let ready_deadline = time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = store.require_task(id).unwrap();
+            if matches!(current.state, crate::domain::TaskState::Running { .. })
+                && current.child.is_some()
+            {
+                break;
+            }
+            assert!(
+                time::Instant::now() < ready_deadline,
+                "worker did not start child in time: {current:?}"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let started = time::Instant::now();
+        assert!(matches!(
+            store.request_cancel(id).unwrap(),
+            store::CancelResult::SignalWorker(_)
+        ));
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), Signal::SIGTERM).unwrap();
+
+        // must react immediately to SIGTERM rather than waiting for the 5s fallback poll
+        time::timeout(Duration::from_secs(2), async {
+            while !*exited.borrow_and_update() {
+                if exited.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "SIGTERM cancel took too long: {elapsed:?}"
+        );
+
+        let final_row = store.require_task(id).unwrap();
+        assert_eq!(final_row.status(), crate::domain::ProcessStatus::Cancelled);
     }
 }

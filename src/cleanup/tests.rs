@@ -394,6 +394,81 @@ fn descendant_tracking_stops_at_the_boundary_executable() {
 }
 
 #[test]
+fn nested_child_tree_is_tracked_and_cleaned_up_without_touching_bystanders() {
+    let marker = TaskId::new();
+    let dir = tempfile::tempdir().unwrap();
+    let child_pid_file = dir.path().join("child.pid");
+    let grandchild_pid_file = dir.path().join("grandchild.pid");
+
+    let mut root_cmd = std::process::Command::new("/bin/sh");
+    root_cmd
+        .args([
+            "-c",
+            "env -i /bin/sh -c 'echo $$ > \"$1\"; sleep 60 & echo $! > \"$2\"; wait' sh \"$1\" \"$2\" & wait",
+            "sh",
+            &child_pid_file.to_string_lossy(),
+            &grandchild_pid_file.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut root_child = root_cmd.spawn().unwrap();
+    let root = process_identity(Pid::from_raw(i32::try_from(root_child.id()).unwrap())).unwrap();
+
+    let mut bystander_cmd = std::process::Command::new("/bin/sleep");
+    bystander_cmd
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut bystander_child = bystander_cmd.spawn().unwrap();
+    let bystander =
+        process_identity(Pid::from_raw(i32::try_from(bystander_child.id()).unwrap())).unwrap();
+
+    let read_pid = |path: &std::path::Path| -> ProcessIdentity {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(raw) = text.trim().parse::<i32>()
+                && let Ok(identity) = process_identity(Pid::from_raw(raw))
+            {
+                return identity;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let child = read_pid(&child_pid_file);
+    let grandchild = read_pid(&grandchild_pid_file);
+
+    let mut tracker = DescendantTracker::with_boundary(root, Some("homebased".into()));
+    tracker.observe();
+    assert!(tracker.recorded().contains(&child), "{tracker:?}");
+    assert!(tracker.recorded().contains(&grandchild), "{tracker:?}");
+    assert!(!tracker.recorded().contains(&bystander), "{tracker:?}");
+
+    let _ = root_child.kill();
+    let _ = root_child.wait();
+
+    let outcome = sweep_run(marker, &tracker.into_adopted(), &BTreeSet::new(), FAST);
+    let hits = signalled(&outcome);
+    assert!(hits.contains(&child), "{outcome:?}");
+    assert!(hits.contains(&grandchild), "{outcome:?}");
+    assert!(!hits.contains(&bystander), "{outcome:?}");
+    assert!(wait_dead(child));
+    assert!(wait_dead(grandchild));
+    assert!(is_alive(bystander), "unrelated bystander must survive");
+
+    let _ = bystander_child.kill();
+    let _ = bystander_child.wait();
+}
+
+#[test]
 fn rescans_catch_a_descendant_created_during_cleanup() {
     let marker = TaskId::new();
     let (mut spawned, pidfile) = Spawned::new();

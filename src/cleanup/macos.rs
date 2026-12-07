@@ -43,6 +43,37 @@ pub(super) fn list_pids() -> io::Result<Vec<Pid>> {
     }
 }
 
+/// Direct child PIDs of `pid` through `proc_listchildpids`
+pub(super) fn direct_children(pid: Pid) -> io::Result<Option<Vec<Pid>>> {
+    let mut capacity = 64_usize;
+    loop {
+        let mut pids: Vec<libc::pid_t> = vec![0; capacity];
+        let bytes = c_int::try_from(capacity * mem::size_of::<libc::pid_t>())
+            .map_err(|_| io::Error::other("child process list buffer exceeds c_int"))?;
+        // SAFETY: `pids` holds `capacity` initialised pid_t values and `bytes`
+        // is its exact size, so the kernel writes only inside the buffer
+        let count =
+            unsafe { libc::proc_listchildpids(pid.as_raw(), pids.as_mut_ptr().cast(), bytes) };
+        if count < 0 {
+            if Errno::last() == Errno::ESRCH {
+                return Ok(Some(Vec::new()));
+            }
+            return Err(io::Error::last_os_error());
+        }
+        let count = usize::try_from(count).map_err(io::Error::other)?;
+        if count < capacity {
+            pids.truncate(count);
+            return Ok(Some(
+                pids.into_iter()
+                    .filter(|child| *child > 0)
+                    .map(Pid::from_raw)
+                    .collect(),
+            ));
+        }
+        capacity *= 2;
+    }
+}
+
 /// Name, start time, parent, group, and owner from `PROC_PIDTBSDINFO`; a zombie is `Exited`
 pub(super) fn process_info(pid: Pid) -> Read<ProcessInfo> {
     let Ok(size) = c_int::try_from(mem::size_of::<libc::proc_bsdinfo>()) else {
@@ -216,14 +247,14 @@ fn argmax() -> io::Result<usize> {
     usize::try_from(value).map_err(io::Error::other)
 }
 
-/// The environment entries of a `KERN_PROCARGS2` buffer
+/// Arguments and environment entries of a `KERN_PROCARGS2` buffer
 ///
 /// The layout is `argc` as a native i32, the executable path, NUL padding,
 /// `argc` NUL-terminated arguments, then NUL-terminated environment entries
 /// up to an empty entry. XNU aligns the path plus the stripped
 /// `executable_path=` prefix to the target process pointer size (8 bytes on
 /// supported macOS hosts), so padding must not consume an empty argument
-fn environment_block(buffer: &[u8]) -> Option<&[u8]> {
+fn parse_procargs(buffer: &[u8]) -> Option<(Vec<&[u8]>, &[u8])> {
     let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
     let argc = usize::try_from(argc).ok()?;
     let mut rest = buffer.get(4..)?;
@@ -240,8 +271,10 @@ fn environment_block(buffer: &[u8]) -> Option<&[u8]> {
         return None;
     }
     rest = rest.get(argument_start..)?;
+    let mut args = Vec::with_capacity(argc);
     for _ in 0..argc {
         let end = rest.iter().position(|byte| *byte == 0)?;
+        args.push(&rest[..end]);
         rest = &rest[end + 1..];
     }
 
@@ -252,7 +285,37 @@ fn environment_block(buffer: &[u8]) -> Option<&[u8]> {
         }
         end += length + 1;
     }
-    Some(&rest[..end])
+    Some((args, &rest[..end]))
+}
+
+/// The environment entries of a `KERN_PROCARGS2` buffer
+fn environment_block(buffer: &[u8]) -> Option<&[u8]> {
+    parse_procargs(buffer).map(|(_, env)| env)
+}
+
+/// Argument vector of a live process from `sysctl(KERN_PROCARGS2)`
+pub(super) fn command_args(pid: Pid) -> Option<Vec<Vec<u8>>> {
+    let mut buffer = vec![0_u8; argmax().ok()?];
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.as_raw()];
+    let mut size = buffer.len();
+    // SAFETY: `mib` holds 3 names; the kernel writes at most `size` bytes
+    // into `buffer`, which is `size` bytes long, and stores the written
+    // length back into `size`
+    let status = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let (args, _) = parse_procargs(buffer.get(..size)?)?;
+    Some(args.into_iter().map(<[u8]>::to_vec).collect())
 }
 
 /// The executable a live process runs, or `None` when the read fails

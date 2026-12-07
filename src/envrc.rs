@@ -93,17 +93,19 @@ impl Envrc {
         gpu: &[(&str, String)],
         group: &AtomicI32,
     ) -> Self {
+        // only `.envrc` files are ever loaded, so skip `which` and `direnv`
+        // completely when no `.envrc` exists in `cwd` or any ancestor
+        let Some(file) = nearest_envrc(cwd) else {
+            return Self::Absent;
+        };
         let direnv =
             absolute_entries(path).and_then(|path| which::which_in("direnv", Some(path), cwd).ok());
         let Some(direnv) = direnv else {
-            return match nearest_envrc(cwd) {
-                Some(file) => Self::Skipped {
-                    reason: format!(
-                        "{} not loaded: direnv is not on the task's PATH",
-                        file.display()
-                    ),
-                },
-                None => Self::Absent,
+            return Self::Skipped {
+                reason: format!(
+                    "{} not loaded: direnv is not on the task's PATH",
+                    file.display()
+                ),
             };
         };
         let probe = Probe {
@@ -403,7 +405,10 @@ fn absolute_entries(path: &str) -> Option<OsString> {
 
 #[cfg(test)]
 mod tests {
-    use super::absolute_entries;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicI32;
+
+    use super::{Envrc, absolute_entries, nearest_envrc};
 
     #[test]
     fn direnv_lookup_ignores_relative_path_entries() {
@@ -412,5 +417,46 @@ mod tests {
             Some("/usr/bin:/opt/homebrew/bin".into())
         );
         assert_eq!(absolute_entries("bin:./tools"), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_skips_direnv_spawn_when_no_envrc_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        let bin = dir.path().join("bin");
+        let invoked = dir.path().join("direnv-invoked");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(
+            nearest_envrc(&cwd),
+            None,
+            "tempdir ancestors must not contain .envrc"
+        );
+
+        let fake_direnv = bin.join("direnv");
+        std::fs::write(
+            &fake_direnv,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", invoked.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_direnv).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_direnv, perms).unwrap();
+
+        let group = AtomicI32::new(0);
+        let resolved = Envrc::resolve(
+            &cwd,
+            &bin.to_string_lossy(),
+            &dir.path().to_string_lossy(),
+            &[],
+            &group,
+        )
+        .await;
+
+        assert_eq!(resolved, Envrc::Absent);
+        assert!(
+            !invoked.exists(),
+            "direnv must not be spawned when no .envrc exists"
+        );
     }
 }

@@ -1,12 +1,18 @@
 //! One `TaskActor` per non-terminal task: flock watch, apply, inactivity timer
 
-use std::path::Path;
+use std::io;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use nix::unistd::Pid;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::task::AbortHandle;
 
+use crate::cleanup;
 use crate::daemon::actors::{StoreMsg, call};
 use crate::domain::{
     AgentKind, ExitReason, ProcessStatus, TaskExitEvidence, TaskId, TaskRow, TaskState, Workload,
@@ -62,6 +68,7 @@ pub struct TaskWatch {
     id: TaskId,
     attention: AttentionPhase,
     attention_timer: Option<AbortHandle>,
+    lock_watcher: Option<AbortHandle>,
 }
 
 impl TaskWatch {
@@ -75,11 +82,23 @@ impl TaskWatch {
             timer.abort();
         }
     }
+
+    fn replace_lock_watcher(&mut self, watcher: Option<AbortHandle>) {
+        self.cancel_lock_watcher();
+        self.lock_watcher = watcher;
+    }
+
+    fn cancel_lock_watcher(&mut self) {
+        if let Some(watcher) = self.lock_watcher.take() {
+            watcher.abort();
+        }
+    }
 }
 
 impl Drop for TaskWatch {
     fn drop(&mut self) {
         self.cancel_attention_timer();
+        self.cancel_lock_watcher();
     }
 }
 
@@ -93,11 +112,11 @@ impl Actor for TaskActor {
         myself: ActorRef<Self::Msg>,
         id: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        watch_runner_lock(&myself, &self.home, id)?;
-
         let row = call(&self.store, |reply| StoreMsg::GetTask { id, reply })
             .await?
             .ok_or(AppError::TaskNotFound { id })?;
+        let lock_watcher = watch_worker(&myself, &self.home, id, row.pid())?;
+
         let (attention, attention_timer) = if row.state.is_terminal() || row.check_due_at.is_some()
         {
             (AttentionPhase::Done, None)
@@ -110,6 +129,7 @@ impl Actor for TaskActor {
             id,
             attention,
             attention_timer,
+            lock_watcher,
         })
     }
 
@@ -120,19 +140,25 @@ impl Actor for TaskActor {
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         match message {
-            TaskMsg::LockReleased => match apply_after_lock(self, state.id).await {
-                Ok(AfterLock::Settled) => myself.stop(None),
-                Ok(AfterLock::WorkerRunning) => {
-                    if let Err(err) = watch_runner_lock(&myself, &self.home, state.id) {
-                        tracing::warn!(id = %state.id, "watch adopting worker: {err}");
+            TaskMsg::LockReleased => {
+                state.cancel_lock_watcher();
+                match apply_after_lock(self, state.id).await {
+                    Ok(AfterLock::Settled) => myself.stop(None),
+                    Ok(AfterLock::WorkerRunning(pid)) => {
+                        match watch_worker(&myself, &self.home, state.id, pid) {
+                            Ok(watcher) => state.replace_lock_watcher(watcher),
+                            Err(err) => {
+                                tracing::warn!(id = %state.id, "watch adopting worker: {err}");
+                                myself.stop(None);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(id = %state.id, "apply after lock: {err}");
                         myself.stop(None);
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(id = %state.id, "apply after lock: {err}");
-                    myself.stop(None);
-                }
-            },
+            }
             TaskMsg::AttentionDue => {
                 state.cancel_attention_timer();
                 if state.attention != AttentionPhase::Armed {
@@ -154,14 +180,137 @@ impl Actor for TaskActor {
     }
 }
 
-/// Watch `runner.lock` and report once the worker that holds it releases it
+/// Watch a task worker until it exits and releases `runner.lock`
+///
+/// Prefers zero-thread async notifications: Tokio's `SIGCHLD` child reaper for
+/// workers spawned by this daemon, or `pidfd_open` (Linux) / `kqueue` `NOTE_EXIT`
+/// (macOS) for cross-restart recovered workers with a verified PID. Falls back to
+/// a detached blocking `flock` thread only when no PID can be watched safely or
+/// `runner.lock` stays held after the worker exits
+fn watch_worker(
+    myself: &ActorRef<TaskMsg>,
+    home: &Home,
+    id: TaskId,
+    known_pid: Option<i32>,
+) -> Result<Option<AbortHandle>, AppError> {
+    let lock_path = home.task_paths(id).runner_lock;
+    match home::flock_exclusive(&lock_path, LockMode::NonBlocking) {
+        Ok(_lock) => {
+            if let Err(err) = myself.cast(TaskMsg::LockReleased) {
+                tracing::debug!(%id, "lock watch cast: {err}");
+            }
+            return Ok(None);
+        }
+        Err(AppError::LockHeld { .. }) => {}
+        Err(err) => {
+            tracing::warn!(%id, "non-blocking flock check: {err}");
+            if let Err(cast_err) = myself.cast(TaskMsg::LockReleased) {
+                tracing::debug!(%id, "lock watch cast: {cast_err}");
+            }
+            return Ok(None);
+        }
+    }
+
+    // tier 1: direct child spawned by this daemon (reaped via Tokio SIGCHLD)
+    if let Some((_pid, mut exited)) = runner::spawned_worker_exit(id) {
+        let watch = myself.clone();
+        let handle = tokio::spawn(async move {
+            while !*exited.borrow_and_update() {
+                if exited.changed().await.is_err() {
+                    break;
+                }
+            }
+            finish_after_worker_exit(&watch, &lock_path, id).await;
+        });
+        return Ok(Some(handle.abort_handle()));
+    }
+
+    // tier 2: recovered worker from before a daemon restart, watched by pidfd/kqueue
+    if let Some(pid) = known_pid {
+        match PidExitWatcher::open(pid) {
+            Ok(PidOpen::AlreadyExited) => {
+                let watch = myself.clone();
+                let handle = tokio::spawn(async move {
+                    finish_after_worker_exit(&watch, &lock_path, id).await;
+                });
+                return Ok(Some(handle.abort_handle()));
+            }
+            Ok(PidOpen::Watching(watcher)) => {
+                // verify identity while the watcher pins the PID so PID reuse
+                // cannot stall the watch on an unrelated process
+                if cleanup::is_task_worker(Pid::from_raw(pid), id) {
+                    let watch = myself.clone();
+                    let handle = tokio::spawn(async move {
+                        if let Err(err) = watcher.wait().await {
+                            tracing::warn!(%id, pid, "async pid exit watch: {err}");
+                        }
+                        finish_after_worker_exit(&watch, &lock_path, id).await;
+                    });
+                    return Ok(Some(handle.abort_handle()));
+                }
+                // if the worker exited between open and cmdline read, the lock is already free
+                if home::flock_exclusive(&lock_path, LockMode::NonBlocking).is_ok() {
+                    if let Err(err) = myself.cast(TaskMsg::LockReleased) {
+                        tracing::debug!(%id, "lock watch cast: {err}");
+                    }
+                    return Ok(None);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(%id, pid, "pid exit watcher unavailable, falling back to flock: {err}");
+            }
+        }
+    }
+
+    // tier 3: unknown or unverifiable recovered PID falls back to blocking flock
+    watch_runner_lock_blocking(myself, lock_path, id)?;
+    Ok(None)
+}
+
+/// Confirm `runner.lock` is released after a watched worker exits, falling back
+/// to a blocking flock only if another holder still owns the lock
+async fn finish_after_worker_exit(myself: &ActorRef<TaskMsg>, lock_path: &Path, id: TaskId) {
+    // allow a brief window for kernel fd teardown after exit notification
+    for attempt in 0..10 {
+        match home::flock_exclusive(lock_path, LockMode::NonBlocking) {
+            Ok(_lock) => {
+                if let Err(err) = myself.cast(TaskMsg::LockReleased) {
+                    tracing::debug!(%id, "lock watch cast: {err}");
+                }
+                return;
+            }
+            Err(AppError::LockHeld { .. }) if attempt < 9 => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(AppError::LockHeld { .. }) => {
+                if let Err(err) = watch_runner_lock_blocking(myself, lock_path.to_path_buf(), id) {
+                    tracing::warn!(%id, "fallback flock watch: {err}");
+                    let _ = myself.cast(TaskMsg::LockReleased);
+                }
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(%id, "flock check after worker exit: {err}");
+                if let Err(cast_err) = myself.cast(TaskMsg::LockReleased) {
+                    tracing::debug!(%id, "lock watch cast: {cast_err}");
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Fallback blocking `flock` watcher for recovered workers without a watchable PID
 ///
 /// A dedicated OS thread, not `spawn_blocking`: the `flock` is uninterruptible
 /// and the tokio blocking pool waits for every thread on runtime drop, which
 /// would hold `serve` open past SIGTERM until the worker exits (REQ-23, DEC-21).
 /// This thread may outlive the runtime; the cast simply fails once the actor is gone
-fn watch_runner_lock(myself: &ActorRef<TaskMsg>, home: &Home, id: TaskId) -> Result<(), AppError> {
-    let lock_path = home.task_paths(id).runner_lock;
+fn watch_runner_lock_blocking(
+    myself: &ActorRef<TaskMsg>,
+    lock_path: PathBuf,
+    id: TaskId,
+) -> Result<(), AppError> {
     let watch = myself.clone();
     std::thread::Builder::new()
         .name(format!("hb-lock-{id}"))
@@ -177,6 +326,141 @@ fn watch_runner_lock(myself: &ActorRef<TaskMsg>, home: &Home, id: TaskId) -> Res
         .map_err(|err| AppError::Internal {
             message: format!("spawn lock watch thread: {err}"),
         })
+}
+
+enum PidOpen {
+    Watching(PidExitWatcher),
+    AlreadyExited,
+}
+
+#[cfg(target_os = "linux")]
+struct PidExitWatcher {
+    fd: tokio::io::unix::AsyncFd<OwnedFd>,
+}
+
+#[cfg(target_os = "linux")]
+impl PidExitWatcher {
+    fn open(pid: i32) -> io::Result<PidOpen> {
+        if pid <= 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // SAFETY: pidfd_open takes a PID and flags and returns an O_CLOEXEC fd or -1
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(PidOpen::AlreadyExited);
+            }
+            return Err(err);
+        }
+        let fd = i32::try_from(raw).map_err(|_| io::Error::other("pidfd out of i32 range"))?;
+        // SAFETY: kernel just returned this descriptor and nothing else owns it
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let async_fd =
+            tokio::io::unix::AsyncFd::with_interest(owned, tokio::io::Interest::READABLE)?;
+        Ok(PidOpen::Watching(Self { fd: async_fd }))
+    }
+
+    async fn wait(self) -> io::Result<()> {
+        // a pidfd signals readable once the process has exited
+        let _guard = self.fd.readable().await?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct PidExitWatcher {
+    kq: tokio::io::unix::AsyncFd<OwnedFd>,
+}
+
+#[cfg(target_os = "macos")]
+impl PidExitWatcher {
+    fn open(pid: i32) -> io::Result<PidOpen> {
+        if pid <= 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // SAFETY: kqueue takes no arguments and returns a new descriptor or -1
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: kernel just returned this descriptor and nothing else owns it
+        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        nix::fcntl::fcntl(
+            &owned,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+        )
+        .map_err(io::Error::from)?;
+        nix::fcntl::fcntl(
+            &owned,
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .map_err(io::Error::from)?;
+
+        let change = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: change is an initialized kevent of length 1
+        let status = unsafe {
+            libc::kevent(
+                owned.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if status < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(PidOpen::AlreadyExited);
+            }
+            return Err(err);
+        }
+        let kq = tokio::io::unix::AsyncFd::with_interest(owned, tokio::io::Interest::READABLE)?;
+        Ok(PidOpen::Watching(Self { kq }))
+    }
+
+    async fn wait(self) -> io::Result<()> {
+        loop {
+            let mut guard = self.kq.readable().await?;
+            // SAFETY: kevent is plain integer/pointer fields, so zeroed is valid
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let zero = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: event holds 1 writable kevent and zero is a valid timeout
+            let count = unsafe {
+                libc::kevent(
+                    self.kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut event,
+                    1,
+                    &zero,
+                )
+            };
+            if count > 0 {
+                return Ok(());
+            }
+            if count == 0 {
+                guard.clear_ready();
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
 }
 
 /// Time left before an inactivity reminder is due. Saturating throughout:
@@ -329,7 +613,7 @@ enum AfterLock {
     /// The task has its terminal state, so the watch ends
     Settled,
     /// A worker holds the lock again, so the watch continues
-    WorkerRunning,
+    WorkerRunning(Option<i32>),
 }
 
 async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, AppError> {
@@ -380,7 +664,7 @@ async fn adopt_container(actor: &TaskActor, row: TaskRow) -> Result<AfterLock, A
     let lock = match home::flock_exclusive(&paths.runner_lock, LockMode::NonBlocking) {
         Ok(lock) => lock,
         // another worker took the lock first, so watch that worker
-        Err(AppError::LockHeld { .. }) => return Ok(AfterLock::WorkerRunning),
+        Err(AppError::LockHeld { .. }) => return Ok(AfterLock::WorkerRunning(None)),
         Err(err) => return Err(err),
     };
     let pid = match runner::spawn_task_run(&actor.home, id, lock) {
@@ -392,10 +676,11 @@ async fn adopt_container(actor: &TaskActor, row: TaskRow) -> Result<AfterLock, A
         }
     };
     tracing::info!(%id, pid, "worker stopped; adopting the running container");
-    if let Ok(pid) = i32::try_from(pid) {
+    let pid_i32 = i32::try_from(pid).ok();
+    if let Some(pid) = pid_i32 {
         call(&actor.store, |reply| StoreMsg::SetPid { id, pid, reply }).await?;
     }
-    Ok(AfterLock::WorkerRunning)
+    Ok(AfterLock::WorkerRunning(pid_i32))
 }
 
 /// The worker released the lock without writing `exit.json`
@@ -674,6 +959,7 @@ mod tests {
             id: TaskId::new(),
             attention: AttentionPhase::Armed,
             attention_timer: Some(timer),
+            lock_watcher: None,
         };
         drop(watch);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -765,6 +1051,190 @@ mod tests {
             .await
             .unwrap();
         assert!(pending_inbox.is_empty());
+
+        store.stop(None);
+        let _ = store_handle.await;
+    }
+
+    #[tokio::test]
+    async fn pid_exit_watcher_wakes_on_process_exit_without_os_threads() {
+        use super::{PidExitWatcher, PidOpen};
+
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id().unwrap()).unwrap();
+
+        let watcher = match PidExitWatcher::open(pid).unwrap() {
+            PidOpen::Watching(watcher) => watcher,
+            PidOpen::AlreadyExited => panic!("fresh child should still be live"),
+        };
+
+        let watch_task = tokio::spawn(async move { watcher.wait().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !watch_task.is_finished(),
+            "watcher must stay pending while the process is alive"
+        );
+
+        child.kill().await.unwrap();
+        let _ = child.wait().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), watch_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // a non-existent PID reports AlreadyExited rather than blocking
+        assert!(matches!(
+            PidExitWatcher::open(pid).unwrap(),
+            PidOpen::AlreadyExited
+        ));
+    }
+
+    #[tokio::test]
+    async fn task_actor_watches_recovered_worker_via_pid_watcher_and_flock_fallback() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempdir().unwrap();
+        let home = Home::resolve(Some(dir.path().to_path_buf())).unwrap();
+        home.ensure().unwrap();
+
+        let (store, store_handle) = StoreActor::spawn(None, StoreActor, home.db_path().into())
+            .await
+            .unwrap();
+
+        // case 1: recovered worker with verified `task-run --id <id>` argv (pidfd/kqueue path)
+        let id_pid = TaskId::new();
+        let paths_pid = home.prepare_task(id_pid).unwrap();
+        let lock_pid = crate::home::flock_exclusive(
+            &paths_pid.runner_lock,
+            crate::home::LockMode::NonBlocking,
+        )
+        .unwrap();
+        let lock_fd = lock_pid.as_raw_fd();
+        // `read` is a shell builtin, so no grandchild forks and inherits lock_fd
+        let mut recovered_cmd = std::process::Command::new("/bin/sh");
+        recovered_cmd
+            .args([
+                "-c",
+                "read -r _",
+                "task-run",
+                "task-run",
+                "--id",
+                &id_pid.to_string(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        unsafe {
+            recovered_cmd.pre_exec(move || crate::runner::prepare_worker(lock_fd));
+        }
+        let mut recovered = tokio::process::Command::from(recovered_cmd)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let _recovered_stdin = recovered.stdin.take();
+        drop(lock_pid);
+        let recovered_pid = i32::try_from(recovered.id().unwrap()).unwrap();
+        assert!(
+            crate::cleanup::is_task_worker(nix::unistd::Pid::from_raw(recovered_pid), id_pid),
+            "test worker must pass task-run argv verification"
+        );
+
+        let mut row_pid = new_queued_task(NewTask {
+            id: id_pid,
+            name: crate::domain::TaskName::parse("recovered pid watch").unwrap(),
+            thread: "01a0ab97-a7aa-7463-a5b0-8d500e40e431".parse().unwrap(),
+            workload: Workload::Task(crate::domain::TaskWorkload {
+                command: crate::invocation::CommandLine::try_from_argv(vec!["/bin/true".into()])
+                    .unwrap(),
+                envrc: crate::envrc::EnvrcPolicy::Ignore,
+            }),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(60),
+            env: TaskEnv {
+                path: "/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            binary: Path::new("/bin/true").to_path_buf(),
+        });
+        row_pid.state = crate::domain::TaskState::Running {
+            pid: Some(recovered_pid),
+        };
+        crate::store::Store::open(&home.db_path())
+            .unwrap()
+            .insert_task(&row_pid)
+            .unwrap();
+
+        let (_actor_pid, handle_pid) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            id_pid,
+        )
+        .await
+        .unwrap();
+
+        recovered.kill().await.unwrap();
+        let _ = recovered.wait().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle_pid)
+            .await
+            .unwrap()
+            .unwrap();
+        let settled_pid = call(&store, |reply| StoreMsg::GetTask { id: id_pid, reply })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled_pid.status(), ProcessStatus::Lost);
+
+        // case 2: recovered worker with unknown PID falls back cleanly to flock
+        let id_flock = TaskId::new();
+        let paths_flock = home.prepare_task(id_flock).unwrap();
+        let lock_flock = crate::home::flock_exclusive(
+            &paths_flock.runner_lock,
+            crate::home::LockMode::NonBlocking,
+        )
+        .unwrap();
+        let mut row_flock = row_pid;
+        row_flock.id = id_flock;
+        row_flock.state = crate::domain::TaskState::Running { pid: None };
+        crate::store::Store::open(&home.db_path())
+            .unwrap()
+            .insert_task(&row_flock)
+            .unwrap();
+
+        let (_actor_flock, handle_flock) = super::TaskActor::spawn(
+            None,
+            super::TaskActor {
+                home: home.clone(),
+                store: store.clone(),
+            },
+            id_flock,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(lock_flock);
+        tokio::time::timeout(Duration::from_secs(5), handle_flock)
+            .await
+            .unwrap()
+            .unwrap();
+        let settled_flock = call(&store, |reply| StoreMsg::GetTask {
+            id: id_flock,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(settled_flock.status(), ProcessStatus::Lost);
 
         store.stop(None);
         let _ = store_handle.await;

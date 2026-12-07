@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::OnceLock;
 
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
@@ -33,6 +34,68 @@ pub(super) fn list_pids() -> io::Result<Vec<Pid>> {
         }
     }
     Ok(pids)
+}
+
+/// Whether this kernel exposes `/proc/<pid>/task/<tid>/children`
+fn supports_proc_children() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let pid = Pid::this();
+        Path::new(&format!("/proc/{pid}/task/{pid}/children")).exists()
+    })
+}
+
+/// Direct child PIDs of every thread of `pid` from `/proc/<pid>/task/<tid>/children`
+///
+/// Returns `Ok(None)` when the kernel lacks `CONFIG_PROC_CHILDREN` so the
+/// caller can fall back to listing `/proc`
+pub(super) fn direct_children(pid: Pid) -> io::Result<Option<Vec<Pid>>> {
+    if !supports_proc_children() {
+        return Ok(None);
+    }
+    let threads = match fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(threads) => threads,
+        Err(error)
+            if matches!(
+                error.raw_os_error().map(Errno::from_raw),
+                Some(Errno::ENOENT | Errno::ESRCH)
+            ) =>
+        {
+            return Ok(Some(Vec::new()));
+        }
+        Err(error) => return Err(error),
+    };
+    let mut children = Vec::new();
+    for entry in threads {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(list) = fs::read_to_string(entry.path().join("children")) else {
+            continue;
+        };
+        for raw in list.split_whitespace() {
+            if let Ok(child) = raw.parse::<i32>()
+                && child > 0
+            {
+                children.push(Pid::from_raw(child));
+            }
+        }
+    }
+    Ok(Some(children))
+}
+
+/// NUL-separated argv of a live process from `/proc/<pid>/cmdline`
+pub(super) fn command_args(pid: Pid) -> Option<Vec<Vec<u8>>> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(
+        raw.split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect(),
+    )
 }
 
 /// Name, start time, parent, group, and state from `/proc/<pid>/stat`, owner from `/proc/<pid>`

@@ -1,10 +1,15 @@
 //! Task-run worker for a container task: launch or adopt, then record the witness
 
+use std::sync::{Arc, Mutex};
+
 use tokio::signal::unix::Signal as SignalStream;
 use tokio::time;
 use tracing::warn;
 
-use super::{CANCELLATION_POLL, record_exit};
+use super::{
+    CANCELLATION_POLL, is_cancel_requested, lock_store, next_handle, record_exit,
+    spawn_cancel_check,
+};
 use crate::container::docker::{CreateContext, DockerCli, append_note, create_args};
 use crate::container::lifecycle::{
     CONTAINER_TIMING, ContainerLedger, ContainerRun, ContainerRunEnd, Interrupt, Interrupts,
@@ -29,7 +34,7 @@ pub(super) enum Entry {
 
 /// Supervise one container task and record how it ended
 pub(super) async fn run(
-    store: &Store,
+    store: &Arc<Mutex<Store>>,
     row: &TaskRow,
     workload: &ContainerWorkload,
     paths: &TaskPaths,
@@ -94,7 +99,7 @@ pub(super) async fn run(
         }
         ContainerRunEnd::Lost { note } => {
             append_note(&paths.output, &note);
-            if store
+            if lock_store(store)
                 .cas_status(id, ProcessStatus::Running, ProcessStatus::Lost)?
                 .is_none()
             {
@@ -109,29 +114,29 @@ pub(super) async fn run(
 
 /// Task records that the container witness writes through the worker's store
 struct StoreLedger<'a> {
-    store: &'a Store,
+    store: &'a Arc<Mutex<Store>>,
     task: TaskId,
 }
 
 impl ContainerLedger for StoreLedger<'_> {
     fn saved_container(&self) -> Result<Option<ContainerId>, AppError> {
-        Ok(self
-            .store
+        Ok(lock_store(self.store)
             .task_container(self.task)?
             .and_then(|record| record.container_id))
     }
 
     fn save_container(&self, id: &ContainerId) -> Result<(), AppError> {
-        self.store.save_task_container_id(self.task, id)
+        lock_store(self.store).save_task_container_id(self.task, id)
     }
 
     fn record_started(&self) -> Result<(), AppError> {
-        self.store.record_task_container_started(self.task)?;
-        self.store.confirm_job_run_started(self.task)
+        let store = lock_store(self.store);
+        store.record_task_container_started(self.task)?;
+        store.confirm_job_run_started(self.task)
     }
 
     fn record_observed(&self) -> Result<(), AppError> {
-        self.store.reset_task_container_adoptions(self.task)
+        lock_store(self.store).reset_task_container_adoptions(self.task)
     }
 }
 
@@ -140,14 +145,15 @@ impl ContainerLedger for StoreLedger<'_> {
 /// SIGTERM with a saved cancellation marker cancels the task. SIGTERM without
 /// one only stops this worker; the container keeps running for a later worker
 struct WorkerInterrupts<'a> {
-    store: &'a Store,
+    store: &'a Arc<Mutex<Store>>,
     task: TaskId,
     sigterm: &'a mut SignalStream,
     poll: time::Interval,
+    in_flight: Option<tokio::task::JoinHandle<Result<bool, AppError>>>,
 }
 
 impl<'a> WorkerInterrupts<'a> {
-    fn new(store: &'a Store, task: TaskId, sigterm: &'a mut SignalStream) -> Self {
+    fn new(store: &'a Arc<Mutex<Store>>, task: TaskId, sigterm: &'a mut SignalStream) -> Self {
         let mut poll = time::interval(CANCELLATION_POLL);
         poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         Self {
@@ -155,13 +161,14 @@ impl<'a> WorkerInterrupts<'a> {
             task,
             sigterm,
             poll,
+            in_flight: None,
         }
     }
 }
 
 impl Interrupts for WorkerInterrupts<'_> {
     fn cancel_requested(&mut self) -> bool {
-        match self.store.require_task(self.task) {
+        match lock_store(self.store).require_task(self.task) {
             Ok(row) => row.cancel_requested_at.is_some(),
             Err(error) => {
                 warn!(task = %self.task, "read cancellation state: {error}");
@@ -174,15 +181,28 @@ impl Interrupts for WorkerInterrupts<'_> {
         loop {
             tokio::select! {
                 _ = self.sigterm.recv() => {
-                    return if self.cancel_requested() {
+                    let cancelled = match is_cancel_requested(self.store, self.task).await {
+                        Ok(requested) => requested,
+                        Err(error) => {
+                            warn!(task = %self.task, "read cancellation state: {error}");
+                            false
+                        }
+                    };
+                    return if cancelled {
                         Interrupt::Cancel
                     } else {
                         Interrupt::Detach
                     };
                 }
+                checked = next_handle(&mut self.in_flight) => match checked {
+                    Ok(Ok(true)) => return Interrupt::Cancel,
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => warn!(task = %self.task, "read cancellation state: {error}"),
+                    Err(error) => warn!(task = %self.task, "cancellation check task: {error}"),
+                },
                 _ = self.poll.tick() => {
-                    if self.cancel_requested() {
-                        return Interrupt::Cancel;
+                    if self.in_flight.is_none() {
+                        self.in_flight = Some(spawn_cancel_check(self.store, self.task));
                     }
                 }
             }

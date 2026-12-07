@@ -17,12 +17,40 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nix::unistd::Pid;
 use tracing::warn;
 
-use super::{ProcessIdentity, Read, os};
+use super::{ProcessIdentity, ProcessInfo, Read, os};
+
+/// Process inspection needed by [`DescendantTracker`], injectable for unit tests
+trait DescendantSource {
+    fn direct_children(&mut self, pid: Pid) -> io::Result<Option<Vec<Pid>>>;
+    fn list_pids(&mut self) -> io::Result<Vec<Pid>>;
+    fn process_info(&mut self, pid: Pid) -> Read<ProcessInfo>;
+    fn executable_path(&mut self, pid: Pid) -> Option<PathBuf>;
+}
+
+struct OsDescendantSource;
+
+impl DescendantSource for OsDescendantSource {
+    fn direct_children(&mut self, pid: Pid) -> io::Result<Option<Vec<Pid>>> {
+        os::direct_children(pid)
+    }
+
+    fn list_pids(&mut self) -> io::Result<Vec<Pid>> {
+        os::list_pids()
+    }
+
+    fn process_info(&mut self, pid: Pid) -> Read<ProcessInfo> {
+        os::process_info(pid)
+    }
+
+    fn executable_path(&mut self, pid: Pid) -> Option<PathBuf> {
+        os::executable_path(pid)
+    }
+}
 
 /// Running processes that descended from one workload child
 #[derive(Debug)]
@@ -66,10 +94,11 @@ impl DescendantTracker {
     /// have become a homebased process since
     #[must_use]
     pub fn into_adopted(self) -> BTreeSet<ProcessIdentity> {
+        let mut source = OsDescendantSource;
         self.recorded
             .iter()
             .copied()
-            .filter(|identity| !self.is_boundary(identity.pid))
+            .filter(|identity| !self.is_boundary_with(identity.pid, &mut source))
             .collect()
     }
 
@@ -83,9 +112,84 @@ impl DescendantTracker {
     }
 
     fn try_observe(&mut self) -> io::Result<()> {
+        let mut source = OsDescendantSource;
+        self.try_observe_with(&mut source)
+    }
+
+    fn try_observe_with(&mut self, source: &mut impl DescendantSource) -> io::Result<()> {
+        if self.try_observe_tree_with(source)? {
+            return Ok(());
+        }
+        self.try_observe_full_with(source)
+    }
+
+    /// Walk only `root` and `recorded` via direct-child listings, avoiding a
+    /// host-wide process table scan
+    fn try_observe_tree_with(&mut self, source: &mut impl DescendantSource) -> io::Result<bool> {
+        let mut next_recorded = BTreeSet::new();
+        for &identity in &self.recorded {
+            if matches!(source.process_info(identity.pid), Read::Found(info) if info.start == identity.start)
+            {
+                next_recorded.insert(identity);
+            }
+        }
+        let root_alive = matches!(
+            source.process_info(self.root.pid),
+            Read::Found(info) if info.start == self.root.start
+        );
+
+        // expanding recorded processes too catches what an orphaned descendant starts
+        let mut parents: Vec<ProcessIdentity> = next_recorded.iter().copied().collect();
+        if root_alive {
+            parents.push(self.root);
+        }
+        let mut expanded: BTreeSet<Pid> = parents.iter().map(|parent| parent.pid).collect();
+
+        while let Some(parent) = parents.pop() {
+            let Some(children) = source.direct_children(parent.pid)? else {
+                return Ok(false);
+            };
+            // skip children if the parent PID was reused by a different process;
+            // an exited parent (`Gone`/`Exited`) still keeps children just observed
+            if matches!(source.process_info(parent.pid), Read::Found(info) if info.start != parent.start)
+            {
+                continue;
+            }
+            for child_pid in children {
+                if child_pid == self.root.pid {
+                    continue;
+                }
+                let Read::Found(info) = source.process_info(child_pid) else {
+                    continue;
+                };
+                let child = ProcessIdentity {
+                    pid: child_pid,
+                    start: info.start,
+                };
+                // a child cannot start before its parent, so an older process
+                // under a reused parent PID was read from a different tree
+                if child.start < parent.start
+                    || next_recorded.contains(&child)
+                    || self.is_boundary_with(child.pid, source)
+                {
+                    continue;
+                }
+                next_recorded.insert(child);
+                if expanded.insert(child.pid) {
+                    parents.push(child);
+                }
+            }
+        }
+        self.recorded = next_recorded;
+        Ok(true)
+    }
+
+    /// Fallback host-wide process table scan when the kernel lacks direct-child
+    /// listing
+    fn try_observe_full_with(&mut self, source: &mut impl DescendantSource) -> io::Result<()> {
         let mut live = BTreeMap::new();
-        for pid in os::list_pids()? {
-            if let Read::Found(info) = os::process_info(pid) {
+        for pid in source.list_pids()? {
+            if let Read::Found(info) = source.process_info(pid) {
                 live.insert(pid, info);
             }
         }
@@ -120,7 +224,7 @@ impl DescendantTracker {
                 // under a reused parent PID was read from a different tree
                 if child.start < parent.start
                     || self.recorded.contains(&child)
-                    || self.is_boundary(child.pid)
+                    || self.is_boundary_with(child.pid, source)
                 {
                     continue;
                 }
@@ -131,11 +235,12 @@ impl DescendantTracker {
         Ok(())
     }
 
-    fn is_boundary(&self, pid: Pid) -> bool {
+    fn is_boundary_with(&self, pid: Pid, source: &mut impl DescendantSource) -> bool {
         let Some(boundary) = &self.boundary else {
             return true;
         };
-        os::executable_path(pid)
+        source
+            .executable_path(pid)
             .as_deref()
             .and_then(executable_name)
             .is_none_or(|name| name == *boundary)
@@ -148,4 +253,98 @@ fn executable_name(path: &Path) -> Option<OsString> {
     let name = path.file_name()?.as_bytes();
     let name = name.strip_suffix(b" (deleted)").unwrap_or(name);
     Some(OsStr::from_bytes(name).to_os_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io;
+    use std::path::PathBuf;
+
+    use nix::unistd::Pid;
+
+    use super::{DescendantSource, DescendantTracker};
+    use crate::cleanup::{ProcessIdentity, ProcessInfo, ProcessName, ProcessStartTime, Read};
+
+    struct FakeTree {
+        procs: BTreeMap<Pid, (ProcessInfo, PathBuf)>,
+        children: BTreeMap<Pid, Vec<Pid>>,
+        list_calls: usize,
+        inspected: BTreeSet<Pid>,
+    }
+
+    impl FakeTree {
+        fn new() -> Self {
+            Self {
+                procs: BTreeMap::new(),
+                children: BTreeMap::new(),
+                list_calls: 0,
+                inspected: BTreeSet::new(),
+            }
+        }
+
+        fn add(&mut self, pid: i32, ppid: i32, start: u64, exe: &str) -> ProcessIdentity {
+            let pid = Pid::from_raw(pid);
+            let ppid = Pid::from_raw(ppid);
+            let info = ProcessInfo {
+                start: ProcessStartTime::from_raw(start),
+                ppid,
+                pgid: pid,
+                uid: 1000,
+                name: ProcessName::new(b"proc"),
+            };
+            self.procs.insert(pid, (info, PathBuf::from(exe)));
+            self.children.entry(ppid).or_default().push(pid);
+            ProcessIdentity {
+                pid,
+                start: info.start,
+            }
+        }
+    }
+
+    impl DescendantSource for FakeTree {
+        fn direct_children(&mut self, pid: Pid) -> io::Result<Option<Vec<Pid>>> {
+            Ok(Some(self.children.get(&pid).cloned().unwrap_or_default()))
+        }
+
+        fn list_pids(&mut self) -> io::Result<Vec<Pid>> {
+            self.list_calls += 1;
+            Ok(self.procs.keys().copied().collect())
+        }
+
+        fn process_info(&mut self, pid: Pid) -> Read<ProcessInfo> {
+            self.inspected.insert(pid);
+            match self.procs.get(&pid) {
+                Some((info, _)) => Read::Found(*info),
+                None => Read::Gone,
+            }
+        }
+
+        fn executable_path(&mut self, pid: Pid) -> Option<PathBuf> {
+            self.procs.get(&pid).map(|(_, path)| path.clone())
+        }
+    }
+
+    #[test]
+    fn tree_walk_tracks_nested_descendants_without_listing_or_inspecting_unrelated_pids() {
+        let mut tree = FakeTree::new();
+        let root = tree.add(100, 1, 10, "/usr/bin/agent");
+        let child = tree.add(101, 100, 11, "/usr/bin/node");
+        let grandchild = tree.add(102, 101, 12, "/usr/bin/mcp");
+        let boundary = tree.add(103, 100, 13, "/usr/local/bin/homebased");
+        let under_boundary = tree.add(104, 103, 14, "/usr/bin/worker");
+        let unrelated = tree.add(999, 1, 5, "/usr/bin/other");
+
+        let mut tracker = DescendantTracker::with_boundary(root, Some("homebased".into()));
+        tracker.try_observe_with(&mut tree).unwrap();
+
+        assert_eq!(tree.list_calls, 0, "must not scan the full process table");
+        assert!(!tree.inspected.contains(&unrelated.pid));
+        assert!(!tree.inspected.contains(&under_boundary.pid));
+        assert!(tracker.recorded().contains(&child));
+        assert!(tracker.recorded().contains(&grandchild));
+        assert!(!tracker.recorded().contains(&boundary));
+        assert!(!tracker.recorded().contains(&under_boundary));
+        assert!(!tracker.recorded().contains(&unrelated));
+    }
 }
