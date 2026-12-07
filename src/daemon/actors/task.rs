@@ -787,19 +787,37 @@ async fn apply_after_lock(actor: &TaskActor, id: TaskId) -> Result<AfterLock, Ap
         None
     };
     match read_exit_json_for_recovery(&paths.exit_json)? {
-        ExitJsonState::Present(exit) => match validate_exit_json_for_row(&row, &exit) {
-            Ok(()) => {
-                apply_exit(actor, row, &exit.reason, exit.evidence()).await?;
+        ExitJsonState::Present(exit) => {
+            let mut validation = validate_exit_json_for_row(&row, &exit);
+            if validation.is_ok()
+                && let ContainerExitEvidence::Confirmed { container_id, .. } =
+                    &exit.container_exit_evidence
+            {
+                let saved_id = call(&actor.store, |reply| StoreMsg::TaskContainer { id, reply })
+                    .await?
+                    .and_then(|record| record.container_id);
+                if let Some(saved_id) = saved_id
+                    && saved_id != *container_id
+                {
+                    validation = Err(format!(
+                        "confirmed container evidence {container_id} does not match saved container {saved_id}"
+                    ));
+                }
             }
-            Err(reason) => {
-                tracing::warn!(
-                    %id,
-                    path = %paths.exit_json.display(),
-                    "inconsistent exit.json, falling back to recovery: {reason}"
-                );
-                return settle_corrupt_exit_json(actor, row, held_lock).await;
+            match validation {
+                Ok(()) => {
+                    apply_exit(actor, row, &exit.reason, exit.evidence()).await?;
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        %id,
+                        path = %paths.exit_json.display(),
+                        "inconsistent exit.json, falling back to recovery: {reason}"
+                    );
+                    return settle_corrupt_exit_json(actor, row, held_lock).await;
+                }
             }
-        },
+        }
         ExitJsonState::Missing
             if matches!(row.workload, Workload::Container(_))
                 && matches!(row.state, TaskState::Running { .. }) =>
@@ -836,15 +854,19 @@ async fn settle_corrupt_exit_json(
             return Ok(AfterLock::Settled);
         }
         // no valid observed exit record exists; remove the corrupt exit.json and
-        // adopt the container so a still-running container is not stranded in Docker
+        // adopt the container so a still-running container is not stranded in Docker.
+        // If removal fails (e.g. read-only dir), fall back to Lost instead of looping.
         if let Err(err) = std::fs::remove_file(&paths.exit_json)
             && err.kind() != io::ErrorKind::NotFound
         {
             tracing::warn!(
                 id = %row.id,
                 path = %paths.exit_json.display(),
-                "remove corrupt exit.json before adoption: {err}"
+                "cannot remove corrupt exit.json, marking task lost: {err}"
             );
+            apply_lost(actor, row).await?;
+            drop(held_lock);
+            return Ok(AfterLock::Settled);
         }
         return adopt_container(actor, row, held_lock).await;
     }

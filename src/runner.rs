@@ -230,12 +230,19 @@ fn worker_executable_path(pid: Pid) -> Option<std::path::PathBuf> {
 #[cfg(target_os = "linux")]
 fn process_argv(pid: Pid) -> Option<Vec<Vec<u8>>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    parse_linux_cmdline(&raw)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_cmdline(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
     if raw.is_empty() {
         return None;
     }
+    // preserve interior empty arguments so an empty argv[1] cannot shift argv[2] into argv[1]
+    let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
     Some(
-        raw.split(|byte| *byte == 0)
-            .filter(|arg| !arg.is_empty())
+        trimmed
+            .split(|byte| *byte == 0)
             .map(<[u8]>::to_vec)
             .collect(),
     )
@@ -2311,5 +2318,9 @@ mod tests {
             b"service-run",
             "abc"
         ));
+        // interior empty argv[1] must be preserved so argv[2] cannot shift into argv[1]
+        let parsed =
+            super::parse_linux_cmdline(b"/usr/bin/homebased\0\0task-run\0--id\0abc\0").unwrap();
+        assert!(!super::argv_matches_worker(&parsed, b"task-run", "abc"));
     }
 }

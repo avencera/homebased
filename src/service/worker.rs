@@ -470,11 +470,10 @@ where
             return true;
         }
         let now = Instant::now();
-        if attempt + 1 >= max_attempts || now >= deadline {
+        if attempt + 1 >= max_attempts || deadline.saturating_duration_since(now) <= delay {
             break;
         }
-        let sleep_for = delay.min(deadline.saturating_duration_since(now));
-        time::sleep(sleep_for).await;
+        time::sleep(delay).await;
         delay = delay.saturating_mul(2);
     }
     false
