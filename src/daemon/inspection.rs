@@ -308,6 +308,7 @@ pub(super) async fn log(
     state: &AppState,
     id: TaskId,
     mode: LogReadMode,
+    machine_hint: Option<MachineId>,
 ) -> Result<Value, AppError> {
     if call(&state.store, |reply| StoreMsg::GetTask { id, reply })
         .await?
@@ -320,14 +321,34 @@ pub(super) async fn log(
         annotate(&mut value, origin, machine, machine, "available");
         return Ok(value);
     }
+    // when paging a remote log, reuse the already-resolved executor directly
+    // instead of repeating a Fleet-wide task lookup on every chunk
+    if let Some(machine) = machine_hint
+        && machine != state.machine.identity.machine
+        && let Some(fleet) = state.fleet.handle()
+        && let Ok(destination) = fleet.connect(machine).await
+    {
+        let mut value = remote_log_read(&destination, machine, id, mode)
+            .await
+            .map_err(|error| preserve_remote_log_error(error, id, machine))?;
+        let origin = local_origin_machine(state, id).await?.unwrap_or(machine);
+        annotate(&mut value, origin, machine, machine, "available");
+        return Ok(value);
+    }
     let records = lookup(state, id).await?;
     if let Some((machine, _)) = records.executions.first_key_value() {
-        let mut path = format!("/v1/cluster/tasks/{id}/log");
-        if let Some(query) = mode.query_fragment() {
-            path.push('?');
-            path.push_str(&query);
-        }
-        let mut value = remote_read_with_limit(state, &records, *machine, &path, id, LOG_MAX_BODY)
+        let fleet = state.fleet.handle().ok_or(AppError::TaskUnavailable {
+            task: id,
+            machine: *machine,
+        })?;
+        let hints = records
+            .addresses
+            .get(machine)
+            .map_or(&[][..], std::slice::from_ref);
+        let destination = connect_or_hints(fleet, *machine, hints)
+            .await
+            .map_err(|error| preserve_remote_log_error(error, id, *machine))?;
+        let mut value = remote_log_read(&destination, *machine, id, mode)
             .await
             .map_err(|error| preserve_remote_log_error(error, id, *machine))?;
         annotate(
@@ -340,6 +361,49 @@ pub(super) async fn log(
         return Ok(value);
     }
     execution_missing(id, &records)
+}
+
+async fn local_origin_machine(state: &AppState, id: TaskId) -> Result<Option<MachineId>, AppError> {
+    Ok(
+        call(&state.store, |reply| StoreMsg::OriginRoute { id, reply })
+            .await?
+            .map(|route| route.origin_machine),
+    )
+}
+
+async fn remote_log_read(
+    destination: &VerifiedDestination,
+    machine: MachineId,
+    id: TaskId,
+    mode: LogReadMode,
+) -> Result<Value, AppError> {
+    let mut path = format!("/v1/cluster/tasks/{id}/log");
+    if let Some(query) = mode.query_fragment() {
+        path.push('?');
+        path.push_str(&query);
+    }
+    match remote_get_destination(destination, machine, &path, id, LOG_MAX_BODY).await {
+        Ok(value) => Ok(value),
+        Err(RemoteReadError::UnsupportedLogPaging) => match mode {
+            LogReadMode::Chunk { offset: 0, .. } => {
+                // older executors reject `offset`/`limit` on ClusterLogQuery; fall back
+                // to the compatible unpaged route during a rolling upgrade
+                let fallback = format!("/v1/cluster/tasks/{id}/log");
+                remote_get_destination(destination, machine, &fallback, id, LOG_MAX_BODY)
+                    .await
+                    .map_err(RemoteReadError::into_app_error)
+            }
+            LogReadMode::Chunk { .. } => Err(AppError::Usage {
+                message: format!(
+                    "remote machine {machine} is on an older homebased release that does not support paged log offsets; update that machine or use --tail"
+                ),
+            }),
+            LogReadMode::BoundedFull | LogReadMode::Tail(_) => {
+                Err(AppError::TaskUnavailable { task: id, machine })
+            }
+        },
+        Err(error) => Err(error.into_app_error()),
+    }
 }
 
 /// Preserve real peer or payload-limit failures instead of misreporting them as `TaskUnavailable`
@@ -856,23 +920,29 @@ async fn origin_address_hints(
         })
 }
 
+enum RemoteReadError {
+    /// Older peer rejected `offset`/`limit` query parameters on `/v1/cluster/tasks/{id}/log`
+    UnsupportedLogPaging,
+    App(AppError),
+}
+
+impl RemoteReadError {
+    fn into_app_error(self) -> AppError {
+        match self {
+            Self::UnsupportedLogPaging => AppError::Usage {
+                message: "remote peer does not support paged log query parameters".into(),
+            },
+            Self::App(error) => error,
+        }
+    }
+}
+
 async fn remote_read(
     state: &AppState,
     records: &Records,
     machine: MachineId,
     path: &str,
     id: TaskId,
-) -> Result<Value, AppError> {
-    remote_read_with_limit(state, records, machine, path, id, DEFAULT_MAX_BODY).await
-}
-
-async fn remote_read_with_limit(
-    state: &AppState,
-    records: &Records,
-    machine: MachineId,
-    path: &str,
-    id: TaskId,
-    max_body: usize,
 ) -> Result<Value, AppError> {
     let fleet = state
         .fleet
@@ -883,27 +953,63 @@ async fn remote_read_with_limit(
         .get(&machine)
         .map_or(&[][..], std::slice::from_ref);
     let destination = connect_or_hints(fleet, machine, hints).await?;
+    remote_get_destination(&destination, machine, path, id, DEFAULT_MAX_BODY)
+        .await
+        .map_err(RemoteReadError::into_app_error)
+}
+
+async fn remote_get_destination(
+    destination: &VerifiedDestination,
+    machine: MachineId,
+    path: &str,
+    id: TaskId,
+    max_body: usize,
+) -> Result<Value, RemoteReadError> {
     let separator = if path.contains('?') { '&' } else { '?' };
     let path = format!("{path}{separator}api_version={API_VERSION}&destination_machine={machine}");
     let response = ClusterClient::default()
         .with_max_body(max_body)
         .get(&destination.address, &path)
         .await
-        .map_err(|err| map_remote_transport_error(machine, err))?;
+        .map_err(|err| RemoteReadError::App(map_remote_transport_error(machine, err)))?;
     if response.status != StatusCode::OK {
-        return Err(map_remote_status_error(
+        if is_unsupported_log_paging_rejection(response.status, &response.body) {
+            return Err(RemoteReadError::UnsupportedLogPaging);
+        }
+        return Err(RemoteReadError::App(map_remote_status_error(
             response.status,
             &response.body,
             id,
             machine,
-        ));
+        )));
     }
-    let value: Value = serde_json::from_slice(&response.body)?;
+    let value: Value = serde_json::from_slice(&response.body)
+        .map_err(|err| RemoteReadError::App(AppError::from(err)))?;
     if value.get("id") != Some(&json!(id)) || value.get("api_version") != Some(&json!(API_VERSION))
     {
-        return Err(AppError::TaskUnavailable { task: id, machine });
+        return Err(RemoteReadError::App(AppError::TaskUnavailable {
+            task: id,
+            machine,
+        }));
     }
     Ok(value)
+}
+
+/// Detect an older peer's Axum `Query` rejection of unknown `offset`/`limit` fields
+fn is_unsupported_log_paging_rejection(status: StatusCode, body: &[u8]) -> bool {
+    if status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    // structured Homebased JSON errors come from a handler that parsed the query
+    if serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("error").cloned())
+        .is_some()
+    {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body);
+    text.contains("unknown field `offset`") || text.contains("unknown field `limit`")
 }
 
 fn map_remote_transport_error(machine: MachineId, err: TransportError) -> AppError {
@@ -926,12 +1032,23 @@ fn map_remote_status_error(
     task: TaskId,
     machine: MachineId,
 ) -> AppError {
+    if status == StatusCode::NOT_FOUND {
+        return AppError::TaskUnavailable { task, machine };
+    }
+    let has_structured_error = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("error").cloned())
+        .is_some();
+    if !has_structured_error {
+        return AppError::TaskUnavailable { task, machine };
+    }
     let error = crate::client::map_error(status, body);
     match error {
         AppError::OutputPruned { .. }
         | AppError::Usage { .. }
         | AppError::Permission { .. }
-        | AppError::MachineIdentityMismatch { .. } => error,
+        | AppError::MachineIdentityMismatch { .. }
+        | AppError::Internal { .. } => error,
         _ => AppError::TaskUnavailable { task, machine },
     }
 }
@@ -1327,5 +1444,33 @@ mod tests {
             matches!(refused, AppError::TaskUnavailable { task: t, machine: m } if t == task && m == machine),
             "{refused:?}"
         );
+
+        // structured executor disk/internal errors are preserved rather than turned into task_unavailable
+        let disk_body = serde_json::to_vec(
+            &AppError::Internal {
+                message: "disk I/O error reading output.log".into(),
+            }
+            .to_json(),
+        )
+        .unwrap();
+        let disk_err = preserve_remote_log_error(
+            map_remote_status_error(StatusCode::INTERNAL_SERVER_ERROR, &disk_body, task, machine),
+            task,
+            machine,
+        );
+        assert!(
+            matches!(disk_err, AppError::Internal { ref message } if message.contains("disk I/O error")),
+            "{disk_err:?}"
+        );
+
+        // old peer query rejections for offset/limit are classified distinctly for rolling-upgrade fallback
+        assert!(super::is_unsupported_log_paging_rejection(
+            StatusCode::BAD_REQUEST,
+            b"Failed to deserialize query string: unknown field `offset`, expected `api_version` or `destination_machine` or `tail`"
+        ));
+        assert!(!super::is_unsupported_log_paging_rejection(
+            StatusCode::BAD_REQUEST,
+            &usage_body
+        ));
     }
 }

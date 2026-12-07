@@ -1,8 +1,9 @@
 //! Daemon-to-daemon identity and event routes under `/v1/cluster/*`
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
-use axum::middleware;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use crate::daemon::AppState;
 use crate::daemon::actors::{StoreMsg, SupervisorMsg, call};
 use crate::daemon::api::views::TaskDetail;
 use crate::daemon::api::{LogPage, LogReadMode};
-use crate::daemon::web::{ClusterCaller, PoolMemberCaller};
+use crate::daemon::web::{Caller, ClusterCaller, PoolMemberCaller};
 use crate::domain::{API_VERSION, ProcessStatus, TaskEnv, TaskId, TaskIdentity};
 use crate::error::AppError;
 use crate::events::{EventAcceptance, TaskEvent};
@@ -326,6 +327,8 @@ pub struct ExecutionsBody {
 
 /// Cluster routes for an enabled fleet
 pub fn routes(fleet: FleetHandle) -> Router<AppState> {
+    let thread_api_routes = super::thread_api::cluster_routes()
+        .route_layer(middleware::from_fn(guard_thread_cluster_routes));
     let read_routes = Router::new()
         .route(MACHINE_PROBE_PATH, get(move || machine(fleet.clone())))
         .route("/v1/cluster/tasks", get(tasks))
@@ -337,7 +340,7 @@ pub fn routes(fleet: FleetHandle) -> Router<AppState> {
         .route("/v1/cluster/executions/{id}", get(executor_identity))
         .merge(super::fleet_tasks::cluster_routes())
         .merge(super::thread_titles::cluster_routes())
-        .merge(super::thread_api::cluster_routes());
+        .merge(thread_api_routes);
     let write_routes = Router::new()
         .route("/v1/cluster/executions", post(submit_execution))
         .route("/v1/cluster/executions/preview", post(preview_execution))
@@ -352,6 +355,25 @@ pub fn routes(fleet: FleetHandle) -> Router<AppState> {
         .merge(super::thread_detach::cluster_routes())
         .route_layer(middleware::from_fn(super::web::cluster_write_guard));
     read_routes.merge(write_routes)
+}
+
+/// Enforce [`ClusterCaller`] and [`super::web::cluster_write_guard`] on the
+/// mutating thread compaction route while leaving read-only thread lookups open
+async fn guard_thread_cluster_routes(request: Request, next: Next) -> Response {
+    if request.uri().path() != "/v1/cluster/threads/compact" {
+        return next.run(request).await;
+    }
+    let caller_allowed = matches!(
+        request.extensions().get::<Caller>(),
+        Some(Caller::LocalSocket | Caller::Browser | Caller::FleetPeer(_))
+    );
+    if !caller_allowed {
+        return AppError::Permission {
+            message: "pool members cannot call general cluster routes".into(),
+        }
+        .into_response();
+    }
+    super::web::cluster_write_guard(request, next).await
 }
 
 async fn receive_message(

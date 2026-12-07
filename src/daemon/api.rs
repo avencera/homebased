@@ -714,9 +714,12 @@ impl LogReadMode {
         }
         if offset.is_some() || limit.is_some() {
             let limit = match limit {
-                Some(0) => {
+                Some(limit) if limit < crate::home::MIN_LOG_CHUNK_BYTES => {
                     return Err(AppError::Usage {
-                        message: "log `limit` must be at least 1 byte".into(),
+                        message: format!(
+                            "log `limit` must be at least {} bytes",
+                            crate::home::MIN_LOG_CHUNK_BYTES
+                        ),
                     });
                 }
                 Some(limit) => limit.min(crate::home::MAX_LOG_CHUNK_BYTES),
@@ -766,6 +769,9 @@ struct LogQuery {
     offset: Option<u64>,
     #[serde(default)]
     limit: Option<usize>,
+    /// Optional resolved execution machine UUID to avoid repeating Fleet-wide discovery on paged reads
+    #[serde(default)]
+    machine: Option<crate::machine::MachineId>,
 }
 
 async fn log(
@@ -774,7 +780,7 @@ async fn log(
     Query(query): Query<LogQuery>,
 ) -> Result<Json<Value>, AppError> {
     let mode = LogReadMode::from_query(query.tail, query.offset, query.limit)?;
-    crate::daemon::inspection::log(&state, id, mode)
+    crate::daemon::inspection::log(&state, id, mode, query.machine)
         .await
         .map(Json)
 }
@@ -1425,6 +1431,18 @@ mod tests {
 
         let missing = local_log_page(&state, TaskId::new(), LogReadMode::BoundedFull).await;
         assert!(matches!(missing, Err(AppError::TaskNotFound { .. })));
+
+        for too_small in 0..crate::home::MIN_LOG_CHUNK_BYTES {
+            let err = LogReadMode::from_query(None, Some(0), Some(too_small)).unwrap_err();
+            assert_eq!(err.code(), "usage", "{too_small}: {err}");
+        }
+        assert_eq!(
+            LogReadMode::from_query(None, Some(0), Some(crate::home::MIN_LOG_CHUNK_BYTES)).unwrap(),
+            LogReadMode::Chunk {
+                offset: 0,
+                limit: crate::home::MIN_LOG_CHUNK_BYTES,
+            }
+        );
 
         supervisor.stop(None);
         sup_handle.await.unwrap();

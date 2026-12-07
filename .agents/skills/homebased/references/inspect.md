@@ -44,10 +44,12 @@ Fleet-aware `task show` checks known Fleet machines in parallel when not local a
 
 ```bash
 homebased task log <id> --tail 100
-homebased --json task log <id>       # {"id", "log", "truncated"}
+homebased task log <id>                                # streams full log in bounded chunks
+homebased --json task log <id>                         # first bounded chunk: {"id", "log", "truncated", "offset", "next_offset", "total_bytes", "has_more"}
+homebased --json task log <id> --offset <n> --limit <m>
 ```
 
-Fetches `output.log` from the execution machine (over Fleet if remote). `--tail` caps at 5000 lines and 1 MiB (`truncated: true` if anything was dropped). Returns `task_unavailable` if executor is offline or log missing, `task_not_started` for unstarted/held tasks, and `output_pruned` if pruned by retention.
+Fetches `output.log` from the execution machine (over Fleet if remote). `--tail` caps at 5000 lines and 1 MiB (`truncated: true` if anything was dropped). Omitting `--tail` streams the full log in 128 KiB chunks in plain-text mode; `--json` returns one bounded page (4 B to 128 KiB, page forward with `--offset <next_offset>` while `has_more` is true). Direct HTTP reads to `/v1/tasks/{id}/log` without `tail`, `offset`, or `limit` cap at 1 MiB. Returns `task_unavailable` if executor is offline or log missing, `task_not_started` for unstarted/held tasks, and `output_pruned` if pruned by retention.
 
 Retention prunes finished task/job/message dirs older than `max_age` (default 14d; CI clones 7d) once events settle and nothing references them, keeping each thread's newest few (3 tasks, 1 job). Ended service runs older than 14d lose their row and `services/<id>` log too (`service_not_found` afterward), keeping 3 per owner thread and each standing service's newest 32 runs. Append-only logs (`compactions.jsonl`, `callback-fallback.log`) rotate to a single `.1` backup at 10 MiB. Terminal, settled, unreferenced SQLite history rows older than `retention.history_max_age` (default 90d; `"off"` disables) are pruned in bounded batches across tasks, jobs, routes, receipts, messages, watches, and lineage, and each pass runs bounded incremental vacuum, passive WAL checkpoint, and `PRAGMA optimize` (`homebased gc --vacuum` also upgrades legacy DBs to `auto_vacuum = INCREMENTAL`). Size caps (`max_size_gib`, off by default) can prune disk dirs sooner, never before `retention.min_age` (min 3d). Copy needed files out of `evidence` promptly. `homebased gc --dry-run` previews pruning; `homebased gc [--vacuum]` prunes now.
 

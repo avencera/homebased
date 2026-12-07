@@ -222,6 +222,10 @@ impl Home {
 /// memory or into a JSON body.
 pub const MAX_TAIL_LINES: usize = 5000;
 
+/// Minimum byte limit for a paged log chunk so every chunk can hold at least
+/// one complete 4-byte UTF-8 scalar without splitting characters
+pub const MIN_LOG_CHUNK_BYTES: usize = 4;
+
 /// Maximum bytes read per cursor-paged log chunk, keeping daemon and CLI memory
 /// O(chunk_size) and ensuring every JSON-escaped chunk fits comfortably within
 /// cluster HTTP body limits.
@@ -420,7 +424,11 @@ fn read_output_chunk_file(
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let limit = max_bytes.min(MAX_LOG_CHUNK_BYTES);
+    let limit = if max_bytes == 0 {
+        0
+    } else {
+        max_bytes.clamp(MIN_LOG_CHUNK_BYTES, MAX_LOG_CHUNK_BYTES)
+    };
     Ok(Some(read_chunk_unclamped(&mut file, offset, limit)?))
 }
 
@@ -632,6 +640,26 @@ mod tests {
         }
         assert!(pages >= 3, "expected multiple pages, got {pages}");
         assert_eq!(reassembled, content);
+        // reassembling at the minimum 4-byte chunk limit must also preserve 4-byte scalars
+        let emoji_stream = "🦀a🦀🦀b\n";
+        std::fs::write(&paths.output, emoji_stream).unwrap();
+        let mut reassembled_min = String::new();
+        let mut offset = 0_u64;
+        loop {
+            let chunk = paths
+                .read_output_chunk(offset, super::MIN_LOG_CHUNK_BYTES)
+                .unwrap()
+                .unwrap();
+            assert!(!chunk.text.contains('\u{FFFD}'), "{chunk:?}");
+            reassembled_min.push_str(&chunk.text);
+            if !chunk.has_more {
+                assert_eq!(chunk.next_offset, emoji_stream.len() as u64);
+                break;
+            }
+            assert!(chunk.next_offset > offset, "{chunk:?}");
+            offset = chunk.next_offset;
+        }
+        assert_eq!(reassembled_min, emoji_stream);
     }
 
     #[test]

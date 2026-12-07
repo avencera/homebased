@@ -439,4 +439,37 @@ async fn large_remote_task_log_streams_and_pages_beyond_default_body_limit() {
     assert_eq!(page1["offset"], next, "{page1}");
     assert_eq!(page1["log"].as_str().unwrap().len(), 4096);
     assert_eq!(page1["has_more"], true, "{page1}");
+
+    // explicit plain-text pages emit exact bytes with no synthetic newline appended
+    let slice_a = viewer
+        .cmd()
+        .args([
+            "task",
+            "log",
+            &task.to_string(),
+            "--offset",
+            "0",
+            "--limit",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    let slice_b = viewer
+        .cmd()
+        .args([
+            "task",
+            "log",
+            &task.to_string(),
+            "--offset",
+            "5",
+            "--limit",
+            "8",
+        ])
+        .output()
+        .unwrap();
+    assert!(slice_a.status.success());
+    assert!(slice_b.status.success());
+    let mut joined = slice_a.stdout;
+    joined.extend_from_slice(&slice_b.stdout);
+    assert_eq!(String::from_utf8(joined).unwrap(), "START-MARKER\n");
 }

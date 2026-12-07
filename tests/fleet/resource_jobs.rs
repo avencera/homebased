@@ -545,6 +545,7 @@ async fn cluster_write_routes_reject_browser_origins_and_text_plain_over_tcp() {
         "/v1/cluster/queue",
         "/v1/cluster/job-events",
         "/v1/cluster/executions",
+        "/v1/cluster/threads/compact",
     ] {
         // CORS text/plain simple POST must be rejected
         let text_plain = send(path, "Content-Type: text/plain\r\n", "{}");

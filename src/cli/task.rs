@@ -1155,7 +1155,7 @@ async fn log_cmd(
         let value = client
             .get(&format!("/v1/tasks/{id}/log?tail={tail}"))
             .await?;
-        return print_single_log_page(ctx, value);
+        return print_single_log_page(ctx, value, true);
     }
     if offset.is_some() || limit.is_some() {
         let mut query = format!("/v1/tasks/{id}/log?offset={}", offset.unwrap_or(0));
@@ -1163,7 +1163,15 @@ async fn log_cmd(
             query.push_str(&format!("&limit={limit}"));
         }
         let value = client.get(&query).await?;
-        return print_single_log_page(ctx, value);
+        // an older local daemon or remote executor ignores/falls back past `offset`/`limit`
+        // and omits `offset` from its response
+        if value.get("offset").is_none() {
+            return Err(AppError::Usage {
+                message: "daemon or execution machine is on an older release that does not support --offset/--limit; update and restart the daemon, or use --tail".into(),
+            });
+        }
+        // preserve exact byte slices when callers concatenate explicit pages
+        return print_single_log_page(ctx, value, false);
     }
     if ctx.output == super::OutputMode::Json {
         let value = client
@@ -1177,15 +1185,24 @@ async fn log_cmd(
     }
     // stream full logs in bounded chunks so both daemon and CLI stay O(chunk_size)
     let mut cursor = 0_u64;
+    let mut machine: Option<String> = None;
     let mut stdout = io::stdout().lock();
     let mut ends_with_newline = false;
     loop {
-        let value = client
-            .get(&format!(
-                "/v1/tasks/{id}/log?offset={cursor}&limit={}",
-                crate::home::MAX_LOG_CHUNK_BYTES
-            ))
-            .await?;
+        let mut path = format!(
+            "/v1/tasks/{id}/log?offset={cursor}&limit={}",
+            crate::home::MAX_LOG_CHUNK_BYTES
+        );
+        if let Some(ref resolved_machine) = machine {
+            path.push_str(&format!("&machine={resolved_machine}"));
+        }
+        let value = client.get(&path).await?;
+        if machine.is_none() {
+            machine = value
+                .get("execution_machine")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
         let text = value
             .get("log")
             .and_then(Value::as_str)
@@ -1216,7 +1233,11 @@ async fn log_cmd(
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_single_log_page(ctx: &Ctx, value: Value) -> Result<ExitCode, AppError> {
+fn print_single_log_page(
+    ctx: &Ctx,
+    value: Value,
+    ensure_trailing_newline: bool,
+) -> Result<ExitCode, AppError> {
     let text = value
         .get("log")
         .and_then(Value::as_str)
@@ -1227,10 +1248,12 @@ fn print_single_log_page(ctx: &Ctx, value: Value) -> Result<ExitCode, AppError> 
     match ctx.output {
         super::OutputMode::Json => ctx.print_json(value)?,
         _ => {
-            print!("{text}");
-            if !text.ends_with('\n') {
-                println!();
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(text.as_bytes())?;
+            if ensure_trailing_newline && !text.ends_with('\n') {
+                stdout.write_all(b"\n")?;
             }
+            stdout.flush()?;
         }
     }
     Ok(ExitCode::SUCCESS)
