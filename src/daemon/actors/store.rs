@@ -40,7 +40,7 @@ use crate::message::{
 };
 use crate::spec::NormalizedSpec;
 use crate::store::{
-    CancelResult, CommitWatch, HeldCancel, IdentityError, LocalAdmission, OwedTarget, Store,
+    CancelResult, CommitWatch, HeldCancel, IdentityError, LocalAdmission, Look, OwedTarget, Store,
     TaskPresentation, UnlaunchedTask,
 };
 use crate::submission::{
@@ -1139,8 +1139,8 @@ pub(crate) const CHANGE_FALLBACK: Duration = Duration::from_secs(60);
 /// How often the actor looks for commits other connections made
 ///
 /// A daemon message after such a commit finds it sooner: a task worker's exit
-/// releases its lock, and the task's watch then reads the task here. A look at
-/// an unchanged database is one `stat` of its WAL
+/// releases its lock, and the task's watch then reads the task here. Each
+/// look reads `data_version`, one read transaction
 const FOREIGN_CHECK: Duration = Duration::from_secs(1);
 
 /// One loop's wakeup on committed store changes
@@ -1202,9 +1202,9 @@ impl StoreState {
     /// changed a row or another connection committed since the last check
     ///
     /// A read never signals, so a loop whose pass only reads goes back to sleep
-    fn publish(&mut self, changes_before: u64) {
+    fn publish(&mut self, changes_before: u64, look: Look) {
         let own = self.store.total_changes() != changes_before;
-        let foreign = match self.commits.foreign_commit(&self.store) {
+        let foreign = match self.commits.foreign_commit(&self.store, look) {
             Ok(foreign) => foreign,
             // a check that keeps failing must not wake every loop on every
             // message, so the loops' fallback covers it
@@ -1272,6 +1272,12 @@ impl Actor for StoreActor {
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         let changes_before = state.total_changes();
+        // the tick reads `data_version`, which no commit can slip past; after
+        // other messages, a look at the WAL finds most commits sooner
+        let look = match message {
+            StoreMsg::CheckCommits => Look::Version,
+            _ => Look::WalChange,
+        };
         match message {
             StoreMsg::QueueEvents { job, reply } => send_reply(reply, state.job_events(job)),
             StoreMsg::QueueInterface {
@@ -1989,7 +1995,7 @@ impl Actor for StoreActor {
                 send_reply(reply, state.chain_current_run(id));
             }
         }
-        state.publish(changes_before);
+        state.publish(changes_before, look);
         Ok(())
     }
 }

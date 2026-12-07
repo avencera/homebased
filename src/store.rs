@@ -39,7 +39,7 @@ mod thread_watch;
 mod usage;
 
 pub use admission::LocalAdmission;
-pub(crate) use changes::CommitWatch;
+pub(crate) use changes::{CommitWatch, Look};
 pub use container::TaskContainerRecord;
 pub use dependency::{HeldCancel, PriorityChange, UnlaunchedTask};
 pub(crate) use events::EventRetentionBatch;

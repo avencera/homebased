@@ -30,10 +30,23 @@ struct WalStamp {
     len: u64,
 }
 
+/// How closely a [`CommitWatch`] looks
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Read `data_version` only when the WAL changed since the last read
+    ///
+    /// A commit whose frames reached the WAL before that read but which
+    /// SQLite published after it leaves the WAL as read, so this can miss
+    /// it until the next [`Look::Version`]
+    WalChange,
+    /// Always read `data_version`, which sees every published commit
+    Version,
+}
+
 /// Tells whether another connection committed since the last look
 ///
-/// It rereads `data_version` only when the WAL file changed, so an idle
-/// database costs one `stat` per look
+/// A [`Look::WalChange`] costs one `stat` while the database is idle, and a
+/// [`Look::Version`] one read transaction
 pub(crate) struct CommitWatch {
     /// The WAL of the watched database; `None` for an in-memory one
     wal: Option<PathBuf>,
@@ -57,15 +70,16 @@ impl CommitWatch {
             seen: None,
         };
         // a failed first read leaves `seen` empty, so the next look starts over
-        let _ = watch.foreign_commit(store);
+        let _ = watch.foreign_commit(store, Look::Version);
         watch
     }
 
-    /// Whether another connection committed since the last call
+    /// Whether another connection committed since the last call, as far as
+    /// `look` can tell
     ///
     /// The stamp is read before `data_version`, so a commit landing between
     /// the two moves `data_version` now or the stamp at the next look
-    pub(crate) fn foreign_commit(&mut self, store: &Store) -> Result<bool, AppError> {
+    pub(crate) fn foreign_commit(&mut self, store: &Store, look: Look) -> Result<bool, AppError> {
         let stamp = self.wal.as_deref().and_then(|wal| {
             let metadata = std::fs::metadata(wal).ok()?;
             Some(WalStamp {
@@ -73,7 +87,8 @@ impl CommitWatch {
                 len: metadata.len(),
             })
         });
-        if self.seen.is_some() && stamp.is_some() && stamp == self.stamp {
+        if look == Look::WalChange && self.seen.is_some() && stamp.is_some() && stamp == self.stamp
+        {
             return Ok(false);
         }
         let version = store.data_version()?;
@@ -104,7 +119,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::CommitWatch;
+    use super::{CommitWatch, Look};
     use crate::store::Store;
 
     #[test]
@@ -125,21 +140,47 @@ mod tests {
                 )
                 .unwrap();
         };
-        assert!(!watch.foreign_commit(&watcher).unwrap());
+        assert!(!watch.foreign_commit(&watcher, Look::WalChange).unwrap());
 
         insert(&watcher, "a");
-        assert!(!watch.foreign_commit(&watcher).unwrap());
+        assert!(!watch.foreign_commit(&watcher, Look::WalChange).unwrap());
         assert_eq!(watcher.total_changes(), changes + 1);
 
         insert(&other, "b");
-        assert!(watch.foreign_commit(&watcher).unwrap());
-        assert!(!watch.foreign_commit(&watcher).unwrap());
+        assert!(watch.foreign_commit(&watcher, Look::WalChange).unwrap());
+        assert!(!watch.foreign_commit(&watcher, Look::WalChange).unwrap());
         assert_eq!(watcher.total_changes(), changes + 1);
 
         // an own commit right after a foreign one hides neither
         insert(&other, "c");
         insert(&watcher, "d");
-        assert!(watch.foreign_commit(&watcher).unwrap());
-        assert!(!watch.foreign_commit(&watcher).unwrap());
+        assert!(watch.foreign_commit(&watcher, Look::WalChange).unwrap());
+        assert!(!watch.foreign_commit(&watcher, Look::WalChange).unwrap());
+    }
+
+    #[test]
+    fn a_version_look_sees_a_commit_published_after_its_wal_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let watcher = Store::open(&path).unwrap();
+        let other = Store::open(&path).unwrap();
+        let mut watch = CommitWatch::new(&watcher);
+        let seen = watch.seen;
+        other
+            .conn
+            .execute(
+                "INSERT INTO pruned_outputs (kind, id, pruned_at, bytes, reason)
+                 VALUES ('task', 'a', 'x', 0, 'age')",
+                [],
+            )
+            .unwrap();
+        // as when a look reads the WAL after the commit's frames land but
+        // reads `data_version` before SQLite publishes the commit
+        assert!(watch.foreign_commit(&watcher, Look::WalChange).unwrap());
+        watch.seen = seen;
+
+        assert!(!watch.foreign_commit(&watcher, Look::WalChange).unwrap());
+        assert!(watch.foreign_commit(&watcher, Look::Version).unwrap());
+        assert!(!watch.foreign_commit(&watcher, Look::Version).unwrap());
     }
 }
