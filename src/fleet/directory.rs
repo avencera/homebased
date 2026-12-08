@@ -641,7 +641,7 @@ impl PeerDirectory {
             .machines
             .iter()
             .filter(|(_, record)| &record.header.name == name)
-            .map(|(machine, record)| (*machine, self.is_reachable(record, now)))
+            .map(|(machine, record)| (*machine, self.is_reachable(*machine, record, now)))
             .collect();
         let live: Vec<MachineId> = matches
             .iter()
@@ -725,7 +725,7 @@ impl PeerDirectory {
     }
 
     fn view(&self, machine: MachineId, record: &MachineRecord, now: DateTime<Utc>) -> PeerView {
-        let reachability = if self.is_reachable(record, now) {
+        let reachability = if self.is_reachable(machine, record, now) {
             Reachability::Reachable {
                 last_seen: record.last_seen,
             }
@@ -757,8 +757,27 @@ impl PeerDirectory {
         }
     }
 
-    fn is_reachable(&self, record: &MachineRecord, now: DateTime<Utc>) -> bool {
-        now - record.last_seen <= REACHABLE_TTL
+    /// A peer is reachable while its last success is recent, unless every
+    /// address bound to it has failed since then
+    fn is_reachable(&self, machine: MachineId, record: &MachineRecord, now: DateTime<Utc>) -> bool {
+        now - record.last_seen <= REACHABLE_TTL && !self.failed_since_seen(machine, record)
+    }
+
+    fn failed_since_seen(&self, machine: MachineId, record: &MachineRecord) -> bool {
+        let mut bound = self
+            .addresses
+            .values()
+            .filter(|address| address.bound_to(machine))
+            .peekable();
+        // with no bound address only the link vouches for the peer, so the
+        // last success stands
+        bound.peek().is_some()
+            && bound.all(|address| {
+                address
+                    .last_failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.at >= record.last_seen)
+            })
     }
 
     fn ranked_addresses(&self, machine: MachineId, now: DateTime<Utc>) -> Vec<RankedAddress> {
@@ -1168,6 +1187,41 @@ mod tests {
         assert!(matches!(peer.reachability, Reachability::Offline { .. }));
         assert_eq!(peer.addresses.len(), 1);
         assert_eq!(peer.addresses[0].source, AddressSource::Cached);
+    }
+
+    #[test]
+    fn peer_goes_offline_once_every_address_fails_after_last_success() {
+        let now = Utc::now();
+        let mut dir = PeerDirectory::new(local());
+        let machine = MachineId::new();
+        let (lan, tailnet) = (addr("http://10.0.0.2:7677"), addr("http://100.64.0.2:7677"));
+        dir.add_explicit(lan.clone());
+        dir.add_explicit(tailnet.clone());
+        let boot = BootId::new();
+        dir.record_probe(&lan, &probed(machine, boot, "mba2"), now);
+        dir.record_probe(&tailnet, &probed(machine, boot, "mba2"), now);
+
+        let later = now + Duration::seconds(5);
+        dir.record_probe_failure(&lan, "connection refused".into(), later);
+        let peer = dir.peer(machine, later).unwrap();
+        assert!(
+            matches!(peer.reachability, Reachability::Reachable { .. }),
+            "one live address keeps the peer reachable"
+        );
+
+        dir.record_probe_failure(&tailnet, "timed out".into(), later);
+        let peer = dir.peer(machine, later).unwrap();
+        assert_eq!(peer.reachability, Reachability::Offline { last_seen: now });
+
+        let recovered = later + Duration::seconds(5);
+        dir.record_probe(&lan, &probed(machine, boot, "mba2"), recovered);
+        let peer = dir.peer(machine, recovered).unwrap();
+        assert_eq!(
+            peer.reachability,
+            Reachability::Reachable {
+                last_seen: recovered
+            }
+        );
     }
 
     #[test]
