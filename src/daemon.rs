@@ -449,7 +449,6 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
                 state.store.clone(),
                 state.machine.identity.machine,
                 config.resource.lease_guard.clone(),
-                notifier.clone(),
             ),
         );
     }

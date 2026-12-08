@@ -11,6 +11,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::fmt_time;
+use crate::cleanup::ProcessIdentity;
 use crate::domain::{ProcessStatus, TaskId};
 use crate::error::AppError;
 use crate::fleet::protocol::{ClusterProtocolVersion, LEASE_IDLE_PROTOCOL};
@@ -29,6 +30,8 @@ pub struct LeaseTarget {
     pub gpu_uuid: GpuUuid,
     /// The job's preemption mode
     pub preempt: Preemption,
+    /// The attempt's root child process, once recorded
+    pub child: Option<ProcessIdentity>,
     /// This attempt's trip, once it tripped
     pub trip: Option<LeaseIdleTrip>,
 }
@@ -60,9 +63,10 @@ impl Store {
                 } => cause == StopCause::Yield,
                 _ => false,
             };
+            let task = self.require_task(run.task)?;
             if !watched
                 || record.resource.device.is_none()
-                || self.require_task(run.task)?.status() != ProcessStatus::Running
+                || task.status() != ProcessStatus::Running
             {
                 continue;
             }
@@ -77,6 +81,7 @@ impl Store {
             }
             targets.push(LeaseTarget {
                 preempt: spec.preempt,
+                child: task.child,
                 trip: self.lease_idle_trip(run.task)?,
                 gpu_uuid,
                 run,

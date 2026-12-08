@@ -2,29 +2,29 @@
 //!
 //! Each tick reads the GPU runs from the store, probes NVML's compute
 //! processes once with `nvidia-smi --query-compute-apps`, and matches them
-//! against each run's marked processes. A run idle past the threshold
-//! trips: the store records the trip with its stop, the queue actor enacts
-//! the stop, the event that ends the attempt carries the trip to the job's
-//! thread, and the queue owner gets an ntfy notice when one is configured.
+//! against each run's marked processes, child process group, and parent
+//! ancestry. A run idle past the threshold trips: the store records the trip
+//! with its stop, the queue actor enacts the stop, and the event that ends the
+//! attempt carries the trip to the job's thread.
 //! Linux and NVIDIA only; see [`crate::queue::lease_guard`] for the rules
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use nix::unistd::Pid;
 use ractor::ActorRef;
 use tracing::{info, warn};
 
 use super::actors::store::StoreChanges;
 use super::actors::{StoreMsg, call};
 use crate::cleanup::{
-    ProcessSource, SystemProcesses, marked_pids_in_subset_with, marked_tasks_present_with,
+    ProcessIdentity, ProcessSource, Read, SystemProcesses, marked_pids_in_subset_with,
+    marked_tasks_present_with,
 };
 use crate::domain::TaskId;
 use crate::error::AppError;
 use crate::machine::MachineId;
-use crate::notify::{Notice, NoticePriority, Notifier};
 use crate::queue::gpu::GpuUuid;
 use crate::queue::gpu_idle::nvidia_smi;
 use crate::queue::lease_guard::{
@@ -34,12 +34,7 @@ use crate::queue::{ActiveRun, RunPhase, StopCause};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) async fn run(
-    store: ActorRef<StoreMsg>,
-    machine: MachineId,
-    config: LeaseGuardConfig,
-    notifier: Option<Arc<Notifier>>,
-) {
+pub(crate) async fn run(store: ActorRef<StoreMsg>, machine: MachineId, config: LeaseGuardConfig) {
     if !config.enabled || !cfg!(target_os = "linux") {
         return;
     }
@@ -47,16 +42,7 @@ pub(crate) async fn run(
     let mut clocks = IdleClocks::default();
     let mut probe_failed = false;
     loop {
-        match tick(
-            &store,
-            machine,
-            &config,
-            &notifier,
-            &mut clocks,
-            &mut probe_failed,
-        )
-        .await
-        {
+        match tick(&store, machine, &config, &mut clocks, &mut probe_failed).await {
             Ok(true) => tokio::time::sleep(config.interval).await,
             // no active GPU leases: sleep on store commits instead of waking every 5s
             Ok(false) => changes.changed_or(None).await,
@@ -72,7 +58,6 @@ async fn tick(
     store: &ActorRef<StoreMsg>,
     machine: MachineId,
     config: &LeaseGuardConfig,
-    notifier: &Option<Arc<Notifier>>,
     clocks: &mut IdleClocks,
     probe_failed: &mut bool,
 ) -> Result<bool, AppError> {
@@ -111,7 +96,7 @@ async fn tick(
             })
             .await?;
             if let Some((run, trip)) = escalated {
-                announce(notifier, &run, &trip);
+                log_trip(&run, &trip);
             }
         }
     }
@@ -144,11 +129,15 @@ async fn tick(
             .map(|target| (target.run.task, Observation::Unknown))
             .collect(),
         Some(apps) => {
-            let pairs: Vec<(TaskId, GpuUuid)> = active
+            let observe: Vec<ObserveTarget> = active
                 .iter()
-                .map(|target| (target.run.task, target.gpu_uuid.clone()))
+                .map(|target| ObserveTarget {
+                    task: target.run.task,
+                    gpu_uuid: target.gpu_uuid.clone(),
+                    child: target.child,
+                })
                 .collect();
-            tokio::task::spawn_blocking(move || observe_targets(&apps, &pairs))
+            tokio::task::spawn_blocking(move || observe_targets(&apps, &observe))
                 .await
                 .unwrap_or_default()
         }
@@ -176,22 +165,29 @@ async fn tick(
         })
         .await?;
         if let Some((run, trip)) = tripped {
-            announce(notifier, &run, &trip);
+            log_trip(&run, &trip);
         }
     }
     Ok(true)
+}
+
+#[derive(Debug, Clone)]
+struct ObserveTarget {
+    task: TaskId,
+    gpu_uuid: GpuUuid,
+    child: Option<ProcessIdentity>,
 }
 
 /// Observe all active GPU targets by inspecting CUDA-holding PIDs first and
 /// falling back to at most one host-wide `/proc` pass for any remaining targets
 fn observe_targets(
     apps: &HashMap<GpuUuid, HashSet<i32>>,
-    targets: &[(TaskId, GpuUuid)],
+    targets: &[ObserveTarget],
 ) -> HashMap<TaskId, Observation> {
     let Ok(mut source) = SystemProcesses::new() else {
         return targets
             .iter()
-            .map(|(task, _)| (*task, Observation::Unknown))
+            .map(|target| (target.task, Observation::Unknown))
             .collect();
     };
     observe_targets_with(&mut source, apps, targets)
@@ -200,17 +196,33 @@ fn observe_targets(
 fn observe_targets_with<S: ProcessSource>(
     source: &mut S,
     apps: &HashMap<GpuUuid, HashSet<i32>>,
-    targets: &[(TaskId, GpuUuid)],
+    targets: &[ObserveTarget],
 ) -> HashMap<TaskId, Observation> {
     let mut observations = HashMap::with_capacity(targets.len());
     if targets.is_empty() {
         return observations;
     }
 
-    let watched: HashSet<TaskId> = targets.iter().map(|(task, _)| *task).collect();
+    let mut live_children: HashMap<TaskId, ProcessIdentity> = HashMap::new();
+    let mut live_pgids: HashMap<TaskId, Pid> = HashMap::new();
+    for target in targets {
+        let Some(child) = target.child else {
+            continue;
+        };
+        if let Read::Found(info) = source.info(child.pid)
+            && info.start == child.start
+        {
+            live_children.insert(target.task, child);
+            if info.pgid == child.pid {
+                live_pgids.insert(target.task, child.pid);
+            }
+        }
+    }
+
+    let watched: HashSet<TaskId> = targets.iter().map(|target| target.task).collect();
     let cuda_pids: HashSet<i32> = targets
         .iter()
-        .filter_map(|(_, gpu)| apps.get(gpu))
+        .filter_map(|target| apps.get(&target.gpu_uuid))
         .flatten()
         .copied()
         .collect();
@@ -218,19 +230,37 @@ fn observe_targets_with<S: ProcessSource>(
     // fast path: check only the few PIDs that actually hold a CUDA context
     let subset_hits = marked_pids_in_subset_with(source, &cuda_pids, &watched);
     let mut need_liveness = HashSet::new();
-    for (task, gpu) in targets {
-        let holds = subset_hits.get(task).is_some_and(|pids| {
-            apps.get(gpu)
+    for target in targets {
+        let marked_holds = subset_hits.get(&target.task).is_some_and(|pids| {
+            apps.get(&target.gpu_uuid)
                 .is_some_and(|holders| !holders.is_disjoint(pids))
         });
-        if holds {
-            observations.insert(*task, Observation::Holds);
+        let live_child = live_children.get(&target.task).copied();
+        let live_pgid = live_pgids.get(&target.task).copied();
+        let tree_holds = !marked_holds
+            && apps.get(&target.gpu_uuid).is_some_and(|holders| {
+                holders.iter().any(|&raw_pid| {
+                    raw_pid > 0
+                        && cuda_pid_belongs_to_target(
+                            source,
+                            Pid::from_raw(raw_pid),
+                            target.task,
+                            live_child,
+                            live_pgid,
+                        )
+                })
+            });
+        if marked_holds || tree_holds {
+            observations.insert(target.task, Observation::Holds);
+        } else if live_child.is_some() {
+            observations.insert(target.task, Observation::Missing);
         } else {
-            need_liveness.insert(*task);
+            need_liveness.insert(target.task);
         }
     }
 
-    // fallback: at most one pass over the process table for all idle targets combined
+    // fallback: at most one pass over the process table for all idle targets
+    // whose root child is not yet confirmed live
     if !need_liveness.is_empty() {
         let present = marked_tasks_present_with(source, &need_liveness).ok();
         for task in need_liveness {
@@ -245,24 +275,58 @@ fn observe_targets_with<S: ProcessSource>(
     observations
 }
 
-/// Log the trip and tell the queue owner through ntfy
-fn announce(notifier: &Option<Arc<Notifier>>, run: &ActiveRun, trip: &LeaseIdleTrip) {
+/// Whether a CUDA-holding PID belongs to `target` by root identity, process
+/// group, or parent-process ancestry, even if it overwrote or cleared its
+/// `/proc/<pid>/environ` (for example via `setproctitle` or `env -i`)
+fn cuda_pid_belongs_to_target<S: ProcessSource>(
+    source: &mut S,
+    pid: Pid,
+    task: TaskId,
+    live_child: Option<ProcessIdentity>,
+    live_pgid: Option<Pid>,
+) -> bool {
+    let Read::Found(info) = source.info(pid) else {
+        return false;
+    };
+    if live_child.is_some_and(|child| pid == child.pid && info.start == child.start) {
+        return true;
+    }
+    if live_pgid.is_some_and(|pgid| info.pgid == pgid) {
+        return true;
+    }
+    let marker = task.to_string().into_bytes();
+    let mut visited = HashSet::from([pid]);
+    let mut ancestor = info.ppid;
+    let mut child_start = info.start;
+    while ancestor.as_raw() > 1 && visited.insert(ancestor) {
+        let Read::Found(parent_info) = source.info(ancestor) else {
+            break;
+        };
+        if parent_info.start.as_raw() > child_start.as_raw() {
+            break;
+        }
+        if live_child.is_some_and(|child| ancestor == child.pid && parent_info.start == child.start)
+        {
+            return true;
+        }
+        if live_pgid.is_some_and(|pgid| parent_info.pgid == pgid) {
+            return true;
+        }
+        if let Read::Found(env) = source.environment(ancestor)
+            && env.carries(&marker)
+        {
+            return true;
+        }
+        child_start = parent_info.start;
+        ancestor = parent_info.ppid;
+    }
+    false
+}
+
+/// Log the trip on the queue machine
+fn log_trip(run: &ActiveRun, trip: &LeaseIdleTrip) {
     let reason = trip.reason();
     info!(job = %run.job, task = %run.task, action = trip.action.as_str(), "{reason}");
-    let Some(notifier) = notifier.clone() else {
-        return;
-    };
-    let notice = Notice {
-        title: format!("GPU lease released: job {}", run.job),
-        message: reason,
-        tags: vec!["warning".into()],
-        priority: NoticePriority::High,
-    };
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = notifier.send(&notice) {
-            warn!("GPU lease guard notice: {error}");
-        }
-    });
 }
 
 #[cfg(test)]
@@ -274,16 +338,22 @@ mod tests {
     use nix::sys::signal::Signal;
     use nix::unistd::Pid;
 
-    use super::observe_targets_with;
+    use super::{ObserveTarget, observe_targets_with};
     use crate::cleanup::{
-        Environment, ProcessInfo, ProcessName, ProcessSource, ProcessStartTime, Read,
+        Environment, ProcessIdentity, ProcessInfo, ProcessName, ProcessSource, ProcessStartTime,
+        Read,
     };
     use crate::domain::TaskId;
     use crate::queue::gpu::GpuUuid;
     use crate::queue::lease_guard::Observation;
 
+    struct FakeProc {
+        env: Environment,
+        info: ProcessInfo,
+    }
+
     struct FakeProcesses {
-        procs: BTreeMap<Pid, Environment>,
+        procs: BTreeMap<Pid, FakeProc>,
         list_calls: usize,
         env_reads: Vec<Pid>,
     }
@@ -298,12 +368,43 @@ mod tests {
         }
 
         fn add(&mut self, pid: i32, task: Option<TaskId>) {
+            self.add_with(pid, 1, pid, 100, task);
+        }
+
+        fn add_with(&mut self, pid: i32, ppid: i32, pgid: i32, start: u64, task: Option<TaskId>) {
             let block = match task {
                 Some(id) => format!("HOMEBASED_TASK_ID={id}\0").into_bytes(),
                 None => b"PATH=/usr/bin\0".to_vec(),
             };
-            self.procs
-                .insert(Pid::from_raw(pid), Environment::from_block(block));
+            self.procs.insert(
+                Pid::from_raw(pid),
+                FakeProc {
+                    env: Environment::from_block(block),
+                    info: ProcessInfo {
+                        start: ProcessStartTime::from_raw(start),
+                        ppid: Pid::from_raw(ppid),
+                        pgid: Pid::from_raw(pgid),
+                        uid: 1000,
+                        name: ProcessName::new(b"worker"),
+                    },
+                },
+            );
+        }
+
+        fn add_wiped_env(&mut self, pid: i32, ppid: i32, pgid: i32, start: u64) {
+            self.procs.insert(
+                Pid::from_raw(pid),
+                FakeProc {
+                    env: Environment::from_block(vec![0; 64]),
+                    info: ProcessInfo {
+                        start: ProcessStartTime::from_raw(start),
+                        ppid: Pid::from_raw(ppid),
+                        pgid: Pid::from_raw(pgid),
+                        uid: 1000,
+                        name: ProcessName::new(b"VLLM::EngineCore"),
+                    },
+                },
+            );
         }
     }
 
@@ -316,23 +417,16 @@ mod tests {
         }
 
         fn info(&mut self, pid: Pid) -> Read<ProcessInfo> {
-            if self.procs.contains_key(&pid) {
-                Read::Found(ProcessInfo {
-                    start: ProcessStartTime::from_raw(100),
-                    ppid: Pid::from_raw(1),
-                    pgid: pid,
-                    uid: 1000,
-                    name: ProcessName::new(b"worker"),
-                })
-            } else {
-                Read::Gone
+            match self.procs.get(&pid) {
+                Some(proc) => Read::Found(proc.info),
+                None => Read::Gone,
             }
         }
 
         fn environment(&mut self, pid: Pid) -> Read<Environment> {
             self.env_reads.push(pid);
             match self.procs.get(&pid) {
-                Some(env) => Read::Found(env.clone()),
+                Some(proc) => Read::Found(proc.env.clone()),
                 None => Read::Gone,
             }
         }
@@ -347,6 +441,17 @@ mod tests {
 
         fn send_group(&mut self, _pgid: Pid, _signal: Signal) -> Result<(), Errno> {
             Ok(())
+        }
+    }
+
+    fn target(task: TaskId, gpu_uuid: GpuUuid, child: Option<(i32, u64)>) -> ObserveTarget {
+        ObserveTarget {
+            task,
+            gpu_uuid,
+            child: child.map(|(pid, start)| ProcessIdentity {
+                pid: Pid::from_raw(pid),
+                start: ProcessStartTime::from_raw(start),
+            }),
         }
     }
 
@@ -368,7 +473,7 @@ mod tests {
             (gpu0.clone(), HashSet::from([10])),
             (gpu1.clone(), HashSet::from([20])),
         ]);
-        let targets = vec![(task0, gpu0), (task1, gpu1)];
+        let targets = vec![target(task0, gpu0, None), target(task1, gpu1, None)];
 
         let observations = observe_targets_with(&mut source, &apps, &targets);
         assert_eq!(observations.get(&task0), Some(&Observation::Holds));
@@ -399,10 +504,10 @@ mod tests {
 
         let apps = HashMap::from([(gpu0.clone(), HashSet::from([10]))]);
         let targets = vec![
-            (holding, gpu0),
-            (idle_a, gpu1),
-            (idle_b, gpu2),
-            (vanished, gpu3),
+            target(holding, gpu0, None),
+            target(idle_a, gpu1, None),
+            target(idle_b, gpu2, None),
+            target(vanished, gpu3, None),
         ];
 
         let observations = observe_targets_with(&mut source, &apps, &targets);
@@ -414,5 +519,107 @@ mod tests {
             source.list_calls, 1,
             "idle targets must share at most one full process table scan per tick"
         );
+    }
+
+    #[test]
+    fn wiped_env_cuda_child_in_process_group_counts_as_holding() {
+        let gpu0 = GpuUuid::parse("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let task = TaskId::new();
+
+        let mut source = FakeProcesses::new();
+        // shell wrapper (root child, pgid 10) -> vLLM APIServer (11) -> EngineCore (12)
+        // both APIServer and EngineCore wiped /proc/<pid>/environ via setproctitle
+        source.add_with(10, 1, 10, 100, Some(task));
+        source.add_wiped_env(11, 10, 10, 110);
+        source.add_wiped_env(12, 11, 10, 120);
+
+        let apps = HashMap::from([(gpu0.clone(), HashSet::from([12]))]);
+        let targets = vec![target(task, gpu0, Some((10, 100)))];
+
+        let observations = observe_targets_with(&mut source, &apps, &targets);
+        assert_eq!(observations.get(&task), Some(&Observation::Holds));
+        assert_eq!(source.list_calls, 0);
+    }
+
+    #[test]
+    fn wiped_env_setsid_descendant_counts_via_parent_ancestry() {
+        let gpu0 = GpuUuid::parse("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let task = TaskId::new();
+
+        let mut source = FakeProcesses::new();
+        // root child (10) -> intermediate (11, new pgid 11, wiped env) -> worker (12, pgid 11, wiped env)
+        source.add_with(10, 1, 10, 100, Some(task));
+        source.add_wiped_env(11, 10, 11, 110);
+        source.add_wiped_env(12, 11, 11, 120);
+
+        let apps = HashMap::from([(gpu0.clone(), HashSet::from([12]))]);
+        let targets = vec![target(task, gpu0, Some((10, 100)))];
+
+        let observations = observe_targets_with(&mut source, &apps, &targets);
+        assert_eq!(observations.get(&task), Some(&Observation::Holds));
+        assert_eq!(source.list_calls, 0);
+    }
+
+    #[test]
+    fn wiped_env_root_child_holding_cuda_counts_as_holding() {
+        let gpu0 = GpuUuid::parse("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let task = TaskId::new();
+
+        let mut source = FakeProcesses::new();
+        source.add_wiped_env(10, 1, 10, 100);
+
+        let apps = HashMap::from([(gpu0.clone(), HashSet::from([10]))]);
+        let targets = vec![target(task, gpu0, Some((10, 100)))];
+
+        let observations = observe_targets_with(&mut source, &apps, &targets);
+        assert_eq!(observations.get(&task), Some(&Observation::Holds));
+        assert_eq!(source.list_calls, 0);
+    }
+
+    #[test]
+    fn unrelated_cuda_process_and_reused_child_pid_do_not_falsely_match() {
+        let gpu0 = GpuUuid::parse("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let gpu1 = GpuUuid::parse("GPU-22222222-2222-3333-4444-555555555555").unwrap();
+        let live_idle = TaskId::new();
+        let stale_child = TaskId::new();
+
+        let mut source = FakeProcesses::new();
+        // live_idle's root child is alive (10), while an unrelated process (99) uses gpu0
+        source.add_with(10, 1, 10, 100, Some(live_idle));
+        source.add_with(99, 1, 99, 105, None);
+
+        // stale_child recorded (20, start 100), but PID 20 was reused at start 500
+        source.add_with(20, 1, 20, 500, None);
+        source.add_with(21, 20, 20, 510, None);
+
+        let apps = HashMap::from([
+            (gpu0.clone(), HashSet::from([99])),
+            (gpu1.clone(), HashSet::from([21])),
+        ]);
+        let targets = vec![
+            target(live_idle, gpu0, Some((10, 100))),
+            target(stale_child, gpu1, Some((20, 100))),
+        ];
+
+        let observations = observe_targets_with(&mut source, &apps, &targets);
+        assert_eq!(observations.get(&live_idle), Some(&Observation::Missing));
+        assert_eq!(observations.get(&stale_child), Some(&Observation::Unknown));
+    }
+
+    #[test]
+    fn parent_pid_reuse_stops_ancestry_walk() {
+        let gpu0 = GpuUuid::parse("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let task = TaskId::new();
+
+        let mut source = FakeProcesses::new();
+        // PID 10 started AFTER PID 50, so PID 10 cannot be PID 50's real parent
+        source.add_with(10, 1, 10, 500, Some(task));
+        source.add_with(50, 10, 50, 100, None);
+
+        let apps = HashMap::from([(gpu0.clone(), HashSet::from([50]))]);
+        let targets = vec![target(task, gpu0, Some((10, 500)))];
+
+        let observations = observe_targets_with(&mut source, &apps, &targets);
+        assert_eq!(observations.get(&task), Some(&Observation::Missing));
     }
 }

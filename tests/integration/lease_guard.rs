@@ -157,4 +157,18 @@ fn the_guard_releases_leases_with_no_cuda_context_by_preemption_mode() {
             .is_some_and(|reason| reason.contains("ignored the yield")),
         "{trip}"
     );
+
+    // a child that clears its environment (like setproctitle overwriting
+    // /proc/<pid>/environ in vLLM) still counts as holding the CUDA context
+    // via its process group / parent ancestry, so it finishes without tripping
+    let wiped = format!(
+        "env -i PATH=\"$PATH\" /bin/sh -c 'echo \"{GPU0}, $$\" > {apps}; sleep 5; : > {apps}'",
+        apps = apps.display()
+    );
+    let job = jobs.submit(&spec(&h, "low", "restart", &wiped));
+    let succeeded = wait_events(&h, job, "JOB_SUCCEEDED", 1).remove(0);
+    assert!(
+        succeeded["lease_idle"].is_null(),
+        "wiped-env child should not trip while holding a context: {succeeded}"
+    );
 }

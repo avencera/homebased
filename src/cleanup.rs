@@ -786,7 +786,7 @@ impl Environment {
     }
 
     /// Whether any `HOMEBASED_TASK_ID` entry names `marker`
-    fn carries(&self, marker: &[u8]) -> bool {
+    pub(crate) fn carries(&self, marker: &[u8]) -> bool {
         self.task_id_values().any(|value| value == marker)
     }
 }
