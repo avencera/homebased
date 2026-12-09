@@ -134,8 +134,14 @@ struct Knocking {
 }
 
 impl Knocking {
-    fn start(world: &Shared, guard: &mut World, task: usize) -> Self {
-        let life = guard.life;
+    /// A knock by a worker of the callback actor of daemon life `life`
+    fn start(world: &Shared, guard: &mut World, task: usize, life: u32) -> Self {
+        if life != guard.life {
+            guard.violate(format!(
+                "task#{task} got a knock from daemon life {life} in life {}",
+                guard.life
+            ));
+        }
         let count = guard.knocking.entry((task, life)).or_default();
         *count += 1;
         if *count > 1 {
@@ -179,8 +185,12 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-/// The thread of every simulated task, as one door
-struct Threads(Shared);
+/// The thread of every simulated task, as one door, given to the callback
+/// actor of one daemon life
+struct Threads {
+    world: Shared,
+    life: u32,
+}
 
 impl SimulatedThread for Threads {
     fn knock(
@@ -188,7 +198,7 @@ impl SimulatedThread for Threads {
         _: ThreadId,
         line: String,
     ) -> Pin<Box<dyn Future<Output = Result<AttemptOutcome, AppError>> + Send + '_>> {
-        Box::pin(knock(&self.0, line))
+        Box::pin(knock(&self.world, self.life, line))
     }
 }
 
@@ -200,7 +210,7 @@ fn identify(line: &str) -> Option<(TaskId, u64)> {
     Some((TaskId(task), value.get("seq")?.as_u64()?))
 }
 
-async fn knock(shared: &Shared, line: String) -> Result<AttemptOutcome, AppError> {
+async fn knock(shared: &Shared, life: u32, line: String) -> Result<AttemptOutcome, AppError> {
     let (key, answer, latency, knocking) = {
         let mut world = lock(shared);
         let Some((task, seq)) = identify(&line) else {
@@ -216,9 +226,8 @@ async fn knock(shared: &Shared, line: String) -> Result<AttemptOutcome, AppError
             });
         };
         let key = (index, seq);
-        let knocking = Knocking::start(shared, &mut world, index);
+        let knocking = Knocking::start(shared, &mut world, index, life);
         check_knock(&mut world, task, key);
-        let life = world.life;
         world.knocked_in.insert(key, life);
         let roll = if world.faults {
             world.rng.below(100)
@@ -492,6 +501,7 @@ async fn spawn_callback(
     slow: &ActorRef<StoreMsg>,
     keeper: &ActorRef<()>,
 ) -> Result<(ActorRef<CallbackMsg>, JoinHandle<()>), String> {
+    let life = lock(shared).life;
     let (callback, handle) = Actor::spawn_linked(
         None,
         CallbackActor,
@@ -502,7 +512,10 @@ async fn spawn_callback(
             machine_name: "simulation".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.map_err(text)?,
-            door: ThreadDoor::Simulated(Arc::new(Threads(Arc::clone(shared)))),
+            door: ThreadDoor::Simulated(Arc::new(Threads {
+                world: Arc::clone(shared),
+                life,
+            })),
         },
         keeper.get_cell(),
     )

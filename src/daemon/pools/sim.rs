@@ -523,17 +523,24 @@ impl Cloud {
         }
     }
 
-    /// The coordinator read the run: it learns of failed creates and of
-    /// machines whose create answer it never got
-    fn answered_run(&mut self) {
+    /// The coordinator read `run`: it learns of failed creates and of
+    /// machines whose create answer it never got, as of when cloudlease
+    /// answered, not as of when the answer arrived
+    fn answered_run(&mut self, run: &Run) {
         let now = self.now();
-        for index in 0..self.leases.len() {
-            let lease = &self.leases[index];
-            if lease.lease.release_reason() == Some(ReleaseReason::CreateFailed) {
+        for seen in &run.machines {
+            let Some(index) = self
+                .leases
+                .iter()
+                .position(|lease| lease.lease.lease_id == seen.lease_id)
+            else {
+                continue;
+            };
+            if seen.release_reason() == Some(ReleaseReason::CreateFailed) {
                 self.saw_failure(index, now);
-            } else if lease.lease.state == LeaseState::Running
-                && !lease.answered
-                && !lease.seen_running
+            } else if seen.state == LeaseState::Running
+                && !self.leases[index].answered
+                && !self.leases[index].seen_running
             {
                 self.leases[index].seen_running = true;
                 self.in_row = 0;
@@ -620,7 +627,7 @@ impl Cloudlease for SimCloud {
                 let found = cloud.open_run(run)?;
                 Ok(cloud.run_view(found))
             },
-            |cloud, _| cloud.answered_run(),
+            |cloud, answer| cloud.answered_run(answer),
         )
         .await
     }
@@ -655,22 +662,27 @@ impl Cloudlease for SimCloud {
         name: &MachineName,
         boot: &BootPayload,
     ) -> Result<Lease, CloudleaseError> {
-        let forced_slow = lock(&self.0).weather.slow_creates > 0;
+        // cloudlease answers busy while the provider works on a create, as
+        // it does for a retry of that slot, so the coordinator never gets a
+        // provisioning lease from a create
+        let provisioning = |cloud: &Cloud, index: usize| {
+            cloud.leases[index].lease.state == LeaseState::Provisioning
+        };
         let index = self
             .call(
                 |cloud| cloud.create_machine(run, slot, name, boot),
                 |cloud, index| {
-                    // the provider still works on a slow create: its answer is lost
-                    if !forced_slow {
+                    if !provisioning(cloud, *index) {
                         cloud.answered_create(*index);
                     }
                 },
             )
             .await?;
-        if forced_slow {
+        let cloud = lock(&self.0);
+        if provisioning(&cloud, index) {
             return Err(unavailable("simulated busy while provisioning"));
         }
-        Ok(lock(&self.0).leases[index].lease.clone())
+        Ok(cloud.leases[index].lease.clone())
     }
 
     async fn release_lease(&self, lease: &LeaseId) -> Result<(), CloudleaseError> {
