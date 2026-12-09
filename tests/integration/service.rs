@@ -322,6 +322,130 @@ fn matching_home_restart_uses_supervisor() {
     assert_eq!(h.socket_pid(), before_pid);
 }
 
+// a unit from a release before `OOMPolicy=continue` kept systemd's `stop`,
+// so every task OOM kill in the daemon's cgroup restarted the daemon; the
+// first start of a newer binary rewrites the unit from its template, whichever
+// binary ran `update`, and leaves the user's drop-ins alone
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_rewrites_a_stale_unit_and_keeps_user_drop_ins() {
+    let mut h = Harness::new();
+    h.install_fake_supervisor();
+    let unit = h.host_unit_path();
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    let exec_start = format!(
+        "ExecStart=\"/opt/hb/homebased\" daemon serve --home \"{}\"",
+        h.home.display()
+    );
+    let stale = format!(
+        "[Unit]\nDescription=homebased task supervisor\nAfter=default.target\n\n\
+         [Service]\n{exec_start}\nKillMode=process\nRestart=on-failure\nTimeoutStopSec=15\n\
+         Environment=PATH=\"/opt/hb:/usr/bin\"\nEnvironment=HOMEBASED_WEB_LISTEN=0.0.0.0:7677\n\n\
+         [Install]\nWantedBy=default.target\n"
+    );
+    fs::write(&unit, &stale).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&unit, fs::Permissions::from_mode(0o600)).unwrap();
+    let drop_in = unit.with_extension("service.d").join("memory-cap.conf");
+    fs::create_dir_all(drop_in.parent().unwrap()).unwrap();
+    let drop_in_text = "[Service]\nMemoryMax=1G\nOOMPolicy=kill\n";
+    fs::write(&drop_in, drop_in_text).unwrap();
+    h.clear_supervisor_log();
+
+    h.restart_daemon();
+
+    assert!(
+        wait_until(Duration::from_secs(10), || h
+            .supervisor_calls()
+            .contains(&"--user daemon-reload".to_string())),
+        "{:?}",
+        h.supervisor_calls()
+    );
+    assert_eq!(
+        fs::read_to_string(&unit).unwrap(),
+        format!(
+            "[Unit]\nDescription=homebased task supervisor\nAfter=default.target\n\
+             StartLimitIntervalSec=60\nStartLimitBurst=10\n\n\
+             [Service]\n{exec_start}\nKillMode=process\nOOMPolicy=continue\nRestart=on-failure\n\
+             RestartSec=2\nTimeoutStopSec=15\nEnvironment=PATH=\"/opt/hb:/usr/bin\"\n\
+             Environment=HOMEBASED_WEB_LISTEN=0.0.0.0:7677\n\n\
+             [Install]\nWantedBy=default.target\n"
+        )
+    );
+    assert_eq!(fs::read_to_string(&drop_in).unwrap(), drop_in_text);
+    assert_eq!(
+        fs::metadata(&unit).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(h.supervisor_calls(), ["--user daemon-reload"]);
+
+    // a current unit is left as is, with no reload
+    h.clear_supervisor_log();
+    h.restart_daemon();
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        h.supervisor_calls().is_empty(),
+        "{:?}",
+        h.supervisor_calls()
+    );
+}
+
+// a unit linked from a checkout stays a link to its source
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_leaves_a_symlinked_unit_alone() {
+    let mut h = Harness::new();
+    h.install_fake_supervisor();
+    let source = h.dir.path().join("dotfiles-homebased.service");
+    let stale = format!(
+        "[Service]\nExecStart=/opt/hb/homebased daemon serve --home {}\nKillMode=process\n",
+        h.home.display()
+    );
+    fs::write(&source, &stale).unwrap();
+    let unit = h.host_unit_path();
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&source, &unit).unwrap();
+    h.clear_supervisor_log();
+
+    h.restart_daemon();
+    thread::sleep(Duration::from_millis(500));
+
+    assert!(
+        fs::symlink_metadata(&unit)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), stale);
+    assert!(
+        h.supervisor_calls().is_empty(),
+        "{:?}",
+        h.supervisor_calls()
+    );
+}
+
+// another home's unit is not this daemon's to rewrite
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_leaves_another_homes_unit_alone() {
+    let mut h = Harness::new();
+    h.install_fake_supervisor();
+    let other = h.dir.path().join("other-state");
+    h.write_host_unit(&other);
+    let before = fs::read_to_string(h.host_unit_path()).unwrap();
+    h.clear_supervisor_log();
+
+    h.restart_daemon();
+    thread::sleep(Duration::from_millis(500));
+
+    assert_eq!(fs::read_to_string(h.host_unit_path()).unwrap(), before);
+    assert!(
+        h.supervisor_calls().is_empty(),
+        "{:?}",
+        h.supervisor_calls()
+    );
+}
+
 #[test]
 fn update_dry_run_json() {
     let hb = assert_cmd::cargo::cargo_bin("homebased");
