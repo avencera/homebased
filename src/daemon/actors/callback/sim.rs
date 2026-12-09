@@ -391,9 +391,18 @@ impl Daemon {
         })
     }
 
-    /// Restart the callback actor alone, as its supervisor does after a panic
-    async fn restart_callback(&mut self, shared: &Shared, home: &Home) -> Result<(), String> {
-        self.callback.stop(None);
+    /// Restart the callback actor alone; a kill skips `post_stop`, as a
+    /// panic does, so workers must die with the actor's state, not its hooks
+    async fn restart_callback(
+        &mut self,
+        shared: &Shared,
+        home: &Home,
+        halt: Halt,
+    ) -> Result<(), String> {
+        match halt {
+            Halt::Stop => self.callback.stop(None),
+            Halt::Kill => self.callback.kill(),
+        }
         let _ = (&mut self.callback_handle).await;
         (self.callback, self.callback_handle) = spawn_callback(shared, home, &self.slow).await?;
         Ok(())
@@ -408,6 +417,15 @@ impl Daemon {
         self.store.stop(None);
         let _ = self.store_handle.await;
     }
+}
+
+/// How a callback-only restart ends the old actor
+#[derive(Debug, Clone, Copy)]
+enum Halt {
+    /// A graceful stop, which runs `post_stop`
+    Stop,
+    /// A kill, which skips `post_stop`
+    Kill,
 }
 
 /// Start a callback actor that dispatches every inbox with an unsettled event,
@@ -646,12 +664,18 @@ async fn simulate(seed: u64) -> Result<(), String> {
                 daemon = Daemon::start(&shared, &home, clock).await?;
             }
             3..6 => {
-                {
+                let halt = {
                     let mut world = lock(&shared);
                     world.life += 1;
-                    world.trace.push(format!("step {step}: callback restart"));
-                }
-                daemon.restart_callback(&shared, &home).await?;
+                    let halt = if world.rng.chance(50) {
+                        Halt::Kill
+                    } else {
+                        Halt::Stop
+                    };
+                    world.trace.push(format!("step {step}: callback {halt:?}"));
+                    halt
+                };
+                daemon.restart_callback(&shared, &home, halt).await?;
             }
             6..48 => {
                 let mut world = lock(&shared);

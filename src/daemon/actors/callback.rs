@@ -311,7 +311,7 @@ pub struct CallbackState {
     machine_name: String,
     memory: WakeMemory,
     /// Each task's running inbox worker, which dies with this actor
-    active_inbox: HashMap<TaskId, AbortHandle>,
+    active_inbox: InboxWorkers,
     waiters: WaiterRegistry,
     door: ThreadDoor,
     claude_watch: Option<ClaudeWatchControl>,
@@ -428,7 +428,7 @@ impl Actor for CallbackActor {
             notifier: args.notifier,
             machine_name: args.machine_name,
             memory: WakeMemory::default(),
-            active_inbox: HashMap::new(),
+            active_inbox: InboxWorkers::default(),
             waiters: args.waiters,
             door: args.door,
             claude_watch,
@@ -443,11 +443,6 @@ impl Actor for CallbackActor {
     ) -> Result<(), ActorProcessingErr> {
         if let Some(watch) = state.registry_watch.take() {
             watch.abort();
-        }
-        // a worker must not deliver for an actor that no longer tracks it,
-        // or a restarted actor could start a second one for the same task
-        for (_, worker) in state.active_inbox.drain() {
-            worker.abort();
         }
         Ok(())
     }
@@ -477,7 +472,7 @@ impl Actor for CallbackActor {
                 }
             }
             CallbackMsg::InboxFinished { id, completed } => {
-                state.active_inbox.remove(&id);
+                state.active_inbox.remove(id);
                 if completed {
                     start_inbox_worker(&myself, state, id).await;
                 }
@@ -639,7 +634,7 @@ impl Drop for InboxWorkerGuard {
 ///
 /// A failed store read is logged; the periodic retry scan tries again
 async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut CallbackState, id: TaskId) {
-    if state.active_inbox.contains_key(&id) {
+    if state.active_inbox.contains(id) {
         return;
     }
     let first = match call(&state.store, |reply| StoreMsg::EarliestInbox { id, reply }).await {
@@ -679,6 +674,37 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
     });
     // the worker's finish is handled after this, so it is tracked first
     state.active_inbox.insert(id, worker.abort_handle());
+}
+
+/// The running inbox workers, at most one per task
+///
+/// Dropping it aborts every worker: a worker must not deliver for an actor
+/// that no longer tracks it, or a new actor could start a second one for the
+/// same task. Ractor skips `post_stop` when an actor is killed or panics, but
+/// it always drops the state, so the abort lives here
+#[derive(Default)]
+struct InboxWorkers(HashMap<TaskId, AbortHandle>);
+
+impl InboxWorkers {
+    fn contains(&self, id: TaskId) -> bool {
+        self.0.contains_key(&id)
+    }
+
+    fn insert(&mut self, id: TaskId, worker: AbortHandle) {
+        self.0.insert(id, worker);
+    }
+
+    fn remove(&mut self, id: TaskId) {
+        self.0.remove(&id);
+    }
+}
+
+impl Drop for InboxWorkers {
+    fn drop(&mut self) {
+        for worker in self.0.values() {
+            worker.abort();
+        }
+    }
 }
 
 /// Result of one reserved attempt, before settlement
