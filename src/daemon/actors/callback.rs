@@ -89,6 +89,9 @@ pub enum CallbackMsg {
         /// Whether the thread is alerted
         reply: RpcReplyPort<Result<bool, AppError>>,
     },
+    #[cfg(test)]
+    /// Panic in the handler, as a bug would
+    Crash,
 }
 
 /// Wake failure that needs a user notice
@@ -444,6 +447,9 @@ impl Actor for CallbackActor {
         if let Some(watch) = state.registry_watch.take() {
             watch.abort();
         }
+        // ractor hands a stopped actor's state to its supervisor, which may
+        // drop it late, so a graceful stop aborts the workers now
+        state.active_inbox.abort_all();
         Ok(())
     }
 
@@ -498,6 +504,8 @@ impl Actor for CallbackActor {
                     Ok(state.memory.is_alerted_at(&thread, Instant::now())),
                 );
             }
+            #[cfg(test)]
+            CallbackMsg::Crash => panic!("simulated callback actor crash"),
         }
         Ok(())
     }
@@ -678,10 +686,10 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
 
 /// The running inbox workers, at most one per task
 ///
-/// Dropping it aborts every worker: a worker must not deliver for an actor
-/// that no longer tracks it, or a new actor could start a second one for the
-/// same task. Ractor skips `post_stop` when an actor is killed or panics, but
-/// it always drops the state, so the abort lives here
+/// A worker must not deliver for an actor that no longer tracks it, or a new
+/// actor could start a second one for the same task. `post_stop` aborts them
+/// on a graceful stop; ractor skips it when the actor panics but drops the
+/// state at once, so dropping it aborts any left
 #[derive(Default)]
 struct InboxWorkers(HashMap<TaskId, AbortHandle>);
 
@@ -697,13 +705,17 @@ impl InboxWorkers {
     fn remove(&mut self, id: TaskId) {
         self.0.remove(&id);
     }
+
+    fn abort_all(&mut self) {
+        for (_, worker) in self.0.drain() {
+            worker.abort();
+        }
+    }
 }
 
 impl Drop for InboxWorkers {
     fn drop(&mut self) {
-        for worker in self.0.values() {
-            worker.abort();
-        }
+        self.abort_all();
     }
 }
 

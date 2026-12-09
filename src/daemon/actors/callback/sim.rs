@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::TimeZone;
-use ractor::{Actor, ActorProcessingErr, ActorRef};
+use ractor::{Actor, ActorProcessingErr, ActorRef, SupervisionEvent};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -106,8 +106,9 @@ struct World {
     received: BTreeMap<(usize, u64), u32>,
     /// The daemon life of each event's last knock
     knocked_in: BTreeMap<(usize, u64), u32>,
-    /// Knocks in flight per task
-    knocking: BTreeMap<usize, u32>,
+    /// Knocks in flight per task and daemon life; an aborted worker's knock
+    /// stays counted under its ended life until the runtime drops it
+    knocking: BTreeMap<(usize, u32), u32>,
     violations: Vec<String>,
     trace: Vec<String>,
 }
@@ -129,11 +130,13 @@ type Shared = Arc<Mutex<World>>;
 struct Knocking {
     world: Shared,
     task: usize,
+    life: u32,
 }
 
 impl Knocking {
     fn start(world: &Shared, guard: &mut World, task: usize) -> Self {
-        let count = guard.knocking.entry(task).or_default();
+        let life = guard.life;
+        let count = guard.knocking.entry((task, life)).or_default();
         *count += 1;
         if *count > 1 {
             guard.violate(format!("two knocks on task#{task}'s thread at once"));
@@ -141,6 +144,18 @@ impl Knocking {
         Self {
             world: Arc::clone(world),
             task,
+            life,
+        }
+    }
+
+    /// An aborted worker never runs again, but its knock is dropped only when
+    /// the runtime gets to it; one that answers outlived its actor
+    fn answer(&self, world: &mut World) {
+        if self.life != world.life {
+            world.violate(format!(
+                "task#{} got a knock from daemon life {} answered in life {}",
+                self.task, self.life, world.life
+            ));
         }
     }
 }
@@ -148,7 +163,7 @@ impl Knocking {
 impl Drop for Knocking {
     fn drop(&mut self) {
         let mut world = lock(&self.world);
-        if let Some(count) = world.knocking.get_mut(&self.task) {
+        if let Some(count) = world.knocking.get_mut(&(self.task, self.life)) {
             *count = count.saturating_sub(1);
         }
     }
@@ -186,7 +201,7 @@ fn identify(line: &str) -> Option<(TaskId, u64)> {
 }
 
 async fn knock(shared: &Shared, line: String) -> Result<AttemptOutcome, AppError> {
-    let (key, answer, latency, _knocking) = {
+    let (key, answer, latency, knocking) = {
         let mut world = lock(shared);
         let Some((task, seq)) = identify(&line) else {
             world.violate(format!("the thread got a line it cannot read: {line}"));
@@ -229,6 +244,7 @@ async fn knock(shared: &Shared, line: String) -> Result<AttemptOutcome, AppError
     // the daemon may die here, before the thread sees anything
     tokio::time::sleep(latency).await;
     let mut world = lock(shared);
+    knocking.answer(&mut world);
     let (task, seq) = key;
     world.trace.push(format!(
         "task#{task} event {seq}: knock answered {answer:?}"
@@ -348,12 +364,44 @@ impl Actor for SlowStore {
     }
 }
 
+/// Stands where the daemon supervisor would: it keeps each ended callback
+/// actor's event until it stops, and ractor hands a gracefully stopped
+/// actor's state over in that event, so the state outlives the actor as it
+/// does under a busy supervisor
+struct Keeper;
+
+impl Actor for Keeper {
+    type Msg = ();
+    type State = Vec<SupervisionEvent>;
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<()>,
+        (): (),
+    ) -> Result<Vec<SupervisionEvent>, ActorProcessingErr> {
+        Ok(Vec::new())
+    }
+
+    async fn handle_supervisor_evt(
+        &self,
+        _: ActorRef<()>,
+        event: SupervisionEvent,
+        kept: &mut Vec<SupervisionEvent>,
+    ) -> Result<(), ActorProcessingErr> {
+        kept.push(event);
+        Ok(())
+    }
+}
+
 /// One daemon life's actors
 struct Daemon {
     store: ActorRef<StoreMsg>,
     store_handle: JoinHandle<()>,
     slow: ActorRef<StoreMsg>,
     slow_handle: JoinHandle<()>,
+    keeper: ActorRef<()>,
+    keeper_handle: JoinHandle<()>,
     callback: ActorRef<CallbackMsg>,
     callback_handle: JoinHandle<()>,
 }
@@ -380,19 +428,22 @@ impl Daemon {
         )
         .await
         .map_err(text)?;
-        let (callback, callback_handle) = spawn_callback(shared, home, &slow).await?;
+        let (keeper, keeper_handle) = Actor::spawn(None, Keeper, ()).await.map_err(text)?;
+        let (callback, callback_handle) = spawn_callback(shared, home, &slow, &keeper).await?;
         Ok(Self {
             store,
             store_handle,
             slow,
             slow_handle,
+            keeper,
+            keeper_handle,
             callback,
             callback_handle,
         })
     }
 
-    /// Restart the callback actor alone; a kill skips `post_stop`, as a
-    /// panic does, so workers must die with the actor's state, not its hooks
+    /// Restart the callback actor alone, by a graceful stop or by a panic,
+    /// which skips `post_stop`, so workers must die with the actor's state too
     async fn restart_callback(
         &mut self,
         shared: &Shared,
@@ -401,10 +452,12 @@ impl Daemon {
     ) -> Result<(), String> {
         match halt {
             Halt::Stop => self.callback.stop(None),
-            Halt::Kill => self.callback.kill(),
+            Halt::Crash => self.callback.cast(CallbackMsg::Crash).map_err(text)?,
         }
         let _ = (&mut self.callback_handle).await;
-        (self.callback, self.callback_handle) = spawn_callback(shared, home, &self.slow).await?;
+        lock(shared).life += 1;
+        (self.callback, self.callback_handle) =
+            spawn_callback(shared, home, &self.slow, &self.keeper).await?;
         Ok(())
     }
 
@@ -412,6 +465,8 @@ impl Daemon {
     async fn stop(self) {
         self.callback.stop(None);
         let _ = self.callback_handle.await;
+        self.keeper.stop(None);
+        let _ = self.keeper_handle.await;
         self.slow.stop(None);
         let _ = self.slow_handle.await;
         self.store.stop(None);
@@ -419,13 +474,14 @@ impl Daemon {
     }
 }
 
-/// How a callback-only restart ends the old actor
+/// How a callback-only restart ends the old actor: the two ways the daemon's
+/// callback actor ends, since the daemon never kills it
 #[derive(Debug, Clone, Copy)]
 enum Halt {
     /// A graceful stop, which runs `post_stop`
     Stop,
-    /// A kill, which skips `post_stop`
-    Kill,
+    /// A panic in its handler, which skips `post_stop`
+    Crash,
 }
 
 /// Start a callback actor that dispatches every inbox with an unsettled event,
@@ -434,8 +490,9 @@ async fn spawn_callback(
     shared: &Shared,
     home: &Home,
     slow: &ActorRef<StoreMsg>,
+    keeper: &ActorRef<()>,
 ) -> Result<(ActorRef<CallbackMsg>, JoinHandle<()>), String> {
-    let (callback, handle) = Actor::spawn(
+    let (callback, handle) = Actor::spawn_linked(
         None,
         CallbackActor,
         CallbackArgs {
@@ -447,6 +504,7 @@ async fn spawn_callback(
             waiters: WaiterRegistry::spawn(None).await.map_err(text)?,
             door: ThreadDoor::Simulated(Arc::new(Threads(Arc::clone(shared)))),
         },
+        keeper.get_cell(),
     )
     .await
     .map_err(text)?;
@@ -655,20 +713,18 @@ async fn simulate(seed: u64) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(pause)).await;
         match roll {
             0..3 => {
-                {
-                    let mut world = lock(&shared);
-                    world.life += 1;
-                    world.trace.push(format!("step {step}: restart"));
-                }
+                lock(&shared).trace.push(format!("step {step}: restart"));
                 daemon.stop().await;
+                // a new life starts once the old actors are gone, so a knock
+                // the old one made while stopping still counts as its own
+                lock(&shared).life += 1;
                 daemon = Daemon::start(&shared, &home, clock).await?;
             }
             3..6 => {
                 let halt = {
                     let mut world = lock(&shared);
-                    world.life += 1;
                     let halt = if world.rng.chance(50) {
-                        Halt::Kill
+                        Halt::Crash
                     } else {
                         Halt::Stop
                     };
