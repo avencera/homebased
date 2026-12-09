@@ -52,8 +52,6 @@ use crate::store::PoolInsert;
 pub(crate) use sizing::PlacementLocks;
 use sizing::{LiveSlots, SizingLimits, SizingReads};
 
-#[cfg(test)]
-mod sim;
 mod sizing;
 
 /// Socket routes that change pools: create and release
@@ -1807,3 +1805,6 @@ fn local_reason(state: &MachineState) -> Option<ReleaseReason> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod sim;
