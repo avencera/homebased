@@ -35,9 +35,6 @@ pub struct FakeLease {
     pub renewals: u32,
     /// When the machine or the client asked to release it
     pub release_asked_at: Option<DateTime<Utc>>,
-    /// While the provider still works on a slow create: when it answers,
-    /// and whether it fails
-    pub provisioning: Option<(DateTime<Utc>, bool)>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,15 +55,8 @@ struct State {
     runs: BTreeMap<String, FakeRun>,
     leases: Vec<FakeLease>,
     next: u64,
-    /// New machine creates the provider fails, answered `201` with the
-    /// lease already releasing, as cloudlease does
-    failing_creates: u32,
     /// Status and code every new machine create is refused with
     refuse_creates: Option<(u16, &'static str)>,
-    /// New machine creates answered `503 busy` while the provider is still
-    /// working, as when cloudlease's answer is lost; the lease shows
-    /// `provisioning` for a few seconds before its outcome
-    slow_creates: u32,
     /// Time from a lease's create to its first heartbeat deadline; 60
     /// seconds unless a test sets it
     boot_grace: Option<Duration>,
@@ -107,24 +97,6 @@ impl FakeCloudlease {
 
     pub fn base(&self) -> &str {
         &self.base
-    }
-
-    /// Lose every run and lease, as a cloudlease that no longer has them
-    pub fn forget_runs(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.runs.clear();
-        state.leases.clear();
-    }
-
-    /// Let the provider fail the next `count` machine creates
-    pub fn fail_creates(&self, count: u32) {
-        self.state.lock().unwrap().failing_creates = count;
-    }
-
-    /// Lose the answers of the next `count` machine creates, which stay
-    /// `provisioning` for a few seconds
-    pub fn slow_creates(&self, count: u32) {
-        self.state.lock().unwrap().slow_creates = count;
     }
 
     /// Refuse every new machine create with `status` and `code`, as a run
@@ -193,18 +165,6 @@ impl FakeCloudlease {
 fn advance(state: &mut State) {
     let now = Utc::now();
     for lease in &mut state.leases {
-        if let Some((until, failed)) = lease.provisioning {
-            if now < until {
-                continue;
-            }
-            lease.provisioning = None;
-            lease.state = "running";
-            if failed {
-                lease.state = "releasing";
-                lease.release = Some(("create_failed".into(), "cloudlease"));
-            }
-            continue;
-        }
         if lease.state == "releasing" {
             lease.state = "released";
             lease.gone_at = Some(now);
@@ -354,7 +314,7 @@ fn route(
             }
             state.next += 1;
             let now = Utc::now();
-            let mut lease = FakeLease {
+            let lease = FakeLease {
                 lease_id: format!("lease-{}", state.next),
                 run_id: found.run_id.clone(),
                 request_id: request,
@@ -370,21 +330,7 @@ fn route(
                 gone_at: None,
                 renewals: 0,
                 release_asked_at: None,
-                provisioning: None,
             };
-            let failed = state.failing_creates > 0;
-            state.failing_creates = state.failing_creates.saturating_sub(1);
-            if state.slow_creates > 0 {
-                state.slow_creates -= 1;
-                lease.state = "provisioning";
-                lease.provisioning = Some((now + Duration::seconds(3), failed));
-                state.leases.push(lease);
-                return error(503, "busy");
-            }
-            if failed {
-                lease.state = "releasing";
-                lease.release = Some(("create_failed".into(), "cloudlease"));
-            }
             let answer = lease_json(&lease);
             state.leases.push(lease);
             (201, answer)
