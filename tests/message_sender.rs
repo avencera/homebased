@@ -1237,11 +1237,12 @@ fn a_send_the_daemon_stays_busy_through_fails_with_the_message_id_to_retry() {
     assert_eq!(deliveries(&receiver, "Pause the deploy"), 1);
 
     // a schedule saved through busy answers names its exact time, so the
-    // retry asks for the same message rather than a later one
+    // retry asks for the same message rather than a later one, even once
+    // that time has passed
     local
         .proxy
         .always_busy("/v1/messages/schedule", Busy::After);
-    let failed = local.send(thread, "Check the deploy", &["--in", "1h"]);
+    let failed = local.send(thread, "Check the deploy", &["--in", "1s"]);
     let error = error_json(&failed)["error"].clone();
     assert_eq!(error["code"], "message_delivery_failed", "{error}");
     let message = error["message"].as_str().unwrap();
@@ -1252,11 +1253,27 @@ fn a_send_the_daemon_stays_busy_through_fails_with_the_message_id_to_retry() {
     let again: Vec<&str> = again.split_whitespace().collect();
     assert_eq!(again.len(), 4, "{again:?}");
     assert_eq!((again[0], again[2]), ("--message-id", "--at"), "{again:?}");
+    let due = chrono::DateTime::parse_from_rfc3339(again[3]).unwrap();
+    while chrono::Utc::now() <= due {
+        thread::sleep(Duration::from_millis(50));
+    }
     local.proxy.clear("/v1/messages/schedule");
     let scheduled = succeeded(&local.send(thread, "Check the deploy", &again));
     assert_eq!(scheduled["message"]["request"]["message_id"], again[1]);
-    let listed = succeeded(&local.cli(&["--json", "message", "scheduled"]));
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            scheduled_message(&local, again[1])["state"]["state"] == "delivered"
+        }),
+        "{}",
+        scheduled_message(&local, again[1])
+    );
+    let listed = succeeded(&local.cli(&["--json", "message", "scheduled", "--all"]));
     assert_eq!(listed["messages"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(deliveries(&receiver, "Check the deploy"), 1);
+
+    // a time that has passed is refused without a message UUID to retry
+    let past = local.send(thread, "Too late", &["--at", again[3]]);
+    assert_eq!(error_json(&past)["error"]["code"], "usage");
 }
 
 fn http_ready_at(address: &str) -> bool {

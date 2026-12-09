@@ -64,7 +64,9 @@ an immediate send once it is due, looking the destination up then; under T3,
 message. The destination is also checked when the message is scheduled. The
 CLI retries a schedule the daemon answers `daemon_busy` with the same time, and
 one it stays busy through fails with `message_delivery_failed`, naming the
-`--message-id` and exact `--at` to retry with. At the due time a `daemon_busy`
+`--message-id` and exact `--at` to retry with; with `--message-id`, an `--at`
+that has passed is accepted, and a message that was never saved then goes out
+at once. At the due time a `daemon_busy`
 send is tried again within seconds; a send that still fails with
 `daemon_busy` or another retryable error is retried under the same message
 UUID with backoff from 30 seconds to 15 minutes, for up to 24 hours after the

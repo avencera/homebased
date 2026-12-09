@@ -14,7 +14,7 @@ use crate::error::AppError;
 use crate::machine::MachineId;
 use crate::message::schedule::{
     ScheduleMessageRequest, ScheduledMessage, ScheduledMessageList, ScheduledMessageResponse,
-    ScheduledState, parse_at, parse_in,
+    ScheduledState, parse_at, parse_in, parse_retry_at,
 };
 use crate::message::{
     MessageId, MessageSendRequest, MessageSendResponse, MessageSourceSelector, MessageTarget,
@@ -82,7 +82,9 @@ pub struct SendFlags {
     ///
     /// This machine's daemon holds the message and sends it then, looking
     /// the destination up at that time. If this machine is off at that
-    /// time, it goes out once the daemon is back.
+    /// time, it goes out once the daemon is back. With `--message-id`, a
+    /// time that has passed is allowed, so a retry can name the time the
+    /// first attempt asked for.
     #[arg(long, conflicts_with = "in_")]
     at: Option<String>,
     /// Send after this long instead of now, such as `20m` or `2h30m`.
@@ -160,7 +162,7 @@ pub async fn run(ctx: &Ctx, command: MessageCommand) -> Result<ExitCode, AppErro
                 source_thread,
                 source_task,
             } = *flags;
-            let when = when(at.as_deref(), in_.as_deref())?;
+            let when = when(at.as_deref(), in_.as_deref(), message_id.is_some())?;
             send(
                 ctx,
                 SendArgs {
@@ -191,9 +193,12 @@ pub async fn run(ctx: &Ctx, command: MessageCommand) -> Result<ExitCode, AppErro
     }
 }
 
-fn when(at: Option<&str>, in_: Option<&str>) -> Result<When, AppError> {
+/// When to send; `retry` is an explicit retry under `--message-id`, whose
+/// `--at` may have passed while the daemon was busy
+fn when(at: Option<&str>, in_: Option<&str>, retry: bool) -> Result<When, AppError> {
     match (at, in_) {
         (None, None) => Ok(When::Now),
+        (Some(at), None) if retry => Ok(When::At(parse_retry_at(at, &Local::now())?)),
         (Some(at), None) => Ok(When::At(parse_at(at, &Local::now())?)),
         (None, Some(after)) => Ok(When::At(parse_in(after, Utc::now())?)),
         (Some(_), Some(_)) => Err(AppError::Usage {

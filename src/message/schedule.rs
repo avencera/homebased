@@ -465,6 +465,29 @@ fn next_retry(
 /// `usage` for text in none of these forms, a local time the zone skips, or a
 /// date and time that is not after `now`
 pub fn parse_at<Tz: TimeZone>(raw: &str, now: &DateTime<Tz>) -> Result<DateTime<Utc>, AppError> {
+    let at = parse_retry_at(raw, now)?;
+    if at <= now.with_timezone(&Utc) {
+        return Err(AppError::Usage {
+            message: format!("--at {raw} is not in the future"),
+        });
+    }
+    Ok(at)
+}
+
+/// Read `--at` as [`parse_at`] does, but allow a time that has passed
+///
+/// An explicit retry of a schedule, under its `--message-id`, must name the
+/// time the first attempt asked for, which may have passed while the daemon
+/// was busy: the daemon then returns the message it saved, or sends one it
+/// never saved at once
+///
+/// # Errors
+///
+/// `usage` for text in none of the forms or a local time the zone skips
+pub fn parse_retry_at<Tz: TimeZone>(
+    raw: &str,
+    now: &DateTime<Tz>,
+) -> Result<DateTime<Utc>, AppError> {
     let text = raw.trim();
     let at = if let Ok(at) = DateTime::parse_from_rfc3339(text) {
         at.with_timezone(&Utc)
@@ -484,11 +507,6 @@ pub fn parse_at<Tz: TimeZone>(raw: &str, now: &DateTime<Tz>) -> Result<DateTime<
     } else {
         return Err(bad_at(raw));
     };
-    if at <= now.with_timezone(&Utc) {
-        return Err(AppError::Usage {
-            message: format!("--at {raw} is not in the future"),
-        });
-    }
     Ok(at)
 }
 
