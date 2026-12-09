@@ -13,19 +13,20 @@ use std::time::Duration;
 use chrono::Utc;
 use tokio::task::{Id as TaskJoinId, JoinSet};
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::AppState;
 use super::actors::store::{StoreChanges, instant_at};
 use super::actors::{StoreMsg, call};
 use super::message_sender::{self, Timing};
+use crate::busy_retry::{BusyRetry, busy};
 use crate::domain::API_VERSION;
 use crate::error::AppError;
-use crate::message::MessageId;
 use crate::message::schedule::{
     AttemptOutcome, MAX_IN_FLIGHT, ScheduleMessageRequest, ScheduledMessage, ScheduledMessageList,
     ScheduledState,
 };
+use crate::message::{MessageId, send_retryable};
 
 /// How soon the loop looks again after a store call failed
 const RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -42,7 +43,7 @@ pub(super) async fn schedule(
 ) -> Result<ScheduledMessage, AppError> {
     request.validate()?;
     if let Err(error) = message_sender::resolve_target(state, &request.request.target).await
-        && !error.retryable()
+        && !send_retryable(&error)
     {
         return Err(error);
     }
@@ -182,8 +183,19 @@ async fn attempt(state: AppState, message: ScheduledMessage) -> (TaskJoinId, Mes
     let task_id = tokio::task::id();
     let id = message.id();
     // while this task is alive, `id` stays in `InFlight` and the store never
-    // reclaims or cancels its `Sending` row, so it can always settle cleanly
-    let outcome = match message_sender::send(&state, message.request, Timing::Scheduled).await {
+    // reclaims or cancels its `Sending` row, so it can always settle cleanly.
+    // A short stall is retried here under the same message UUID, so a due
+    // message, such as a stop, still goes out within seconds rather than at
+    // the next backoff step
+    let request = &message.request;
+    let sent = BusyRetry::daemon()
+        .run(
+            busy,
+            |error, delay| debug!(%id, "scheduled message attempt: {error}; retrying in {delay:?}"),
+            || message_sender::send(&state, request.clone(), Timing::Scheduled),
+        )
+        .await;
+    let outcome = match sent {
         Ok(response) => AttemptOutcome::Delivered(response),
         Err(error) => AttemptOutcome::Failed(error),
     };

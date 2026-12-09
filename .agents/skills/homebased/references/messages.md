@@ -50,7 +50,8 @@ homebased message cancel <message-uuid>
 - `--self` is the T3 thread when T3 runs you (`T3CODE_THREAD_ID`), so a new session T3 starts for it meanwhile still gets the message; otherwise it is your Claude Code session or Codex thread. A message to your own thread is allowed only when scheduled.
 - **This machine's daemon holds the message** and sends it then through the same path as an immediate send, looking up the destination at that time (no more than about a second late). If this machine is off or its daemon is stopped at that time, the message goes out once the daemon is back.
 - The destination is also looked up when you schedule, so a wrong machine or thread fails right away. A lookup that a retry could fix, such as a peer that is asleep, does not stop the schedule.
-- A send that fails with a retryable error (`message_outcome_unknown`, `message_delivery_failed`, an unreachable machine) is retried under the same message UUID after 30 s, doubling to at most 15 min, until 24 h after the due time; then it, like any other failure, is `failed`. Nothing tells the sender about a failure; check `message scheduled --all`.
+- The CLI retries a schedule that gets `daemon_busy` for ~90 s with the same time; if the daemon stays busy it fails with `message_delivery_failed`, whose message gives the exact `--message-id <uuid> --at <time>` to retry with (a fresh `--in` would ask for a different time and fail with `message_conflict`).
+- At the due time a `daemon_busy` send is retried within seconds (1, 2, 4 s). A send that still fails with `daemon_busy` or another retryable error (`message_outcome_unknown`, `message_delivery_failed`, an unreachable machine) is retried under the same message UUID after 30 s, doubling to at most 15 min, until 24 h after the due time; then it, like any other failure, is `failed`. Nothing tells the sender about a failure; check `message scheduled --all`.
 - The JSON response is `{api_version, message}`; `message.state.state` is `waiting`, `sending`, `delivered`, `failed`, or `cancelled`. Cancel works only while `waiting` (`scheduled_message_closed` otherwise; `scheduled_message_not_found` for an unknown UUID).
 - Scheduling with the same `--message-id` and identical content returns the saved message; different content fails with `message_conflict`.
 - `--steer` still applies at delivery: by default a message to a busy thread waits for its turn to end.
@@ -99,6 +100,7 @@ message_id="$(uuidgen)"
 homebased --json message send --machine code --thread <ref> --message "..." --message-id "$message_id"
 ```
 
+- `daemon_busy` from the local daemon is retried by the CLI itself for ~90 s under the same message UUID. If it persists, the send fails with `message_delivery_failed` whose `input.message_id` (and message text) names the UUID to retry with; it may still have been delivered.
 - Retry `message_outcome_unknown` or `message_delivery_failed` with the **exact same** `--message-id`, destination, source, body, and options. The sender pins the resolved machine UUID and destination thread so retries cannot drift; a saved receipt suppresses duplicates.
 - Reusing `--message-id` with changed content fails with `message_conflict`.
 - Deduplicate incoming messages by `message_id` in case the receiver stopped after accepting but before saving the receipt.

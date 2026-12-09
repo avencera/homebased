@@ -3,10 +3,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use clap::{Args, Subcommand};
 use uuid::Uuid;
 
+use crate::busy_retry::{BusyRetry, busy};
 use crate::client::Client;
 use crate::domain::{API_VERSION, ActiveTurn, TaskId, ThreadId};
 use crate::error::AppError;
@@ -240,7 +241,13 @@ async fn send(ctx: &Ctx, args: SendArgs) -> Result<ExitCode, AppError> {
     if let When::At(deliver_at) = args.when {
         return schedule(ctx, &client, request, deliver_at).await;
     }
-    let response: MessageSendResponse = client.post_json("/v1/messages/send", &request).await?;
+    let retry = BusyRetry::cli();
+    let response: MessageSendResponse = retry
+        .run(busy, ctx.retry_notice(), || {
+            client.post_json("/v1/messages/send", &request)
+        })
+        .await
+        .map_err(|error| still_busy(error, &retry, request.message_id, None))?;
     validate_response(&request, &response)?;
 
     let value = serde_json::to_value(&response)?;
@@ -423,8 +430,15 @@ async fn schedule(
         deliver_at,
         request,
     };
-    let response: ScheduledMessageResponse =
-        client.post_json("/v1/messages/schedule", &body).await?;
+    // the time is fixed before the first attempt, so a retry of `--in` asks
+    // for the same message rather than a later one
+    let retry = BusyRetry::cli();
+    let response: ScheduledMessageResponse = retry
+        .run(busy, ctx.retry_notice(), || {
+            client.post_json("/v1/messages/schedule", &body)
+        })
+        .await
+        .map_err(|error| still_busy(error, &retry, body.request.message_id, Some(deliver_at)))?;
     if response.api_version != API_VERSION || !response.message.same_request(&body) {
         return Err(AppError::Internal {
             message: "the daemon saved a scheduled message that does not match the request".into(),
@@ -443,6 +457,34 @@ async fn schedule(
         ),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The error for a send or schedule the daemon stayed busy through, naming
+/// the message UUID that an explicit retry must reuse, since the daemon may
+/// still finish an earlier attempt
+fn still_busy(
+    error: AppError,
+    retry: &BusyRetry,
+    id: MessageId,
+    deliver_at: Option<DateTime<Utc>>,
+) -> AppError {
+    if !busy(&error) {
+        return error;
+    }
+    let again = match deliver_at {
+        Some(at) => format!(
+            "--message-id {id} --at {}",
+            at.to_rfc3339_opts(SecondsFormat::Millis, true)
+        ),
+        None => format!("--message-id {id}"),
+    };
+    AppError::MessageDeliveryFailed {
+        id,
+        message: format!(
+            "the daemon stayed busy through {} attempts and may still finish one; retry with {again}",
+            retry.attempts()
+        ),
+    }
 }
 
 async fn scheduled(ctx: &Ctx, all: bool) -> Result<ExitCode, AppError> {

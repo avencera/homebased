@@ -297,8 +297,9 @@ impl ScheduledMessage {
 
     /// Record how the in-flight attempt ended
     ///
-    /// A failure a retry can fix waits for the next backoff step while that
-    /// step is inside [`RETRY_WINDOW`]; any other failure is final
+    /// A failure a retry can fix (see [`super::send_retryable`]) waits for the
+    /// next backoff step while that step is inside [`RETRY_WINDOW`]; any other
+    /// failure is final
     ///
     /// # Errors
     ///
@@ -321,7 +322,7 @@ impl ScheduledMessage {
                 destination_thread: response.destination_thread,
             },
             AttemptOutcome::Failed(error) => {
-                let retry = if error.retryable() {
+                let retry = if super::send_retryable(&error) {
                     next_retry(attempt, self.deliver_at, now)
                 } else {
                     None
@@ -798,6 +799,26 @@ mod tests {
             message.state,
             ScheduledState::Failed { attempts: 9, .. }
         ));
+    }
+
+    #[test]
+    fn a_busy_daemon_backs_off_instead_of_failing_the_message() {
+        let due = utc("2026-12-04T22:30:00Z");
+        let mut message = scheduled(due);
+        message.claim(due).expect("due");
+        message
+            .settle(AttemptOutcome::Failed(AppError::DaemonBusy), due)
+            .expect("settle");
+        let ScheduledState::Waiting {
+            failed_attempts: 1,
+            next_attempt_at,
+            last_error: Some(error),
+        } = &message.state
+        else {
+            panic!("expected waiting, got {:?}", message.state);
+        };
+        assert_eq!(*next_attempt_at, due + chrono::TimeDelta::seconds(30));
+        assert_eq!(error.code, "daemon_busy");
     }
 
     #[test]

@@ -226,7 +226,9 @@ text of `--file` (`-` reads stdin), up to 16 KiB in all, to the parent as a
 `HOMEBASED_MESSAGE` whose body starts `Report from child thread thread_<id>:`.
 The report is saved first, under a message UUID derived from the link and the
 report's number, so a retry or a daemon restart finishes the same report and
-never sends a second. A child sends at most one report per T3 run: when a later
+never sends a second. The CLI itself sends the same report again for about 90
+seconds while the daemon answers `daemon_busy`, and then fails with
+`daemon_busy`; running the same command again is safe. A child sends at most one report per T3 run: when a later
 run reopens a reported child, such as one a user message started, a report
 from it goes as a follow-up report (`seq` 1, 2, and so on) whose body starts
 `Follow-up report from child thread thread_<id>:`, once the report before it

@@ -1,6 +1,7 @@
 //! Child threads end to end: `t3 launch --child`, the parent's view of its
 //! children, `thread report`, and the settle that follows, against a fake T3
 
+use super::busy_proxy::{Busy, BusyProxy};
 use super::fake_t3::{FakeT3, ask, install_t3, set_run};
 use super::{Harness, wait_until};
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
@@ -453,6 +454,57 @@ fn a_report_whose_delivery_is_unknown_goes_again_as_the_same_message() {
         .map(|attempt| attempt["commandId"].as_str().unwrap())
         .collect();
     assert_eq!(commands.len(), 1, "{attempts:?}");
+    assert_eq!(h.t3_context(PARENT.0)["state"], "idle");
+}
+
+#[test]
+fn a_report_the_daemon_answers_busy_reaches_the_parent_once_or_fails_cleanly() {
+    const PATH: &str = "/v1/threads/report";
+    let (h, t3) = child_harness();
+    let child = launched_thread(&h.launch_child(PARENT, "Fix the flaky upload test"));
+    h.child_agent(&child, CHILD_SESSION);
+    h.child_run(&child, "run-c-1", "running");
+    let body = "Fixed the race in the upload retry";
+    // the child's CLI reaches its daemon only through the proxy
+    let busied = tempfile::TempDir::new().unwrap();
+    let proxy = BusyProxy::unix(
+        &busied.path().join(homebased::home::SOCK_NAME),
+        &h.home.join(homebased::home::SOCK_NAME),
+    );
+    let report = || {
+        h.cmd()
+            .env("HOMEBASED_HOME", busied.path())
+            .env(homebased::busy_retry::TEST_DELAY_MS_ENV, "20")
+            .env("T3CODE_THREAD_ID", &child)
+            .env("CODEX_THREAD_ID", CHILD_SESSION)
+            .args(["--json", "thread", "report", "--summary", body])
+            .output()
+            .unwrap()
+    };
+
+    // a daemon that never gets to the report fails it as busy after every
+    // attempt, and nothing reaches the parent
+    proxy.always_busy(PATH, Busy::Before);
+    failed(&report(), 1, "daemon_busy");
+    let attempts = proxy.bodies(PATH);
+    assert_eq!(attempts.len(), 7, "{attempts:?}");
+    assert!(attempts.iter().all(|attempt| attempt["body"] == body));
+    assert!(messages_to(&t3, PARENT.0).is_empty());
+    proxy.clear(PATH);
+
+    // a daemon that saves and sends the report but answers busy twice: the
+    // retry finishes the saved report, so the parent hears it once
+    proxy.busy(PATH, &[Busy::After, Busy::After]);
+    let reported = succeeded(&report());
+    assert_eq!(reported["resumed"], true, "{reported}");
+    assert_eq!(reported["report"]["stage"], "settle_pending", "{reported}");
+    assert_eq!(proxy.bodies(PATH).len(), 10);
+    let delivered = messages_to(&t3, PARENT.0);
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert!(
+        delivered[0]["text"].as_str().unwrap().contains(body),
+        "{delivered:?}"
+    );
     assert_eq!(h.t3_context(PARENT.0)["state"], "idle");
 }
 

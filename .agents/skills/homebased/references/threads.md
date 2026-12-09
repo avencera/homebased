@@ -120,7 +120,7 @@ homebased --json thread report --summary "<report>" [--file report.md] [--stop-c
 
 - `--file` appends a file (or `-` for stdin) after a blank line; max 16 KiB total.
 - Refused (`thread_report_refused`, exit 5) if open work remains (`input.open` kinds: `task`, `job`, `owed_events`, `hold`, `subagent`, `child`, `unconfirmed`). `--stop-children` stops unreported children if they are the only open work (stopping nothing if the report itself fails validation).
-- Saved before sending so retries/restarts finish the same report (`resumed: true`); after `message_delivery_failed` or a `sending` stage, run the same command again. Max one report per T3 run; different text in the same run (`same_run`) or while previous report is `undelivered` fails with `thread_report_conflict` (exit 5). A later reopened turn can send a follow-up report (`seq` 1, 2, ...).
+- Saved before sending so retries/restarts finish the same report (`resumed: true`); after `message_delivery_failed`, `daemon_busy`, or a `sending` stage, run the same command again. The CLI already retries `daemon_busy` for ~90 s with the same text before failing. Max one report per T3 run; different text in the same run (`same_run`) or while previous report is `undelivered` fails with `thread_report_conflict` (exit 5). A later reopened turn can send a follow-up report (`seq` 1, 2, ...).
 - Result `report`: `link`, `parent`, `child`, `seq`, `message_id`, `created_at`, `sent_at`, `stage` (`sending`, `settle_pending`, `sent`, `settled`). After the turn ends, homebased settles the child unless a newer run/message intervened.
 - Fails with `not_child_thread` (exit 5) outside a linked child thread, or `usage` outside a turn / before a session exists.
 

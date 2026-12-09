@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::{ArgGroup, Args, Subcommand};
 
+use crate::busy_retry::{BusyRetry, busy};
 use crate::child_thread::{
     DetachNotice, ReportStageKind, ThreadDetachRequest, ThreadDetachResponse, ThreadReportRequest,
     ThreadReportResponse,
@@ -501,8 +502,13 @@ pub async fn run(ctx: &Ctx, command: ThreadCommand) -> Result<ExitCode, AppError
                 body,
                 stop_children,
             };
-            let response: ThreadReportResponse =
-                client.post_json("/v1/threads/report", &request).await?;
+            // the same text again resumes the report an earlier attempt saved,
+            // so a retry never sends the parent a second message
+            let response: ThreadReportResponse = BusyRetry::cli()
+                .run(busy, ctx.retry_notice(), || {
+                    client.post_json("/v1/threads/report", &request)
+                })
+                .await?;
             print_report(ctx, &response)
         }
         ThreadCommand::Detach { reference, machine } => {

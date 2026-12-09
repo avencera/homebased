@@ -32,6 +32,11 @@ use uuid::Uuid;
 #[path = "support/worker_cleanup.rs"]
 mod worker_cleanup;
 
+#[path = "support/busy_proxy.rs"]
+mod busy_proxy;
+
+use busy_proxy::{Busy, BusyProxy};
+
 struct Daemon {
     _dir: TempDir,
     state_home: PathBuf,
@@ -1013,6 +1018,245 @@ fn worker_message_reaches_a_running_claude_worker_on_its_execution_machine() {
         .filter(|call| call.contains("HOMEBASED_MESSAGE"))
         .count();
     assert_eq!(messages, 1);
+}
+
+/// A CLI state home whose socket is a busy proxy in front of `daemon`'s own
+struct Busied<'a> {
+    daemon: &'a Daemon,
+    home: TempDir,
+    proxy: BusyProxy,
+}
+
+impl<'a> Busied<'a> {
+    fn new(daemon: &'a Daemon) -> Self {
+        let home = TempDir::new().unwrap();
+        let proxy = BusyProxy::unix(
+            &home.path().join(homebased::home::SOCK_NAME),
+            &daemon.state_home.join(homebased::home::SOCK_NAME),
+        );
+        Self {
+            daemon,
+            home,
+            proxy,
+        }
+    }
+
+    /// Run the CLI against the proxy, with retries a few milliseconds apart
+    fn cli(&self, args: &[&str]) -> Output {
+        self.daemon
+            .command()
+            .env("HOMEBASED_HOME", self.home.path())
+            .env(homebased::busy_retry::TEST_DELAY_MS_ENV, "20")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// Send `message` to `thread` on the receiver, now or after `later`
+    fn send(&self, thread: ThreadId, message: &str, later: &[&str]) -> Output {
+        let thread = thread.to_string();
+        let mut args = vec![
+            "--json",
+            "message",
+            "send",
+            "--machine",
+            "receiver",
+            "--thread",
+            &thread,
+            "--message",
+            message,
+            "--source-thread",
+            "018f0a48-f0ef-7d12-8f01-000000000001",
+        ];
+        args.extend_from_slice(later);
+        self.cli(&args)
+    }
+
+    /// The message UUID of every attempt posted to `path`
+    fn attempt_ids(&self, path: &str) -> Vec<String> {
+        self.proxy
+            .bodies(path)
+            .iter()
+            .map(|body| {
+                body.get("request")
+                    .unwrap_or(body)
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+}
+
+fn succeeded(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    read_json(output)
+}
+
+/// Queue calls on `daemon` that carry `text`
+fn deliveries(daemon: &Daemon, text: &str) -> usize {
+    daemon
+        .queue_calls()
+        .iter()
+        .filter(|call| call.contains(text))
+        .count()
+}
+
+/// The message `id` as `message scheduled --all` lists it
+fn scheduled_message(busied: &Busied, id: &str) -> Value {
+    let listed = succeeded(&busied.cli(&["--json", "message", "scheduled", "--all"]));
+    listed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["request"]["message_id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} is not scheduled: {listed}"))
+}
+
+#[test]
+fn a_busy_daemon_neither_loses_nor_repeats_a_sent_or_scheduled_message() {
+    let sender = Daemon::start("sender");
+    let receiver = Daemon::start("receiver");
+    let peer = BusyProxy::tcp(&receiver.address);
+    add_peer(&sender, &peer.address().parse().unwrap());
+    let cwd = receiver.user_home.join("workspace");
+    fs::create_dir_all(&cwd).unwrap();
+    let thread = ThreadId(Uuid::now_v7());
+    write_session(&receiver.user_home, "busy", thread, &cwd);
+    let local = Busied::new(&sender);
+
+    // the receiver queues the message, but its answer comes back busy, so
+    // the sender's daemon reports busy too and the CLI sends it again
+    peer.busy("/v1/cluster/messages", &[Busy::After]);
+    let sent = succeeded(&local.send(thread, "Stop after the current step", &[]));
+    let ids = local.attempt_ids("/v1/messages/send");
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.iter().all(|id| *id == sent["message_id"]), "{ids:?}");
+    assert_eq!(deliveries(&receiver, "Stop after the current step"), 1);
+
+    // the sender's own daemon is busy before it runs the send, then after it
+    local
+        .proxy
+        .busy("/v1/messages/send", &[Busy::Before, Busy::After]);
+    let sent = succeeded(&local.send(thread, "Rebase onto master", &[]));
+    let ids = local.attempt_ids("/v1/messages/send");
+    assert_eq!(ids.len(), 5, "{ids:?}");
+    assert!(
+        ids[2..].iter().all(|id| *id == sent["message_id"]),
+        "{ids:?}"
+    );
+    assert_eq!(deliveries(&receiver, "Rebase onto master"), 1);
+
+    // the schedule is saved although its answer comes back busy, so the
+    // retry, with the same time, gets the saved message back. At its time the
+    // receiver is busy before the send and then after it; the daemon tries
+    // again within the same attempt instead of failing it
+    local.proxy.busy("/v1/messages/schedule", &[Busy::After]);
+    peer.busy("/v1/cluster/messages", &[Busy::Before, Busy::After]);
+    let scheduled = succeeded(&local.send(thread, "Timed stop", &["--in", "1s"]));
+    let id = scheduled["message"]["request"]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bodies = local.proxy.bodies("/v1/messages/schedule");
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert_eq!(bodies[0], bodies[1]);
+
+    assert!(
+        wait_until(
+            Duration::from_secs(30),
+            || scheduled_message(&local, &id)["state"]["state"] == "delivered"
+        ),
+        "{}",
+        scheduled_message(&local, &id)
+    );
+    assert_eq!(scheduled_message(&local, &id)["state"]["attempts"], 1);
+    assert_eq!(deliveries(&receiver, "Timed stop"), 1);
+    let listed = succeeded(&local.cli(&["--json", "message", "scheduled", "--all"]));
+    assert_eq!(listed["messages"].as_array().unwrap().len(), 1, "{listed}");
+
+    // a receiver that stays busy past the attempt leaves the message waiting
+    // for its next backoff step rather than failed
+    peer.always_busy("/v1/cluster/messages", Busy::Before);
+    let scheduled = succeeded(&local.send(thread, "Second timed stop", &["--in", "1s"]));
+    let id = scheduled["message"]["request"]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            scheduled_message(&local, &id)["state"]["last_error"]["code"] == "daemon_busy"
+        }),
+        "{}",
+        scheduled_message(&local, &id)
+    );
+    let waiting = scheduled_message(&local, &id);
+    assert_eq!(waiting["state"]["state"], "waiting", "{waiting}");
+    assert_eq!(waiting["state"]["failed_attempts"], 1, "{waiting}");
+    assert_eq!(deliveries(&receiver, "Second timed stop"), 0);
+}
+
+#[test]
+fn a_send_the_daemon_stays_busy_through_fails_with_the_message_id_to_retry() {
+    let sender = Daemon::start("sender");
+    let receiver = Daemon::start("receiver");
+    add_peer(&sender, &receiver.address());
+    let cwd = receiver.user_home.join("workspace");
+    fs::create_dir_all(&cwd).unwrap();
+    let thread = ThreadId(Uuid::now_v7());
+    write_session(&receiver.user_home, "busy", thread, &cwd);
+    let local = Busied::new(&sender);
+
+    local.proxy.always_busy("/v1/messages/send", Busy::Before);
+    let failed = local.send(thread, "Pause the deploy", &[]);
+    assert_eq!(failed.status.code(), Some(1));
+    let error = error_json(&failed)["error"].clone();
+    assert_eq!(error["code"], "message_delivery_failed", "{error}");
+    assert_eq!(error["retryable"], true, "{error}");
+    let ids = local.attempt_ids("/v1/messages/send");
+    assert_eq!(ids.len(), 7, "{ids:?}");
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    assert_eq!(error["input"]["message_id"], ids[0]);
+    let hint = format!("retry with --message-id {}", ids[0]);
+    assert!(
+        error["message"].as_str().unwrap().contains(&hint),
+        "{error}"
+    );
+    assert_eq!(deliveries(&receiver, "Pause the deploy"), 0);
+
+    // the retry the error names sends it once the daemon answers
+    local.proxy.clear("/v1/messages/send");
+    let retried = succeeded(&local.send(thread, "Pause the deploy", &["--message-id", &ids[0]]));
+    assert_eq!(retried["message_id"], ids[0]);
+    assert_eq!(deliveries(&receiver, "Pause the deploy"), 1);
+
+    // a schedule saved through busy answers names its exact time, so the
+    // retry asks for the same message rather than a later one
+    local
+        .proxy
+        .always_busy("/v1/messages/schedule", Busy::After);
+    let failed = local.send(thread, "Check the deploy", &["--in", "1h"]);
+    let error = error_json(&failed)["error"].clone();
+    assert_eq!(error["code"], "message_delivery_failed", "{error}");
+    let message = error["message"].as_str().unwrap();
+    let again = message
+        .split("retry with ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{error}"));
+    let again: Vec<&str> = again.split_whitespace().collect();
+    assert_eq!(again.len(), 4, "{again:?}");
+    assert_eq!((again[0], again[2]), ("--message-id", "--at"), "{again:?}");
+    local.proxy.clear("/v1/messages/schedule");
+    let scheduled = succeeded(&local.send(thread, "Check the deploy", &again));
+    assert_eq!(scheduled["message"]["request"]["message_id"], again[1]);
+    let listed = succeeded(&local.cli(&["--json", "message", "scheduled"]));
+    assert_eq!(listed["messages"].as_array().unwrap().len(), 1, "{listed}");
 }
 
 fn http_ready_at(address: &str) -> bool {

@@ -2,6 +2,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod agents;
+pub mod busy_retry;
 pub mod callback;
 pub mod cancellation;
 pub mod child_thread;
