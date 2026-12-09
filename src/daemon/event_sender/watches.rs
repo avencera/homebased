@@ -11,15 +11,11 @@
 //! T3 thread is archived or deleted, and one whose watch ended as
 //! `caller_gone` reach only a connected wait, and settle as suppressed otherwise
 
-use std::collections::HashMap;
-use std::time::Duration;
+use std::future::Future;
 
-use tokio::time::Instant;
-
-use chrono::{DateTime, Utc};
 use tracing::warn;
 
-use super::{ActiveWorkers, Retry, earliest};
+use super::scan::{self, Attempt, Budget, Limits, Outbox, Unsettled};
 use crate::daemon::AppState;
 use crate::daemon::actors::callback::{CallbackMsg, deliver_watch_event, resumption};
 use crate::daemon::actors::store::StoreChanges;
@@ -34,80 +30,54 @@ const MAX_SENDERS: usize = 8;
 /// a task's inbox
 const MAX_ATTEMPTS: u32 = 3;
 
-/// How an attempt that did not settle its event ended
-#[derive(Debug)]
-enum Unsettled {
-    /// A failure that spends one of the event's attempts
-    Retryable(String),
-    /// The caller cannot take the event yet, or the daemon could not try
-    Later(String),
-}
+/// Each watch's next unsettled event
+#[derive(Clone)]
+struct WatchEvents(AppState);
 
-impl From<AppError> for Unsettled {
-    fn from(error: AppError) -> Self {
-        Self::Later(error.to_string())
+impl Outbox for WatchEvents {
+    type Key = WatchId;
+    type Item = (ThreadWatch, WatchEvent);
+
+    const NAME: &'static str = "watch event";
+
+    async fn pending(&self) -> Result<Vec<(WatchId, Self::Item)>, AppError> {
+        let pending = call(&self.0.store, |reply| StoreMsg::PendingWatchEvents {
+            reply,
+        })
+        .await?;
+        Ok(pending
+            .into_iter()
+            .map(|(watch, event)| (watch.id, (watch, event)))
+            .collect())
+    }
+
+    fn position((_, event): &Self::Item) -> u64 {
+        event.seq
+    }
+
+    fn send(
+        &self,
+        _: WatchId,
+        (watch, event): Self::Item,
+        budget: Budget,
+    ) -> impl Future<Output = Attempt> + Send + 'static {
+        let state = self.0.clone();
+        async move { deliver(&state, &watch, &event, budget).await }
     }
 }
 
 /// Send committed watch events for as long as the daemon runs
 pub(crate) async fn run(state: AppState) {
-    let mut retries: HashMap<WatchId, Retry> = HashMap::new();
-    // retryable failures of the event each watch is on, by its seq; kept in
-    // memory, so a restart grants a fresh budget
-    let mut attempts: HashMap<WatchId, (u64, u32)> = HashMap::new();
-    // when the event each watch is on was first deferred, by its seq; like a
-    // task's wait, the limit counts from there, and a restart starts it over
-    let mut waiting: HashMap<WatchId, (u64, DateTime<Utc>)> = HashMap::new();
-    let mut workers: ActiveWorkers<WatchId, Attempt> = ActiveWorkers::default();
     let changes = StoreChanges::subscribe(&state.store).await;
-    let mut next_retry = None;
-    loop {
-        tokio::select! {
-            () = changes.changed_or(next_retry) => {}
-            result = workers.join_next(), if !workers.is_empty() => {
-                if let Some((watch, joined)) = result {
-                    match joined {
-                        Ok((seq, Ok(()))) => {
-                            let _ = seq;
-                            retries.remove(&watch);
-                            attempts.remove(&watch);
-                            waiting.remove(&watch);
-                        }
-                        Ok((seq, Err(unsettled))) => {
-                            let error = match unsettled {
-                                Unsettled::Retryable(error) => {
-                                    let spent = spent(&attempts, watch, seq);
-                                    attempts.insert(watch, (seq, spent + 1));
-                                    error
-                                }
-                                Unsettled::Later(error) => {
-                                    if waiting.get(&watch).is_none_or(|(on, _)| *on != seq) {
-                                        waiting.insert(watch, (seq, state.clock.now()));
-                                    }
-                                    error
-                                }
-                            };
-                            warn!(%watch, "watch event delivery deferred: {error}");
-                            let retry = Retry::after_failure(retries.get(&watch).copied(), Instant::now());
-                            retries.insert(watch, retry);
-                        }
-                        Err(error) => {
-                            warn!(%watch, "watch delivery worker exited abnormally: {error}");
-                            let retry = Retry::after_failure(retries.get(&watch).copied(), Instant::now());
-                            retries.insert(watch, retry);
-                        }
-                    }
-                }
-            }
-        }
-        next_retry = match schedule(&state, &retries, &attempts, &waiting, &mut workers).await {
-            Ok(next) => next,
-            Err(error) => {
-                warn!("watch event scan: {error}");
-                Some(Instant::now() + Duration::from_secs(1))
-            }
-        };
-    }
+    let clock = state.clock;
+    // a caller that never comes back would hold its watch's later events
+    // forever, so a wait ends at the limit task callbacks have
+    let limits = Limits {
+        slots: MAX_SENDERS,
+        attempts: MAX_ATTEMPTS,
+        wait: THREAD_WAIT_LIMIT,
+    };
+    scan::run(WatchEvents(state), changes, clock, limits).await;
 }
 
 /// Whether delivering an event of `watch` would reach a caller that is put away
@@ -143,67 +113,14 @@ async fn caller_put_away(state: &AppState, watch: &ThreadWatch) -> Result<bool, 
     Ok(record.is_some_and(|record| record.end_reason == Some(WatchEndReason::CallerGone)))
 }
 
-/// Retryable failures the event `seq` of `watch` has had
-fn spent(attempts: &HashMap<WatchId, (u64, u32)>, watch: WatchId, seq: u64) -> u32 {
-    attempts
-        .get(&watch)
-        .filter(|(on, _)| *on == seq)
-        .map_or(0, |(_, spent)| *spent)
-}
-
-type Attempt = (u64, Result<(), Unsettled>);
-
-/// Start a sender for each watch with a pending event, and return the
-/// earliest time a backing-off one may be tried again
-async fn schedule(
-    state: &AppState,
-    retries: &HashMap<WatchId, Retry>,
-    attempts: &HashMap<WatchId, (u64, u32)>,
-    waiting: &HashMap<WatchId, (u64, DateTime<Utc>)>,
-    workers: &mut ActiveWorkers<WatchId, Attempt>,
-) -> Result<Option<Instant>, AppError> {
-    let pending = call(&state.store, |reply| StoreMsg::PendingWatchEvents { reply }).await?;
-    let mut next_retry = None;
-    for (watch, event) in pending {
-        if workers.len() >= MAX_SENDERS {
-            break;
-        }
-        let id = watch.id;
-        if workers.contains(&id) {
-            continue;
-        }
-        if let Some(until) = retries
-            .get(&id)
-            .and_then(|retry| retry.waiting_until(Instant::now()))
-        {
-            next_retry = earliest(next_retry, Some(until));
-            continue;
-        }
-        let last = spent(attempts, id, event.seq) + 1 >= MAX_ATTEMPTS;
-        // a caller that never comes back would hold its watch's later events
-        // forever, so a wait ends at the limit task callbacks have
-        let waited_out = waiting
-            .get(&id)
-            .filter(|(on, _)| *on == event.seq)
-            .is_some_and(|(_, since)| state.clock.now() - *since >= THREAD_WAIT_LIMIT);
-        let state = state.clone();
-        workers.spawn(id, async move {
-            let result = deliver(&state, &watch, &event, last, waited_out).await;
-            (event.seq, result)
-        });
-    }
-    Ok(next_retry)
-}
-
-/// Try one event; with `last`, a retryable failure settles it as failed, and
-/// with `waited_out`, so does a wait for the caller
+/// Try one event; on its last attempt a retryable failure settles it as
+/// failed, and once it waited out the limit, so does a wait for the caller
 async fn deliver(
     state: &AppState,
     watch: &ThreadWatch,
     event: &WatchEvent,
-    last: bool,
-    waited_out: bool,
-) -> Result<(), Unsettled> {
+    budget: Budget,
+) -> Attempt {
     let callback = call(&state.supervisor, |reply| SupervisorMsg::GetCallback {
         reply,
     })
@@ -244,36 +161,15 @@ async fn deliver(
             warn!(watch = %watch.id, seq = event.seq, "watch event cannot be delivered: {message}");
             Ok(settle("failed").await?)
         }
-        Some(DeliveryOutcome::Retryable(message)) if last => {
+        Some(DeliveryOutcome::Retryable(message)) if budget.last => {
             warn!(watch = %watch.id, seq = event.seq, "watch event not delivered after {MAX_ATTEMPTS} attempts: {message}");
             Ok(settle("failed").await?)
         }
-        Some(DeliveryOutcome::Retryable(message)) => Err(Unsettled::Retryable(message)),
-        Some(DeliveryOutcome::Deferred(message)) if waited_out => {
+        Some(DeliveryOutcome::Retryable(message)) => Err(Unsettled::Spent(message)),
+        Some(DeliveryOutcome::Deferred(message)) if budget.waited_out => {
             warn!(watch = %watch.id, seq = event.seq, "watch event not delivered after waiting {} days for the caller: {message}", THREAD_WAIT_LIMIT.num_days());
             Ok(settle("failed").await?)
         }
         Some(DeliveryOutcome::Deferred(message)) => Err(Unsettled::Later(message)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::ActiveWorkers;
-    use super::Attempt;
-    use crate::thread_watch::WatchId;
-
-    #[tokio::test]
-    async fn panicked_watch_worker_clears_active_and_returns_id() {
-        let id = WatchId::new();
-        let mut workers: ActiveWorkers<WatchId, Attempt> = ActiveWorkers::default();
-        assert!(workers.spawn(id, async { panic!("watch delivery panic") }));
-        assert!(workers.contains(&id));
-
-        let (returned, joined) = workers.join_next().await.unwrap();
-        assert_eq!(returned, id);
-        assert!(joined.unwrap_err().is_panic());
-        assert!(!workers.contains(&id));
-        assert_eq!(workers.len(), 0);
     }
 }

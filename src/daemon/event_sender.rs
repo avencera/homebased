@@ -1,22 +1,26 @@
 //! Ordered executor outbox delivery and recovery
 
 pub(crate) mod jobs;
+pub(crate) mod peers;
+mod scan;
 pub(crate) mod services;
 pub(crate) mod watches;
 
-use crate::fleet::probe::VerifiedDestination;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::time::Duration;
-
-use tokio::time::Instant;
 
 use axum::http::StatusCode;
 use ractor::ActorRef;
 use serde::Deserialize;
 use tokio::task::{JoinError, JoinSet};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
+use self::peers::{Destination, FleetPeers, Peers};
+use self::scan::{Attempt, Budget, Limits, Outbox, Unsettled};
+use crate::clock::Clock;
 use crate::daemon::actors::store::StoreChanges;
 use crate::daemon::actors::{StoreMsg, SupervisorMsg, call};
 use crate::daemon::cluster::{EventBody, ReceiveEvent};
@@ -24,9 +28,7 @@ use crate::domain::{API_VERSION, TaskId};
 use crate::error::AppError;
 use crate::events::{EventAcceptance, TaskEvent};
 use crate::fleet::FleetState;
-use crate::fleet::http::{ClusterClient, ClusterResponse};
-use crate::fleet::probe::verify_destination;
-use crate::fleet::runtime::{FleetHandle, LocalIdentityStatus};
+use crate::fleet::http::ClusterResponse;
 use crate::machine::MachineId;
 
 const MAX_TASKS: usize = 8;
@@ -36,16 +38,22 @@ const EVENT_CLEANUP_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const EVENT_CLEANUP_CATCHUP_PAUSE: Duration = Duration::from_secs(2);
 const EVENT_CLEANUP_MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
+/// Origin route for the cluster event path
+pub(crate) const EVENTS_PATH: &str = "/v1/cluster/events";
+
+/// Sends each task's outbox to its origin: this daemon's own inbox for a
+/// local origin, and through `peers` for a remote one
 #[derive(Clone)]
-struct Sender {
+pub(crate) struct Sender<P> {
     store: ActorRef<StoreMsg>,
     supervisor: ActorRef<SupervisorMsg>,
     local: MachineId,
-    fleet: FleetState,
+    /// `None` while Fleet is disabled
+    peers: Option<P>,
 }
 
 /// Exponential retry schedule for one key, shared by daemon loops that resend saved work
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Retry {
     failures: u32,
     next: Instant,
@@ -148,10 +156,14 @@ where
     }
 }
 
+/// How one delivery of a task's outbox ended
 #[derive(Debug)]
-enum DeliveryResult {
+enum Delivered {
+    /// Events went out, or none was pending
     Progress,
+    /// The origin could not take the next event now
     Retry(String),
+    /// The verified origin has no route for the task, so nothing more is sent
     Orphaned,
 }
 
@@ -167,61 +179,35 @@ struct ErrorDetail {
 }
 
 /// Resume pending events at startup, and scan again after each store change,
-/// each finished delivery, and each retry time
+/// each finished delivery, and each retry time; compact old settled payloads
+/// alongside
 pub(crate) async fn run(
     store: ActorRef<StoreMsg>,
     supervisor: ActorRef<SupervisorMsg>,
     local: MachineId,
     fleet: FleetState,
+    clock: Clock,
 ) {
+    let changes = StoreChanges::subscribe(&store).await;
     let sender = Sender {
-        store,
+        store: store.clone(),
         supervisor,
         local,
-        fleet,
+        peers: fleet.handle().cloned().map(FleetPeers::new),
     };
-    let changes = StoreChanges::subscribe(&sender.store).await;
-    let mut retries: HashMap<TaskId, Retry> = HashMap::new();
-    let mut jobs: ActiveWorkers<TaskId, DeliveryResult> = ActiveWorkers::default();
-    let mut next_retry = None;
-    let mut cleanup_failures = 0;
+    tokio::join!(
+        scan::run(sender, changes, clock, Limits::unbudgeted(MAX_TASKS)),
+        clean_up_events(&store),
+    );
+}
+
+/// Compact old settled event payloads in batches, forever
+async fn clean_up_events(store: &ActorRef<StoreMsg>) {
+    let mut failures = 0;
     let mut cleanup_at = Instant::now();
-    schedule_event_cleanup(&sender.store, &mut cleanup_at, &mut cleanup_failures).await;
     loop {
-        tokio::select! {
-            () = changes.changed_or(next_retry) => {}
-            _ = tokio::time::sleep(cleanup_at.saturating_duration_since(Instant::now())) => {
-                schedule_event_cleanup(
-                    &sender.store,
-                    &mut cleanup_at,
-                    &mut cleanup_failures,
-                ).await;
-                continue;
-            }
-            result = jobs.join_next(), if !jobs.is_empty() => {
-                if let Some((task, joined)) = result {
-                    let outcome = match joined {
-                        Ok(outcome) => outcome,
-                        Err(error) => DeliveryResult::Retry(format!(
-                            "delivery worker exited abnormally: {error}"
-                        )),
-                    };
-                    match outcome {
-                        DeliveryResult::Progress | DeliveryResult::Orphaned => {
-                            retries.remove(&task);
-                        }
-                        DeliveryResult::Retry(message) => {
-                            let retry = Retry::after_failure(retries.get(&task).copied(), Instant::now());
-                            let delay = backoff(retry.failures);
-                            warn!(%task, %message, ?delay, "outbound event delivery deferred");
-                            retries.insert(task, retry);
-                        }
-                    }
-                }
-                // a commit the delivery made was read while it was still active
-            }
-        }
-        next_retry = schedule(&sender, &mut retries, &mut jobs).await;
+        tokio::time::sleep_until(cleanup_at).await;
+        schedule_event_cleanup(store, &mut cleanup_at, &mut failures).await;
     }
 }
 
@@ -265,85 +251,70 @@ fn backoff(failures: u32) -> Duration {
     Duration::from_secs(1_u64 << shift).min(MAX_BACKOFF)
 }
 
-/// Start a sender for each pending task that has none and is not backing
-/// off, and return the earliest time a backing-off task may be tried again
-async fn schedule(
-    sender: &Sender,
-    retries: &mut HashMap<TaskId, Retry>,
-    jobs: &mut ActiveWorkers<TaskId, DeliveryResult>,
-) -> Option<Instant> {
-    let tasks = match call(&sender.store, |reply| StoreMsg::PendingOutboundTasks {
-        reply,
-    })
-    .await
-    {
-        Ok(tasks) => tasks,
-        Err(err) => {
-            warn!("read pending outbound tasks: {err}");
-            return Some(Instant::now() + backoff(1));
-        }
-    };
-    let pending: HashSet<TaskId> = tasks.iter().copied().collect();
-    retries.retain(|task, _| pending.contains(task));
-    let mut next_retry = None;
-    for task in tasks {
-        if jobs.len() >= MAX_TASKS {
-            break;
-        }
-        if jobs.contains(&task) {
-            continue;
-        }
-        if let Some(until) = retries
-            .get(&task)
-            .and_then(|retry| retry.waiting_until(Instant::now()))
-        {
-            next_retry = earliest(next_retry, Some(until));
-            continue;
-        }
-        let sender = sender.clone();
-        jobs.spawn(task, async move { sender.deliver(task).await });
+impl<P: Peers> Outbox for Sender<P> {
+    type Key = TaskId;
+    type Item = ();
+
+    const NAME: &'static str = "outbound event";
+
+    async fn pending(&self) -> Result<Vec<(TaskId, ())>, AppError> {
+        let tasks = call(&self.store, |reply| StoreMsg::PendingOutboundTasks {
+            reply,
+        })
+        .await?;
+        Ok(tasks.into_iter().map(|task| (task, ())).collect())
     }
-    next_retry
+
+    fn position((): &()) -> u64 {
+        // a delivery reads the task's first pending event itself
+        0
+    }
+
+    fn send(
+        &self,
+        task: TaskId,
+        (): (),
+        _: Budget,
+    ) -> impl Future<Output = Attempt> + Send + 'static {
+        let sender = self.clone();
+        async move {
+            match sender.deliver(task).await {
+                Ok(Delivered::Progress | Delivered::Orphaned) => Ok(()),
+                Ok(Delivered::Retry(message)) => Err(Unsettled::Later(message)),
+                Err(error) => Err(error.into()),
+            }
+        }
+    }
 }
 
-impl Sender {
-    async fn deliver(&self, task: TaskId) -> DeliveryResult {
-        match self.deliver_inner(task).await {
-            Ok(outcome) => outcome,
-            Err(err) => DeliveryResult::Retry(err.to_string()),
-        }
-    }
-
-    async fn deliver_inner(&self, task: TaskId) -> Result<DeliveryResult, AppError> {
+impl<P: Peers> Sender<P> {
+    /// Send the task's pending events in order, up to [`MAX_EVENTS_PER_CYCLE`]
+    async fn deliver(&self, task: TaskId) -> Result<Delivered, AppError> {
         let Some(first_pending) = call(&self.store, |reply| StoreMsg::FirstPendingOutbound {
             id: task,
             reply,
         })
         .await?
         else {
-            return Ok(DeliveryResult::Progress);
+            return Ok(Delivered::Progress);
         };
         let origin = first_pending.event.origin_machine;
         let destination = if origin == self.local {
             None
         } else {
-            let FleetState::Enabled(fleet) = &self.fleet else {
-                return Ok(DeliveryResult::Retry(
+            let Some(peers) = &self.peers else {
+                return Ok(Delivered::Retry(
                     "fleet is disabled for remote origin".into(),
                 ));
             };
-            if !matches!(
-                fleet.local_identity_status().await,
-                LocalIdentityStatus::Consistent
-            ) {
-                return Ok(DeliveryResult::Retry(
+            if !peers.identity_consistent().await {
+                return Ok(Delivered::Retry(
                     "local machine identity is duplicated".into(),
                 ));
             }
-            let verified = fleet.connect_rediscovering(origin).await?;
-            Some((fleet.clone(), verified))
+            let destination = peers.connect(origin).await?;
+            Some((peers, destination))
         };
-        let client = ClusterClient::default();
         let mut seq = first_pending.event.seq;
         let mut requested = HashSet::new();
         let mut sent = 0;
@@ -355,10 +326,10 @@ impl Sender {
             })
             .await?;
             let Some(row) = row else {
-                return Ok(DeliveryResult::Progress);
+                return Ok(Delivered::Progress);
             };
             if row.event.seq != seq {
-                return Ok(DeliveryResult::Retry(format!(
+                return Ok(Delivered::Retry(format!(
                     "outbox sequence {seq} is missing"
                 )));
             }
@@ -375,8 +346,8 @@ impl Sender {
                     }
                     result
                 }
-                Some((fleet, verified)) => {
-                    match send_remote(&client, fleet, verified, &row.event).await? {
+                Some((peers, destination)) => {
+                    match send_remote(*peers, destination, &row.event).await {
                         RemoteResult::Accepted(result) => result,
                         RemoteResult::Orphaned => {
                             call(&self.store, |reply| StoreMsg::OrphanOutboundRoute {
@@ -384,9 +355,9 @@ impl Sender {
                                 reply,
                             })
                             .await?;
-                            return Ok(DeliveryResult::Orphaned);
+                            return Ok(Delivered::Orphaned);
                         }
-                        RemoteResult::Retry(message) => return Ok(DeliveryResult::Retry(message)),
+                        RemoteResult::Retry(message) => return Ok(Delivered::Retry(message)),
                     }
                 }
             };
@@ -400,7 +371,7 @@ impl Sender {
                     .await?;
                     sent += 1;
                     let Some(next) = seq.get().checked_add(1).and_then(NonZeroU64::new) else {
-                        return Ok(DeliveryResult::Progress);
+                        return Ok(Delivered::Progress);
                     };
                     seq = next;
                 }
@@ -408,25 +379,23 @@ impl Sender {
                     if expected > 0 && expected <= seq.get() =>
                 {
                     if !requested.insert(expected) {
-                        return Ok(DeliveryResult::Retry(
+                        return Ok(Delivered::Retry(
                             "origin repeated the same sequence gap".into(),
                         ));
                     }
                     let Some(next) = NonZeroU64::new(expected) else {
-                        return Ok(DeliveryResult::Retry(
-                            "origin requested zero sequence".into(),
-                        ));
+                        return Ok(Delivered::Retry("origin requested zero sequence".into()));
                     };
                     seq = next;
                 }
                 _ => {
-                    return Ok(DeliveryResult::Retry(
+                    return Ok(Delivered::Retry(
                         "origin response did not match event sequence".into(),
                     ));
                 }
             }
         }
-        Ok(DeliveryResult::Progress)
+        Ok(Delivered::Progress)
     }
 }
 
@@ -437,93 +406,70 @@ enum RemoteResult {
 }
 
 async fn send_remote(
-    client: &ClusterClient,
-    fleet: &FleetHandle,
-    verified: &VerifiedDestination,
+    peers: &impl Peers,
+    destination: &Destination,
     event: &TaskEvent,
-) -> Result<RemoteResult, AppError> {
+) -> RemoteResult {
     let request = ReceiveEvent {
         api_version: API_VERSION,
-        protocol_version: verified.protocol.0,
+        protocol_version: destination.protocol.0,
         destination_machine: event.origin_machine,
         event: event.clone(),
     };
-    let response = match client
-        .post_json(&verified.address, "/v1/cluster/events", &request)
-        .await
-    {
+    let response = match peers.post(destination, EVENTS_PATH, &request).await {
         Ok(response) => response,
-        Err(err) => return Ok(RemoteResult::Retry(err.to_string())),
+        Err(err) => return RemoteResult::Retry(err.to_string()),
     };
     if response.status == StatusCode::OK {
         let body: EventBody = match serde_json::from_slice(&response.body) {
             Ok(body) => body,
             Err(err) => {
-                return Ok(RemoteResult::Retry(format!(
-                    "invalid origin acknowledgement: {err}"
-                )));
+                return RemoteResult::Retry(format!("invalid origin acknowledgement: {err}"));
             }
         };
         if body.api_version != API_VERSION {
-            return Ok(RemoteResult::Retry("origin API response differs".into()));
+            return RemoteResult::Retry("origin API response differs".into());
         }
-        if body.protocol_version != verified.protocol.0 {
-            return Ok(RemoteResult::Retry(
-                "origin protocol response differs".into(),
-            ));
+        if body.protocol_version != destination.protocol.0 {
+            return RemoteResult::Retry("origin protocol response differs".into());
         }
-        return Ok(RemoteResult::Accepted(body.result));
+        return RemoteResult::Accepted(body.result);
     }
-    classify_error(client, fleet, verified, event, response).await
+    classify_error(peers, destination, event, response).await
 }
 
 async fn classify_error(
-    client: &ClusterClient,
-    fleet: &FleetHandle,
-    verified: &VerifiedDestination,
+    peers: &impl Peers,
+    destination: &Destination,
     event: &TaskEvent,
     response: ClusterResponse,
-) -> Result<RemoteResult, AppError> {
+) -> RemoteResult {
     let error: ErrorBody = match serde_json::from_slice(&response.body) {
         Ok(error) => error,
         Err(_) => {
-            return Ok(RemoteResult::Retry(format!(
-                "origin returned HTTP {}",
-                response.status
-            )));
+            return RemoteResult::Retry(format!("origin returned HTTP {}", response.status));
         }
     };
     if error.error.code == "machine_identity_mismatch" {
-        let _ = fleet.probe_address(&verified.address).await;
-        return Ok(RemoteResult::Retry(
-            "origin address changed identity".into(),
-        ));
+        peers.reprobe(destination).await;
+        return RemoteResult::Retry("origin address changed identity".into());
     }
     if response.status == StatusCode::NOT_FOUND
         && error.error.code == "route_not_found"
         && error.error.input.get("task") == Some(&serde_json::json!(event.task))
     {
-        let current = verify_destination(
-            client,
-            &verified.address,
-            event.origin_machine,
-            fleet.local().protocol,
-        )
-        .await;
-        if let Ok(current) = current
-            && current.boot == verified.boot
-        {
-            return Ok(RemoteResult::Orphaned);
+        // only the boot that was asked may say the route is gone; a restarted
+        // origin is asked again
+        if peers.boot_at(destination, event.origin_machine).await == Some(destination.boot) {
+            return RemoteResult::Orphaned;
         }
-        let _ = fleet.probe_address(&verified.address).await;
-        return Ok(RemoteResult::Retry(
-            "origin identity changed during route check".into(),
-        ));
+        peers.reprobe(destination).await;
+        return RemoteResult::Retry("origin identity changed during route check".into());
     }
-    Ok(RemoteResult::Retry(format!(
+    RemoteResult::Retry(format!(
         "origin returned {}: {}",
         response.status, error.error.code
-    )))
+    ))
 }
 
 #[cfg(test)]
@@ -536,8 +482,7 @@ mod tests {
     #[tokio::test]
     async fn panicked_task_worker_clears_active_and_returns_key_for_retry() {
         let task = crate::domain::TaskId::new();
-        let mut workers: super::ActiveWorkers<_, super::DeliveryResult> =
-            super::ActiveWorkers::default();
+        let mut workers: super::ActiveWorkers<_, u8> = super::ActiveWorkers::default();
         assert!(workers.spawn(task, async { panic!("delivery panic") }));
         assert!(workers.contains(&task));
         assert_eq!(workers.len(), 1);
@@ -548,10 +493,10 @@ mod tests {
         assert!(!workers.contains(&task));
         assert_eq!(workers.len(), 0);
         // the task can be rescheduled immediately once its slot is freed
-        assert!(workers.spawn(task, async { super::DeliveryResult::Progress }));
+        assert!(workers.spawn(task, async { 7 }));
         let (returned, outcome) = workers.join_next().await.unwrap();
         assert_eq!(returned, task);
-        assert!(matches!(outcome.unwrap(), super::DeliveryResult::Progress));
+        assert_eq!(outcome.unwrap(), 7);
     }
 
     #[test]

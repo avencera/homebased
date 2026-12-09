@@ -1,16 +1,13 @@
 //! Ordered job outbox and callback delivery using the existing Fleet and origin senders
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
-
-use tokio::time::Instant;
 
 use ractor::ActorRef;
 use serde_json::Value;
-use tracing::warn;
 
-use super::{ActiveWorkers, Retry, earliest};
+use super::scan::{self, Attempt, Budget, Limits, Outbox, Unsettled};
 use crate::callback::send_check::{SendCheck, SendFailure};
 use crate::daemon::AppState;
 use crate::daemon::actors::callback::{
@@ -31,135 +28,82 @@ use crate::queue::{JobEvent, JobId};
 use crate::store::queue::interface::QueueRequest;
 use crate::task_wait::{EventClass, HoldTarget};
 
+/// Which leg of a job event's trip a sender carries
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Stage {
+    /// From the authority's outbox to the origin's inbox
     Authority,
+    /// From the origin's inbox to the job's thread
     Origin,
 }
 
-type Key = (Stage, JobId);
+/// One job's sender for one stage
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Key(Stage, JobId);
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(stage, job) = self;
+        write!(f, "{job} ({stage:?})")
+    }
+}
 
 /// Most job and stage senders running at once
 const SLOTS: usize = 8;
 
-/// Senders in flight, one per job and stage and at most [`SLOTS`]
-#[derive(Default)]
-struct Deliveries {
-    workers: ActiveWorkers<Key, Result<(), AppError>>,
-}
+/// Job events in the authority's outbox and the origin's inbox
+#[derive(Clone)]
+struct JobEvents(AppState);
 
-impl Deliveries {
-    fn has_free_slot(&self) -> bool {
-        self.workers.len() < SLOTS
+impl Outbox for JobEvents {
+    type Key = Key;
+    /// The origin route for an inbox event; `None` for an outbox one
+    type Item = (Option<JobRoute>, RoutedJobEvent);
+
+    const NAME: &'static str = "job event";
+
+    async fn pending(&self) -> Result<Vec<(Key, Self::Item)>, AppError> {
+        let store = &self.0.store;
+        let outbox = call(store, |reply| StoreMsg::PendingJobOutbox { reply }).await?;
+        let inbox = call(store, |reply| StoreMsg::PendingJobInbox { reply }).await?;
+        Ok(outbox
+            .into_iter()
+            .map(|event| (Key(Stage::Authority, event.event.job), (None, event)))
+            .chain(
+                inbox.into_iter().map(|(route, event)| {
+                    (Key(Stage::Origin, event.event.job), (Some(route), event))
+                }),
+            )
+            .collect())
     }
-}
 
-/// Scan committed events at startup, after each store change, and after
-/// each finished sender, with one sender per job and stage
-///
-/// With every slot busy a store change cannot start a sender, so the loop
-/// waits only for a sender to finish; the change's wake stays pending and
-/// the scan after that finish reads it
-pub(crate) async fn run(state: AppState) {
-    let changes = StoreChanges::subscribe(&state.store).await;
-    let mut deliveries = Deliveries::default();
-    let mut retries: HashMap<Key, Retry> = HashMap::new();
-    let mut next_retry = None;
-    loop {
-        tokio::select! {
-            () = changes.changed_or(next_retry), if deliveries.has_free_slot() => {}
-            result = deliveries.workers.join_next(), if !deliveries.workers.is_empty() => {
-                if let Some((key, joined)) = result {
-                    let outcome = match joined {
-                        Ok(outcome) => outcome,
-                        Err(error) => Err(AppError::Internal {
-                            message: format!("job delivery worker exited abnormally: {error}"),
-                        }),
-                    };
-                    record_delivery(&mut retries, key, outcome);
-                }
-            }
-        }
-        next_retry = match schedule(&state, &mut deliveries, &retries).await {
-            Ok(next) => next,
-            Err(error) => {
-                warn!("job event scan: {error}");
-                Some(Instant::now() + Duration::from_secs(1))
-            }
-        };
+    fn position((_, event): &Self::Item) -> u64 {
+        event.event.seq
     }
-}
 
-/// Clear a finished sender's backoff, or extend it after a failure
-fn record_delivery(retries: &mut HashMap<Key, Retry>, key: Key, result: Result<(), AppError>) {
-    let Err(error) = result else {
-        retries.remove(&key);
-        return;
-    };
-    warn!(job = %key.1, stage = ?key.0, "job event delivery deferred: {error}");
-    let retry = Retry::after_failure(retries.get(&key).copied(), Instant::now());
-    retries.insert(key, retry);
-}
-
-/// Start a sender for each job and stage with a pending event, and return
-/// the earliest time a backing-off one may be tried again
-async fn schedule(
-    state: &AppState,
-    deliveries: &mut Deliveries,
-    retries: &HashMap<Key, Retry>,
-) -> Result<Option<Instant>, AppError> {
-    let mut next_retry = None;
-    for (stage, route, event) in pending(&state.store, deliveries).await? {
-        let key = (stage, event.event.job);
-        if !deliveries.has_free_slot() {
-            break;
-        }
-        if deliveries.workers.contains(&key) {
-            continue;
-        }
-        if let Some(until) = retries
-            .get(&key)
-            .and_then(|retry| retry.waiting_until(Instant::now()))
-        {
-            next_retry = earliest(next_retry, Some(until));
-            continue;
-        }
-        let state = state.clone();
-        deliveries.workers.spawn(key, async move {
+    fn send(
+        &self,
+        _: Key,
+        (route, event): Self::Item,
+        _: Budget,
+    ) -> impl Future<Output = Attempt> + Send + 'static {
+        let state = self.0.clone();
+        async move {
             match route {
                 Some(route) => deliver_origin(&state, route, event).await,
                 None => deliver_authority(&state, event).await,
             }
-        });
+            .map_err(Unsettled::from)
+        }
     }
-    Ok(next_retry)
 }
 
-type Pending = (Stage, Option<JobRoute>, RoutedJobEvent);
-
-/// Read each job's next pending outbox and inbox event, or nothing without
-/// reading the store when every slot is busy
-///
-/// A busy pass skips the retry times too, which the scan after the next
-/// finished sender reads again
-async fn pending(
-    store: &ActorRef<StoreMsg>,
-    deliveries: &Deliveries,
-) -> Result<Vec<Pending>, AppError> {
-    if !deliveries.has_free_slot() {
-        return Ok(Vec::new());
-    }
-    let outbox = call(store, |reply| StoreMsg::PendingJobOutbox { reply }).await?;
-    let inbox = call(store, |reply| StoreMsg::PendingJobInbox { reply }).await?;
-    Ok(outbox
-        .into_iter()
-        .map(|event| (Stage::Authority, None, event))
-        .chain(
-            inbox
-                .into_iter()
-                .map(|(route, event)| (Stage::Origin, Some(route), event)),
-        )
-        .collect())
+/// Send committed job events, one sender per job and stage, for as long as
+/// the daemon runs
+pub(crate) async fn run(state: AppState) {
+    let changes = StoreChanges::subscribe(&state.store).await;
+    let clock = state.clock;
+    scan::run(JobEvents(state), changes, clock, Limits::unbudgeted(SLOTS)).await;
 }
 
 async fn deliver_authority(state: &AppState, event: RoutedJobEvent) -> Result<(), AppError> {
@@ -478,83 +422,4 @@ async fn notice_current(state: &AppState, route: &JobRoute, seq: u64) -> Result<
         .ok_or_else(|| AppError::Internal {
             message: "notice eligibility response has no boolean current field".into(),
         })
-}
-
-#[cfg(test)]
-mod tests {
-    #[tokio::test]
-    async fn panicked_job_worker_clears_active_and_returns_key_for_retry() {
-        let key = (super::Stage::Origin, crate::queue::JobId::new());
-        let mut deliveries = super::Deliveries::default();
-        assert!(
-            deliveries
-                .workers
-                .spawn(key, async { panic!("delivery panic") })
-        );
-        assert!(deliveries.workers.contains(&key));
-
-        let (returned, result) = deliveries.workers.join_next().await.unwrap();
-        assert_eq!(returned, key);
-        assert!(result.unwrap_err().is_panic());
-        assert!(!deliveries.workers.contains(&key));
-        assert!(deliveries.has_free_slot());
-    }
-
-    /// Counts the store reads a scan makes and answers each with nothing
-    struct CountingStore(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-    impl ractor::Actor for CountingStore {
-        type Msg = crate::daemon::actors::StoreMsg;
-        type State = ();
-        type Arguments = ();
-
-        async fn pre_start(
-            &self,
-            _: ractor::ActorRef<Self::Msg>,
-            (): (),
-        ) -> Result<(), ractor::ActorProcessingErr> {
-            Ok(())
-        }
-
-        async fn handle(
-            &self,
-            _: ractor::ActorRef<Self::Msg>,
-            message: Self::Msg,
-            (): &mut (),
-        ) -> Result<(), ractor::ActorProcessingErr> {
-            use crate::daemon::actors::StoreMsg;
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            match message {
-                StoreMsg::PendingJobOutbox { reply } => drop(reply.send(Ok(Vec::new()))),
-                StoreMsg::PendingJobInbox { reply } => drop(reply.send(Ok(Vec::new()))),
-                _ => {}
-            }
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn busy_slots_skip_the_store_scan() {
-        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (store, handle) = ractor::Actor::spawn(None, CountingStore(reads.clone()), ())
-            .await
-            .unwrap();
-        let mut deliveries = super::Deliveries::default();
-
-        super::pending(&store, &deliveries).await.unwrap();
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
-
-        for _ in 0..super::SLOTS {
-            deliveries.workers.spawn(
-                (super::Stage::Authority, crate::queue::JobId::new()),
-                std::future::pending(),
-            );
-        }
-        let pending = super::pending(&store, &deliveries).await.unwrap();
-        assert!(pending.is_empty());
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
-
-        store.stop(None);
-        handle.await.unwrap();
-    }
 }
