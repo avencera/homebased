@@ -191,10 +191,6 @@ pub(super) async fn place_ready(
     if ready.is_empty() {
         return Ok(Vec::new());
     }
-    // held from the slot read until each placed job reached its machine, so
-    // pool sizing never sees a job gone from the ready set but not yet in
-    // the slot it took
-    let _placing = state.locks.ci_placement.hold().await;
     let (_, statuses) = fleet_status(state, Scope::All).await?;
     let offers: Vec<MachineOffer> = statuses.into_iter().map(|status| status.offer).collect();
     let pending: Vec<PendingJob> = ready
@@ -217,10 +213,19 @@ pub(super) async fn place_ready(
         let _guard = state.locks.job_submissions.lock(job).await;
         // a cancel or move may have changed the route since it was read
         let current = call(&state.store, |reply| StoreMsg::JobRoute { job, reply }).await?;
-        let expected = ready.iter().find(|route| route.job == job);
-        if current.as_ref().map(|route| &route.digest) != expected.map(|route| &route.digest) {
+        let Some(expected) = ready.iter().find(|route| route.job == job) else {
+            continue;
+        };
+        if current.as_ref().map(|route| &route.digest) != Some(&expected.digest) {
             continue;
         }
+        let Some(ci) = expected.spec.ci.as_ref() else {
+            continue;
+        };
+        // held from marking the job placed until it reached its machine, so
+        // pool sizing never sees it gone from the ready set but not yet in
+        // the slot it took. Only this job's class waits, and only for this send
+        let _placing = state.locks.ci_placement.hold(ci.class.clone()).await;
         let Some(route) = call(&state.store, |reply| StoreMsg::PlaceHeldJob {
             job,
             authority: machine,

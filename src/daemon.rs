@@ -161,9 +161,9 @@ pub(crate) struct DaemonLocks {
     pub(crate) pool_bundles: KeyedLocks<crate::pool::PoolName>,
     /// A temporary machine's bundle downloads, by commit
     pub(crate) bundle_fetches: KeyedLocks<crate::queue::ci::CommitId>,
-    /// A coordinator's CI placement and pool sizing, so sizing never reads
-    /// a placement half done
-    pub(crate) ci_placement: pools::PlacementGate,
+    /// A coordinator's CI placement and pool sizing, by job class, so
+    /// sizing never reads a placement half done
+    pub(crate) ci_placement: pools::PlacementLocks,
 }
 
 /// Where slot clones get CI commits: a temporary machine has no git

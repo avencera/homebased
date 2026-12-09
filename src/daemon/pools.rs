@@ -48,7 +48,7 @@ use crate::pool::{
 use crate::queue::ci::{CiSpec, SlotCapacity};
 use crate::queue::delivery::{HeldJobEnding, JobRoute};
 use crate::store::PoolInsert;
-pub(crate) use sizing::PlacementGate;
+pub(crate) use sizing::PlacementLocks;
 use sizing::{LiveSlots, SizingLimits, SizingReads};
 
 mod sizing;
@@ -1285,6 +1285,7 @@ impl Pass<'_> {
         sizing::wanted_machines(
             &reads,
             &self.state.locks.ci_placement,
+            pool.name.class(),
             reach,
             &slots_of,
             limits,

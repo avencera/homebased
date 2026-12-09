@@ -2,27 +2,32 @@
 //!
 //! Sizing counts ready jobs of the pool's class and the free slots its
 //! machines offer. Placement moves a job from the first set into the second,
-//! so the coordinator holds [`PlacementGate`] while it places and while it
-//! sizes: the two reads then see the class with no placement half done
+//! so the coordinator holds the class in [`PlacementLocks`] while it places
+//! and while it sizes: the two reads then see the class with no placement
+//! half done
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use crate::daemon::keyed_locks::{KeyedGuard, KeyedLocks};
 use crate::error::AppError;
 use crate::pool::{ComingSlots, PoolReach};
+use crate::queue::ci::JobClass;
 
-/// The coordinator's CI placement section: placing ready CI jobs, from the
-/// slot read through the send, and reading a pool's size run one at a time
+/// The coordinator's CI placement sections, one per job class: moving a
+/// ready CI job of a class into its slot, from marking it placed through
+/// the send, and sizing the class's pools run one at a time
+///
+/// Placing a job changes only its own class's ready jobs and free slots, so
+/// different classes never wait on each other
 #[derive(Clone, Default)]
-pub(crate) struct PlacementGate(Arc<Mutex<()>>);
+pub(crate) struct PlacementLocks(KeyedLocks<JobClass>);
 
-impl PlacementGate {
-    /// Wait for the section and hold it until the guard drops
-    pub(crate) async fn hold(&self) -> OwnedMutexGuard<()> {
-        Arc::clone(&self.0).lock_owned().await
+impl PlacementLocks {
+    /// Wait for `class` and hold it until the guard drops
+    pub(crate) async fn hold(&self, class: JobClass) -> KeyedGuard<JobClass> {
+        self.0.lock(class).await
     }
 }
 
@@ -66,7 +71,8 @@ pub(super) struct SizingLimits {
 /// booting and free slots on joined ones, within the pool's limit
 pub(super) async fn wanted_machines<R: SizingReads>(
     reads: &R,
-    gate: &PlacementGate,
+    locks: &PlacementLocks,
+    class: &JobClass,
     reach: &PoolReach,
     live: &[LiveSlots<R::Machine>],
     limits: SizingLimits,
@@ -74,7 +80,7 @@ pub(super) async fn wanted_machines<R: SizingReads>(
     // no job moves from ready into a slot while this reads. Ready jobs are
     // read first: a job that ends meanwhile only frees a slot the second
     // read then sees, and a job its end makes ready waits one pass
-    let _placing = gate.hold().await;
+    let _placing = locks.hold(class.clone()).await;
     // a job only a machine the pool has can run waits for its slot; a new
     // machine would idle out without it
     let kills: Vec<Duration> = reads
@@ -115,13 +121,13 @@ mod tests {
     use chrono::Utc;
     use uuid::Uuid;
 
-    use super::{LiveSlots, PlacementGate, SizingLimits, SizingReads, wanted_machines};
+    use super::{LiveSlots, PlacementLocks, SizingLimits, SizingReads, wanted_machines};
     use crate::error::AppError;
     use crate::pool::{
         ComingSlots, DEFAULT_IDLE_LIMIT, DEFAULT_JOB_RETRIES, DEFAULT_MIN_FREE_DISK_GIB,
         DEFAULT_STALL_AFTER, Pool, PoolReach, PoolSettings, PoolState,
     };
-    use crate::queue::ci::SlotCapacity;
+    use crate::queue::ci::{JobClass, SlotCapacity};
     use crate::test_support::sim::{Rng, run_seeds, seeds};
 
     const TEST: &str = "daemon::pools::sizing::tests::sizing_sees_no_half_done_placement";
@@ -177,10 +183,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(millis)).await;
         }
 
-        /// Placement as `ci_api::place_ready` does it: read slots, mark the
-        /// job placed, then send it to the machine
-        async fn place(&self, gate: &PlacementGate) {
-            let _placing = gate.hold().await;
+        /// Placement as `ci_api::place_ready` does it: read slots, then hold
+        /// the class while it marks the job placed and sends it to the machine
+        async fn place(&self, locks: &PlacementLocks, class: &JobClass) {
             self.latency().await;
             let target = {
                 let class = self.class.borrow();
@@ -191,6 +196,7 @@ mod tests {
             let Some(machine) = target else {
                 return;
             };
+            let _placing = locks.hold(class.clone()).await;
             {
                 let mut class = self.class.borrow_mut();
                 class.ready -= 1;
@@ -258,7 +264,8 @@ mod tests {
             needed_at_read: RefCell::new(None),
             reach: PoolReach::new(&pool, &[], Utc::now()),
         };
-        let gate = PlacementGate::default();
+        let locks = PlacementLocks::default();
+        let class = pool.name.class().clone();
         let live: Vec<LiveSlots<usize>> = (0..MACHINES)
             .map(|machine| LiveSlots::Joined {
                 machine,
@@ -283,12 +290,12 @@ mod tests {
             }
             let placing = async {
                 for _ in 0..2 {
-                    sim.place(&gate).await;
+                    sim.place(&locks, &class).await;
                 }
             };
             let sizing = async {
                 sim.latency().await;
-                wanted_machines(&sim, &gate, &sim.reach, &live, limits).await
+                wanted_machines(&sim, &locks, &class, &sim.reach, &live, limits).await
             };
             let ((), wanted) = tokio::join!(placing, sizing);
             let wanted = wanted.map_err(|error| error.to_string())?;

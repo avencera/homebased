@@ -1489,6 +1489,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id_pid,
         )
@@ -1528,6 +1529,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id_flock,
         )
@@ -1673,6 +1675,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: flaky_store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id,
         )
@@ -1739,6 +1742,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id,
         )
@@ -1814,6 +1818,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id,
         )
@@ -1873,6 +1878,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             utf8_id,
         )
@@ -1904,6 +1910,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             conflict_id,
         )
@@ -1957,6 +1964,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             container_id,
         )
@@ -2003,6 +2011,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             mismatch_id,
         )
