@@ -2326,6 +2326,7 @@ async fn notice_ends_during_callback_preparation() {
             waiters: crate::daemon::actors::WaiterRegistry::spawn(None)
                 .await
                 .unwrap(),
+            door: crate::daemon::actors::callback::ThreadDoor::Agents,
         },
     )
     .await
@@ -2514,6 +2515,7 @@ async fn sleeping_thread_wakes_for_job_alerts_and_the_final_event_only() {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: waiters.clone(),
+            door: crate::daemon::actors::callback::ThreadDoor::Agents,
         },
     )
     .await

@@ -614,6 +614,7 @@ async fn observe_queue_runs_skips_store_lookups_for_already_watched_tasks() {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: waiters.clone(),
+            door: crate::daemon::actors::callback::ThreadDoor::Agents,
         },
     )
     .await

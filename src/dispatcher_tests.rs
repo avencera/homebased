@@ -13,7 +13,7 @@ use tempfile::TempDir;
 
 use crate::daemon::actors::WaiterRegistry;
 use crate::daemon::actors::callback::{
-    CallbackActor, CallbackArgs, CallbackMsg, WakeFailure, dispatch_inbox,
+    CallbackActor, CallbackArgs, CallbackMsg, ThreadDoor, WakeFailure, dispatch_inbox,
 };
 use crate::daemon::actors::{StoreActor, StoreMsg, call};
 use crate::daemon::idle_compaction::{Attempts, scan};
@@ -182,6 +182,7 @@ async fn dispatch_with(home: &Home, id: TaskId, waiters: WaiterRegistry) {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: waiters.clone(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -488,6 +489,7 @@ async fn t3_owned_codex_callback_uses_t3_without_codex_queue() {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -955,6 +957,7 @@ async fn deliver_to_t3_v2_claude(origin: &str, thread: V2Thread) -> T3ClaudeDeli
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -1454,6 +1457,7 @@ async fn unavailable_t3_codex_wake_falls_back_and_marks_delivery() {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -1652,6 +1656,7 @@ async fn duplicate_wakes_share_one_in_flight_dispatcher() {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -1704,6 +1709,7 @@ async fn push_only_after_failed_wake_until_delivery() {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -1792,6 +1798,7 @@ async fn stopped_claude_session_waits_and_retry_delivers_to_live_socket() {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -1933,6 +1940,7 @@ async fn throttled_wake_check_waits_without_a_push() {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -2057,6 +2065,7 @@ async fn callback_actor_survives_an_unavailable_store() {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -2158,6 +2167,7 @@ async fn new_claude_process_receives_each_waiting_event_exactly_once() {
             machine_name: "test".into(),
             claude_sessions: Some(sessions.clone()),
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await
@@ -2465,6 +2475,7 @@ async fn compaction_holds_the_event_until_it_lands(imported: bool) {
             machine_name: "test".into(),
             claude_sessions: None,
             waiters: WaiterRegistry::spawn(None).await.unwrap(),
+            door: ThreadDoor::Agents,
         },
     )
     .await

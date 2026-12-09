@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use tracing::warn;
 
 use crate::callback::send_check::{SendCheck, SendFailure, SendGate};
@@ -127,6 +128,42 @@ pub struct CallbackArgs {
     pub claude_sessions: Option<PathBuf>,
     /// Connected `homebased wait` streams that take events in place of normal delivery
     pub waiters: WaiterRegistry,
+    /// Where inbox events reach their threads
+    pub(crate) door: ThreadDoor,
+}
+
+/// Where an origin inbox attempt reaches its thread
+///
+/// The daemon always uses [`ThreadDoor::Agents`]. A simulation stands a
+/// seeded thread in its place, so the inbox's ordering, budget, and
+/// settlement run against faults no real agent produces on demand
+#[derive(Clone)]
+pub(crate) enum ThreadDoor {
+    /// The thread's own agent, through Claude, Codex, or T3
+    Agents,
+    /// A simulated thread
+    #[cfg(test)]
+    Simulated(Arc<dyn sim::SimulatedThread>),
+}
+
+impl ThreadDoor {
+    /// Make one reserved attempt at the thread, also returning the Claude
+    /// registry baseline when it targeted a Claude session
+    async fn attempt(
+        &self,
+        attempt: OriginAttempt,
+        callback: &ActorRef<CallbackMsg>,
+        claude_sessions: Option<PathBuf>,
+    ) -> Result<(AttemptOutcome, Option<Option<RegistrySnapshot>>), AppError> {
+        match self {
+            Self::Agents => attempt.run_with_claude(callback, claude_sessions).await,
+            #[cfg(test)]
+            Self::Simulated(thread) => thread
+                .knock(attempt.thread, attempt.line)
+                .await
+                .map(|outcome| (outcome, None)),
+        }
+    }
 }
 
 /// Bounded in-memory wake throttle and alert-deduplication tables
@@ -273,8 +310,10 @@ pub struct CallbackState {
     notifier: Option<Arc<Notifier>>,
     machine_name: String,
     memory: WakeMemory,
-    active_inbox: HashSet<TaskId>,
+    /// Each task's running inbox worker, which dies with this actor
+    active_inbox: HashMap<TaskId, AbortHandle>,
     waiters: WaiterRegistry,
+    door: ThreadDoor,
     claude_watch: Option<ClaudeWatchControl>,
     registry_watch: Option<tokio::task::JoinHandle<()>>,
 }
@@ -389,8 +428,9 @@ impl Actor for CallbackActor {
             notifier: args.notifier,
             machine_name: args.machine_name,
             memory: WakeMemory::default(),
-            active_inbox: HashSet::new(),
+            active_inbox: HashMap::new(),
             waiters: args.waiters,
+            door: args.door,
             claude_watch,
             registry_watch,
         })
@@ -403,6 +443,11 @@ impl Actor for CallbackActor {
     ) -> Result<(), ActorProcessingErr> {
         if let Some(watch) = state.registry_watch.take() {
             watch.abort();
+        }
+        // a worker must not deliver for an actor that no longer tracks it,
+        // or a restarted actor could start a second one for the same task
+        for (_, worker) in state.active_inbox.drain() {
+            worker.abort();
         }
         Ok(())
     }
@@ -594,7 +639,7 @@ impl Drop for InboxWorkerGuard {
 ///
 /// A failed store read is logged; the periodic retry scan tries again
 async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut CallbackState, id: TaskId) {
-    if state.active_inbox.contains(&id) {
+    if state.active_inbox.contains_key(&id) {
         return;
     }
     let first = match call(&state.store, |reply| StoreMsg::EarliestInbox { id, reply }).await {
@@ -610,24 +655,20 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
         }
         return;
     }
-    state.active_inbox.insert(id);
     let store = state.store.clone();
     let home = state.home.clone();
     let waiters = state.waiters.clone();
     let claude_watch = state.claude_watch.clone();
+    let door = state.door.clone();
     let myself = myself.clone();
-    tokio::spawn(async move {
+    let worker = tokio::spawn(async move {
         let mut guard = InboxWorkerGuard {
             id,
             myself: myself.clone(),
             completed: false,
         };
-        let dispatched = match claude_watch {
-            Some(watch) => {
-                dispatch_inbox_with_watch(store, home, id, myself, waiters, Some(watch)).await
-            }
-            None => dispatch_inbox(store, home, id, myself, waiters).await,
-        };
+        let dispatched =
+            dispatch_inbox_with_watch(store, home, id, myself, waiters, door, claude_watch).await;
         guard.completed = match dispatched {
             Ok(completed) => completed,
             Err(error) => {
@@ -636,10 +677,12 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
             }
         };
     });
+    // the worker's finish is handled after this, so it is tracked first
+    state.active_inbox.insert(id, worker.abort_handle());
 }
 
 /// Result of one reserved attempt, before settlement
-enum AttemptOutcome {
+pub(crate) enum AttemptOutcome {
     /// Settle the event with this outcome
     Settle(DeliveryOutcome),
     /// The blocked episode ended before any callback bytes were written
@@ -691,6 +734,7 @@ enum ClaudeWatchUpdate {
 ///
 /// Returns `false` when the worker stops before the inbox is drained, for
 /// example because the earliest event waits for its origin thread
+#[cfg(test)]
 pub(crate) async fn dispatch_inbox(
     store: ActorRef<StoreMsg>,
     home: Home,
@@ -698,7 +742,7 @@ pub(crate) async fn dispatch_inbox(
     callback: ActorRef<CallbackMsg>,
     waiters: WaiterRegistry,
 ) -> Result<bool, AppError> {
-    dispatch_inbox_with_watch(store, home, id, callback, waiters, None).await
+    dispatch_inbox_with_watch(store, home, id, callback, waiters, ThreadDoor::Agents, None).await
 }
 
 async fn dispatch_inbox_with_watch(
@@ -707,6 +751,7 @@ async fn dispatch_inbox_with_watch(
     id: TaskId,
     callback: ActorRef<CallbackMsg>,
     waiters: WaiterRegistry,
+    door: ThreadDoor,
     claude_watch: Option<ClaudeWatchControl>,
 ) -> Result<bool, AppError> {
     loop {
@@ -845,7 +890,7 @@ async fn dispatch_inbox_with_watch(
                                 let sessions = claude_watch
                                     .as_ref()
                                     .map(|watch| watch.sessions_path().to_path_buf());
-                                match attempt.run_with_claude(&callback, sessions).await {
+                                match door.attempt(attempt, &callback, sessions).await {
                                     Ok((outcome, wait_baseline)) => {
                                         claude_watch_update = match wait_baseline {
                                             Some(baseline) => ClaudeWatchUpdate::Watch(baseline),
@@ -1579,6 +1624,9 @@ async fn run_blocking<T: Send + 'static>(
 }
 
 #[cfg(test)]
+mod sim;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
     use std::sync::Arc;
@@ -2004,6 +2052,7 @@ mod tests {
                 machine_name: "test".into(),
                 claude_sessions: None,
                 waiters,
+                door: super::ThreadDoor::Agents,
             },
         )
         .await

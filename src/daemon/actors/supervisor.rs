@@ -8,7 +8,7 @@ use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort, SupervisionEvent
 use tokio::sync::watch;
 
 use crate::clock::Clock;
-use crate::daemon::actors::callback::{CallbackActor, CallbackArgs, CallbackMsg};
+use crate::daemon::actors::callback::{CallbackActor, CallbackArgs, CallbackMsg, ThreadDoor};
 use crate::daemon::actors::memory::{
     MEMORY_NAME, MemoryActor, MemoryArgs, MemoryLimits, MemoryMsg,
 };
@@ -261,6 +261,7 @@ impl Actor for SupervisorActor {
                 machine_name,
                 claude_sessions: std::env::home_dir().map(|home| home.join(".claude/sessions")),
                 waiters: waiters.clone(),
+                door: ThreadDoor::Agents,
             },
             myself.get_cell(),
         )
