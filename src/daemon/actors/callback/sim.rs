@@ -195,10 +195,10 @@ struct Threads {
 impl SimulatedThread for Threads {
     fn knock(
         &self,
-        _: ThreadId,
+        thread: ThreadId,
         line: String,
     ) -> Pin<Box<dyn Future<Output = Result<AttemptOutcome, AppError>> + Send + '_>> {
-        Box::pin(knock(&self.world, self.life, line))
+        Box::pin(knock(&self.world, self.life, thread, line))
     }
 }
 
@@ -210,7 +210,12 @@ fn identify(line: &str) -> Option<(TaskId, u64)> {
     Some((TaskId(task), value.get("seq")?.as_u64()?))
 }
 
-async fn knock(shared: &Shared, life: u32, line: String) -> Result<AttemptOutcome, AppError> {
+async fn knock(
+    shared: &Shared,
+    life: u32,
+    thread: ThreadId,
+    line: String,
+) -> Result<AttemptOutcome, AppError> {
     let (key, answer, latency, knocking) = {
         let mut world = lock(shared);
         let Some((task, seq)) = identify(&line) else {
@@ -226,6 +231,11 @@ async fn knock(shared: &Shared, life: u32, line: String) -> Result<AttemptOutcom
             });
         };
         let key = (index, seq);
+        if world.tasks[index].thread != thread {
+            world.violate(format!(
+                "task#{index} event {seq} went to thread {thread}, not its origin thread"
+            ));
+        }
         let knocking = Knocking::start(shared, &mut world, index, life);
         check_knock(&mut world, task, key);
         world.knocked_in.insert(key, life);

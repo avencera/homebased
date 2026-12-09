@@ -511,12 +511,11 @@ impl Cloud {
         Ok(index)
     }
 
-    /// The coordinator got the answer of a create for `index`
-    fn answered_create(&mut self, index: usize) {
+    /// The coordinator got `answer` to a create for `index`
+    fn answered_create(&mut self, index: usize, answer: &Lease) {
         let now = self.now();
-        let lease = &mut self.leases[index];
-        lease.answered = true;
-        match lease.lease.release_reason() {
+        self.leases[index].answered = true;
+        match answer.release_reason() {
             Some(ReleaseReason::CreateFailed) => self.saw_failure(index, now),
             Some(_) => {}
             None => self.in_row = 0,
@@ -664,25 +663,25 @@ impl Cloudlease for SimCloud {
     ) -> Result<Lease, CloudleaseError> {
         // cloudlease answers busy while the provider works on a create, as
         // it does for a retry of that slot, so the coordinator never gets a
-        // provisioning lease from a create
-        let provisioning = |cloud: &Cloud, index: usize| {
-            cloud.leases[index].lease.state == LeaseState::Provisioning
-        };
-        let index = self
+        // provisioning lease from a create; the answer is the lease as it was
+        // when cloudlease answered, whatever it became on the way back
+        let (_, lease) = self
             .call(
-                |cloud| cloud.create_machine(run, slot, name, boot),
-                |cloud, index| {
-                    if !provisioning(cloud, *index) {
-                        cloud.answered_create(*index);
+                |cloud| {
+                    let index = cloud.create_machine(run, slot, name, boot)?;
+                    Ok((index, cloud.leases[index].lease.clone()))
+                },
+                |cloud, (index, lease)| {
+                    if lease.state != LeaseState::Provisioning {
+                        cloud.answered_create(*index, lease);
                     }
                 },
             )
             .await?;
-        let cloud = lock(&self.0);
-        if provisioning(&cloud, index) {
+        if lease.state == LeaseState::Provisioning {
             return Err(unavailable("simulated busy while provisioning"));
         }
-        Ok(cloud.leases[index].lease.clone())
+        Ok(lease)
     }
 
     async fn release_lease(&self, lease: &LeaseId) -> Result<(), CloudleaseError> {
