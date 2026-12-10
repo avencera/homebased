@@ -13,7 +13,7 @@ Exit codes: `0` success, `1` error, `2` usage (including bad spec or `--json` wi
 | `code` | Exit | Cause | Recovery |
 | --- | --- | --- | --- |
 | `daemon_unavailable` | 1, retry | Socket missing or refused | `homebased --json daemon status`. If down, start/restart ([setup.md](setup.md)). Running tasks survive. |
-| `daemon_busy` | 1 | Internal actor call timed out (slow disk); operation may still finish | Check state (`task show`/`task list`) before repeating; local submit auto-retries. If it keeps happening, tell the user the daemon or its disk needs attention. |
+| `daemon_busy` | 1 | Internal actor call timed out (slow disk); operation may still finish | Check state (`task show`/`task list`) before repeating; local submit, `message send` (now or scheduled), and `thread report` auto-retry for ~90 s with the same identity (a persistent busy send/schedule fails as `message_delivery_failed` naming the `--message-id` to reuse). If it keeps happening, tell the user the daemon or its disk needs attention. |
 | `daemon_already_running` | 5 | `daemon serve` while `daemon.lock` is held | Use the existing daemon. |
 | `tasks_in_flight` | 5 | `daemon stop` or `uninstall` with queued/running tasks | Wait for events, or confirm with user before `--yes`. |
 | `host_unit_home_mismatch` | 5 | `daemon uninstall` targets a different `--home` than installed unit | Match `--home`/`HOMEBASED_HOME` to `input.configured`, or reinstall for the desired home. |

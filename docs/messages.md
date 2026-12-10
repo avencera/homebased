@@ -26,7 +26,11 @@ Codex thread that T3 owns also gets it as a T3 turn, and any other Codex thread
 gets it through `codex queue`. A message to a thread that is running a turn
 waits for that turn to end; `--steer` delivers it into the running turn
 instead, for a stop, a correction, or an answer the turn is blocked on. Pass the same
-`--message-id <uuid>` to retry after a lost response. Delivery is synchronous
+`--message-id <uuid>` to retry after a lost response. When the local daemon
+answers `daemon_busy`, the CLI sends the same request again, with the same
+message UUID, for about 90 seconds; a daemon that stays busy fails the send
+with `message_delivery_failed`, whose text names the `--message-id` to retry
+with. Delivery is synchronous
 and at-least-once. A receiver crash before it stores the receipt can lead to a
 duplicate message. Read [messages.md](../.agents/skills/homebased/references/messages.md)
 for source, reply, and retry rules.
@@ -57,9 +61,16 @@ as `16:30` or `4:30pm`, which means its next occurrence. The sending machine's
 daemon keeps the message in its database and sends it through the same path as
 an immediate send once it is due, looking the destination up then; under T3,
 `--self` names the T3 thread, so a new session T3 starts for it still gets the
-message. The destination is also checked when the message is scheduled. A
-retryable failure is retried under the same message UUID with backoff from 30
-seconds to 15 minutes, for up to 24 hours after the due time. If the daemon is
+message. The destination is also checked when the message is scheduled. The
+CLI retries a schedule the daemon answers `daemon_busy` with the same time, and
+one it stays busy through fails with `message_delivery_failed`, naming the
+`--message-id` and exact `--at` to retry with; with `--message-id`, an `--at`
+that has passed is accepted, and a message that was never saved then goes out
+at once. At the due time a `daemon_busy`
+send is tried again within seconds; a send that still fails with
+`daemon_busy` or another retryable error is retried under the same message
+UUID with backoff from 30 seconds to 15 minutes, for up to 24 hours after the
+due time. If the daemon is
 down at the due time, the message goes out when it starts again.
 `homebased message scheduled` lists waiting messages, `--all` adds delivered,
 failed, and cancelled ones, and `homebased message cancel` cancels one that has

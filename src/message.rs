@@ -21,6 +21,16 @@ pub const MESSAGE_BODY_MAX_BYTES: usize = 16 * 1024;
 /// Longest destination thread reference, which can be whole T3 chip text
 pub const MESSAGE_REFERENCE_MAX_BYTES: usize = 4096;
 
+/// Whether sending a message again under the same UUID can fix `error`
+///
+/// The sender binds a message and the receiver deduplicates it by UUID, so
+/// `daemon_busy`, whose call may still finish after the sender stops waiting,
+/// is as safe to send again as any error a caller is told to retry
+#[must_use]
+pub fn send_retryable(error: &AppError) -> bool {
+    error.retryable() || crate::busy_retry::busy(error)
+}
+
 /// Stable identity of one direct message and all its explicit retries
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]

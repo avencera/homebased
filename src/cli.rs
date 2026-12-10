@@ -345,6 +345,18 @@ impl Ctx {
     pub fn print_error(&self, err: &AppError) {
         print_error(self.output, err);
     }
+
+    /// What a retried request says about each retry: a warning for a human,
+    /// nothing in JSON and quiet modes, which keep stderr to the final error
+    /// envelope
+    pub fn retry_notice(&self) -> impl FnMut(&AppError, std::time::Duration) + use<> {
+        let announce = self.output == OutputMode::Human;
+        move |error, delay| {
+            if announce {
+                eprintln!("warning: {error}; retrying in {delay:?}");
+            }
+        }
+    }
 }
 
 /// Write an error to stderr in the requested output mode

@@ -677,6 +677,8 @@ fn submit_error(h: &Harness, spec: &Value, args: &[&str], worker: Option<&str>) 
     (out.status.code().unwrap(), error)
 }
 
+#[path = "support/busy_proxy.rs"]
+mod busy_proxy;
 #[path = "integration/child_threads.rs"]
 mod child_threads;
 #[path = "integration/containers.rs"]

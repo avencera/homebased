@@ -7,6 +7,7 @@ use std::time::Duration;
 use clap::Subcommand;
 use serde_json::{Value, json};
 
+use crate::busy_retry::BusyRetry;
 use crate::callback::destination::SubmitOrigin;
 use crate::callback::{last_event_for_row, notify_event};
 use crate::client::Client;
@@ -395,7 +396,7 @@ pub(super) async fn submit_spec_value(ctx: &Ctx, mut value: Value) -> Result<Val
     let submission = parse_submission(&origin, &mut value)?;
     let (body, remote) = submission_body(&origin, submission, None, false)?;
     let client = Client::new(ctx.home.sock_path());
-    post_submit(&client, &body, remote, false).await
+    post_submit(&client, &body, remote, |_, _| {}).await
 }
 
 /// `task run` flags that shape the spec
@@ -537,8 +538,7 @@ async fn submit_normalized(
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let announce_retries = matches!(ctx.output, super::OutputMode::Human);
-    let value = post_submit(&client, &body, remote, announce_retries).await?;
+    let value = post_submit(&client, &body, remote, ctx.retry_notice()).await?;
     let id = value
         .get("id")
         .and_then(Value::as_str)
@@ -892,17 +892,6 @@ async fn followup_machines(
     })
 }
 
-/// Waits between local submit attempts. The daemon has stalled for over a
-/// minute when the disk was slow, so the schedule covers about 90 seconds
-const LOCAL_SUBMIT_RETRY_DELAYS: [Duration; 6] = [
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(15),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-];
-
 /// Post a submit, retrying a local one with the same request UUID while its outcome is unknown
 ///
 /// The request UUID makes the retry safe: the daemon returns the task an earlier
@@ -912,28 +901,18 @@ async fn post_submit(
     client: &Client,
     body: &Value,
     remote: bool,
-    announce_retries: bool,
+    on_retry: impl FnMut(&AppError, Duration),
 ) -> Result<Value, AppError> {
-    let delays: &[Duration] = if remote {
-        &[]
+    let retry = if remote {
+        BusyRetry::once()
     } else {
-        &LOCAL_SUBMIT_RETRY_DELAYS
+        BusyRetry::cli()
     };
-    let mut delays = delays.iter();
-    loop {
-        let error = match client.post("/v1/tasks", body).await {
-            Err(error) if retries_local_submit(&error) => error,
-            result => return result,
-        };
-        let Some(delay) = delays.next() else {
-            return Err(error);
-        };
-        // JSON and quiet modes keep stderr to the final error envelope
-        if announce_retries {
-            eprintln!("warning: {error}; retrying in {}s", delay.as_secs());
-        }
-        tokio::time::sleep(*delay).await;
-    }
+    retry
+        .run(retries_local_submit, on_retry, || {
+            client.post("/v1/tasks", body)
+        })
+        .await
 }
 
 fn retries_local_submit(error: &AppError) -> bool {
