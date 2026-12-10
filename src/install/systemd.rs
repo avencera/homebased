@@ -5,7 +5,7 @@ use std::process::Command;
 
 use crate::config::CONFIG_ENV;
 use crate::error::AppError;
-use crate::home::Home;
+use crate::home::{Home, LockMode, flock_exclusive};
 use crate::install::{
     HostUnitState, WEB_LISTEN_ENV, agent_paths, binary_path, classify_configured_home,
     installer_path, web_listen_env,
@@ -17,6 +17,30 @@ use crate::pool::boot::SYSTEMD_SERVICE_LIFETIME;
 pub fn unit_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(home).join(".config/systemd/user/homebased.service")
+}
+
+/// Exclusive hold on the unit file, shared by every process that reads the
+/// unit to decide what to write back
+///
+/// `daemon install` runs in its own process and a daemon of another home can
+/// start at the same time, so an in-process lock would not serialize them. The
+/// lock is a sibling file without a unit suffix, so systemd ignores it, and the
+/// flock is released when the guard drops
+#[must_use]
+struct UnitLock {
+    _file: std::fs::File,
+}
+
+impl UnitLock {
+    /// Wait for the lock beside `unit`, creating its directory if needed
+    fn acquire(unit: &Path) -> Result<Self, AppError> {
+        let dir = unit.parent().ok_or_else(|| AppError::Internal {
+            message: format!("{} has no parent directory", unit.display()),
+        })?;
+        std::fs::create_dir_all(dir)?;
+        let _file = flock_exclusive(&dir.join(".homebased.service.lock"), LockMode::Blocking)?;
+        Ok(Self { _file })
+    }
 }
 
 /// Inspect whether the installed unit belongs to `home`.
@@ -115,9 +139,20 @@ fn render_with(
             quote_systemd_environment(CONFIG_ENV, &path.display().to_string())?
         ));
     }
+    let exec_start = format!(
+        "{} daemon serve --home {}",
+        quote_systemd_argument(&bin.display().to_string(), false)?,
+        quote_systemd_argument(&home.display().to_string(), true)?,
+    );
+    Ok(unit_text(&exec_start, &env_lines))
+}
+
+/// The unit template; `exec_start` and `env_lines` are the install-time
+/// choices, everything else belongs to the release
+fn unit_text(exec_start: &str, env_lines: &str) -> String {
     // with RestartSec=2, allowing 10 restarts per 60s lets transient failures
     // recover without immediately exhausting systemd's default 5-in-10s limit
-    Ok(format!(
+    format!(
         "[Unit]\n\
          Description=homebased task supervisor\n\
          After=default.target\n\
@@ -125,25 +160,221 @@ fn render_with(
          StartLimitBurst=10\n\
          \n\
          [Service]\n\
-         ExecStart={} daemon serve --home {}\n\
+         ExecStart={exec_start}\n\
          {SYSTEMD_SERVICE_LIFETIME}\
          {env_lines}\
          \n\
          [Install]\n\
-         WantedBy=default.target\n",
-        quote_systemd_argument(&bin.display().to_string(), false)?,
-        quote_systemd_argument(&home.display().to_string(), true)?,
-    ))
+         WantedBy=default.target\n"
+    )
+}
+
+/// What an installed unit becomes under this release's template
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UnitRefresh {
+    /// The unit already matches the template
+    Current,
+    /// The template text to write, and the installed lines it drops
+    Stale { text: String, dropped: Vec<String> },
+}
+
+/// Re-render an installed unit with this release's template, keeping its
+/// `ExecStart` and `[Service]` `Environment=` lines verbatim, since those were
+/// chosen at install time from the installing shell
+///
+/// `None` when the unit is not one homebased generated: no single daemon
+/// invocation, or a line continuation this reader does not follow
+pub(crate) fn refresh_unit_text(installed: &str) -> Option<UnitRefresh> {
+    parse_unit_home(installed)?;
+    let mut exec_start = None;
+    let mut env_lines = String::new();
+    let mut in_service = false;
+    for line in installed.lines() {
+        let line = line.trim();
+        if line.ends_with('\\') {
+            return None;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_service = line == "[Service]";
+            continue;
+        }
+        if !in_service {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("ExecStart=") {
+            exec_start = Some(value);
+        } else if line
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim_end() == "Environment")
+        {
+            env_lines.push_str(line);
+            env_lines.push('\n');
+        }
+    }
+    let text = unit_text(exec_start?, &env_lines);
+    if text == installed {
+        return Some(UnitRefresh::Current);
+    }
+    let kept: std::collections::HashSet<&str> = text.lines().collect();
+    let dropped = installed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']))
+        .filter(|line| !kept.contains(line))
+        .map(str::to_owned)
+        .collect();
+    Some(UnitRefresh::Stale { text, dropped })
+}
+
+/// Rewrite the installed unit from this release's template when it serves
+/// `home` and differs, and say whether systemd needs a `daemon-reload`
+///
+/// Synchronous so the decision reflects the unit as it is when the daemon
+/// starts. Drop-ins in `homebased.service.d/` are the user's and are left
+/// alone. `ExecStart` and `Environment=` are kept, so nothing but template
+/// directives such as `OOMPolicy` changes. Failures are logged and leave
+/// startup alone
+pub fn refresh_installed_unit(home: &Home) -> UnitReload {
+    // without `HOME` the unit path falls back to a shared directory, which is
+    // never this user's unit
+    if std::env::var_os("HOME").is_none() {
+        return UnitReload::NotNeeded;
+    }
+    let path = unit_path();
+    // with no unit there is nothing to refresh, and no lock file to leave
+    // behind; the checks below repeat under the lock
+    if std::fs::symlink_metadata(&path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        return UnitReload::NotNeeded;
+    }
+    // held from the read through the rename, so a concurrent `daemon install`
+    // or uninstall either lands first and is re-read, or waits for this write
+    let _lock = match UnitLock::acquire(&path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!("lock {}: {err}", path.display());
+            return UnitReload::NotNeeded;
+        }
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // a linked unit lives in someone's checkout; replacing the link
+            // would cut it off from its source
+            tracing::info!("{} is a symlink; not refreshing it", path.display());
+            return UnitReload::NotNeeded;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return UnitReload::NotNeeded,
+        Err(err) => {
+            tracing::warn!("read {}: {err}", path.display());
+            return UnitReload::NotNeeded;
+        }
+    }
+    let installed = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!("read {}: {err}", path.display());
+            return UnitReload::NotNeeded;
+        }
+    };
+    if classify_configured_home(home, parse_unit_home(&installed)) != HostUnitState::SelectedHome {
+        return UnitReload::NotNeeded;
+    }
+    let Some(UnitRefresh::Stale { text, dropped }) = refresh_unit_text(&installed) else {
+        return UnitReload::NotNeeded;
+    };
+    if let Err(err) = write_unit_atomically(&path, &text) {
+        tracing::warn!("refresh {}: {err}", path.display());
+        return UnitReload::NotNeeded;
+    }
+    if !dropped.is_empty() {
+        tracing::warn!(
+            ?dropped,
+            "refreshed {} from this release's template; put custom settings in homebased.service.d/*.conf",
+            path.display()
+        );
+    }
+    UnitReload::Needed
+}
+
+/// Whether a startup refresh changed the unit file on disk
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum UnitReload {
+    /// The unit was absent, current, or not this home's to change
+    NotNeeded,
+    /// The unit was rewritten and systemd still runs the old one
+    Needed,
+}
+
+/// `systemctl --user daemon-reload` after a refresh, bounded by a timeout
+pub async fn reload_after_refresh() {
+    match reload_with_timeout().await {
+        Ok(()) => tracing::info!("reloaded systemd after refreshing the unit"),
+        // the next `daemon restart` or `update` reloads before restarting
+        Err(err) => tracing::warn!("refreshed the unit, but daemon-reload failed: {err}"),
+    }
+}
+
+fn write_unit_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // a reader never sees half a unit; the name has no unit suffix, so
+    // systemd ignores it if a crash leaves it behind
+    let tmp = path.with_file_name(".homebased.service.refresh");
+    // a leftover, even a symlink, is removed rather than followed
+    match std::fs::remove_file(&tmp) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mode = std::fs::metadata(path)?.permissions().mode() & 0o7777;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    // the umask can narrow `mode`; the unit keeps exactly its old permissions
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+/// Bound on the startup `daemon-reload`, so a wedged user manager cannot
+/// hold the daemon's startup task
+const RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn reload_with_timeout() -> Result<(), String> {
+    let status = tokio::time::timeout(
+        RELOAD_TIMEOUT,
+        tokio::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| format!("timed out after {RELOAD_TIMEOUT:?}"))?
+    .map_err(|err| format!("systemctl: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("systemctl exited with {status}"))
+    }
 }
 
 /// Write, verify, enable, and start with an optional explicit config file.
 pub fn install(home: &Home, config: Option<&Path>) -> Result<(), AppError> {
-    let text = render(home, config)?;
     let path = unit_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    {
+        // render reads the installed unit for its dashboard bind, so the lock
+        // covers that read and the write; a startup refresh waiting on it then
+        // re-reads this unit instead of writing back the old one
+        let _lock = UnitLock::acquire(&path)?;
+        let text = render(home, config)?;
+        std::fs::write(&path, &text)?;
     }
-    std::fs::write(&path, &text)?;
     verify(&path)?;
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["enable", "--now", "homebased.service"])?;
@@ -157,7 +388,9 @@ pub fn uninstall() -> Result<(), AppError> {
     let _ = run_systemctl(&["disable", "--now", "homebased.service"]);
     let path = unit_path();
     if path.exists() {
-        std::fs::remove_file(path)?;
+        // a startup refresh that already read the unit must not rename it back
+        let _lock = UnitLock::acquire(&path)?;
+        std::fs::remove_file(&path)?;
     }
     // a stale generation only matters to systemd, not to this command's result
     let _ = run_systemctl(&["daemon-reload"]);
@@ -367,8 +600,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        inspect_host_unit_at, installed_web_listen, parse_unit_home, quote_systemd_environment,
-        render_with,
+        UnitRefresh, inspect_host_unit_at, installed_web_listen, parse_unit_home,
+        quote_systemd_environment, refresh_unit_text, render_with,
     };
     use crate::config::CONFIG_ENV;
     use crate::home::Home;
@@ -391,6 +624,83 @@ mod tests {
              [Install]\n\
              WantedBy=default.target\n"
         )
+    }
+
+    #[test]
+    fn refresh_leaves_a_unit_this_release_rendered() {
+        let home = Home::resolve(Some(PathBuf::from("/tmp/hb-state"))).unwrap();
+        let config = Path::new("/tmp/config %i.toml");
+        let text = render_with(&home, Some(config), Some("127.0.0.1:9".into())).unwrap();
+
+        assert_eq!(refresh_unit_text(&text), Some(UnitRefresh::Current));
+    }
+
+    // the shape an October release installed: no `OOMPolicy`, so systemd's
+    // `stop` restarted the daemon on every task OOM kill
+    #[test]
+    fn refresh_adds_template_settings_and_keeps_install_choices() {
+        let installed = sample_unit(
+            r#""/home/u/.local/bin/homebased""#,
+            r#""/home/u/.local/state/homebased""#,
+        )
+        .replace(
+            "TimeoutStopSec=15\n",
+            "TimeoutStopSec=15\nExecStop=/bin/true\n",
+        );
+
+        let Some(UnitRefresh::Stale { text, dropped }) = refresh_unit_text(&installed) else {
+            panic!("{installed}");
+        };
+
+        assert_eq!(
+            text,
+            "[Unit]\n\
+             Description=homebased task supervisor\n\
+             After=default.target\n\
+             StartLimitIntervalSec=60\n\
+             StartLimitBurst=10\n\
+             \n\
+             [Service]\n\
+             ExecStart=\"/home/u/.local/bin/homebased\" daemon serve --home \"/home/u/.local/state/homebased\"\n\
+             KillMode=process\n\
+             OOMPolicy=continue\n\
+             Restart=on-failure\n\
+             RestartSec=2\n\
+             TimeoutStopSec=15\n\
+             Environment=PATH=/usr/bin\n\
+             Environment=HOMEBASED_WEB_LISTEN=127.0.0.1:9\n\
+             \n\
+             [Install]\n\
+             WantedBy=default.target\n"
+        );
+        assert_eq!(dropped, ["ExecStop=/bin/true"]);
+        // systemd allows spaces around `=`, and a config override must survive
+        let spaced = installed.replace(
+            "Environment=PATH=/usr/bin\n",
+            "Environment = HOMEBASED_CONFIG=/etc/hb.toml\n",
+        );
+        let Some(UnitRefresh::Stale { text, .. }) = refresh_unit_text(&spaced) else {
+            panic!("{spaced}");
+        };
+        assert!(
+            text.lines()
+                .any(|line| line == "Environment = HOMEBASED_CONFIG=/etc/hb.toml"),
+            "{text}"
+        );
+        assert_eq!(refresh_unit_text(&text), Some(UnitRefresh::Current));
+    }
+
+    #[test]
+    fn refresh_refuses_units_it_did_not_generate() {
+        assert_eq!(
+            refresh_unit_text("[Service]\nExecStart=/usr/bin/sleep 10\n"),
+            None
+        );
+        let continued = sample_unit("/opt/homebased", "/tmp/hb-state").replace(
+            "Environment=PATH=/usr/bin\n",
+            "Environment=PATH=/usr/bin \\\n  FOO=1\n",
+        );
+        assert_eq!(refresh_unit_text(&continued), None);
     }
 
     #[test]

@@ -132,11 +132,17 @@ config that still sets it fails to load, so delete the line before updating.
 Each task's command runs with an OOM score 300 above the daemon's, up to the
 kernel's maximum, so when the cgroup reaches its cap the kernel prefers to kill
 a task over the daemon. The Linux unit sets `OOMPolicy=continue`, so a task killed
-for memory does not make systemd stop the daemon. `homebased update` keeps the
-unit it finds, so a unit installed by an earlier release needs `homebased
-daemon install` once, with the same `--config` it was installed with.
-`daemon install` rewrites the whole unit, so keep settings of your own, such
-as `MemoryMax`, in a drop-in like
-`~/.config/systemd/user/homebased.service.d/memory-cap.conf`, which it leaves
-alone. Adding `OOMPolicy=continue` to such a drop-in works without a
-reinstall.
+for memory does not make systemd stop the daemon. A unit installed by an
+earlier release may lack that line: on Linux, each time the daemon starts it
+compares the installed unit for its home with what its own release would
+write, and when they differ it rewrites the unit and runs `systemctl --user
+daemon-reload`. It keeps the unit's `ExecStart` and `Environment=` lines, which
+`daemon install` took from the installing shell, and the reload applies the
+new settings to the running daemon. The first start after `homebased update`
+does this, whichever release ran the update. The refresh and `daemon install`
+take the same lock, `~/.config/systemd/user/.homebased.service.lock`, so a
+refresh that starts while an install is writing waits and then reads the new
+unit instead of writing the old one back. Lines it drops are logged. Keep
+settings of your own, such as `MemoryMax`, in a drop-in like
+`~/.config/systemd/user/homebased.service.d/memory-cap.conf`; neither this
+refresh nor `daemon install` touches drop-ins.
