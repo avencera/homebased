@@ -390,6 +390,63 @@ fn startup_rewrites_a_stale_unit_and_keeps_user_drop_ins() {
     );
 }
 
+// `daemon install` runs in its own process; a startup refresh that read the
+// unit before an install wrote a newer one must not rename the old copy back
+// over it, so both hold the lock beside the unit and refresh re-reads under it
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_refresh_waits_for_the_unit_lock_and_keeps_a_newer_install() {
+    let mut h = Harness::new();
+    h.install_fake_supervisor();
+    let unit = h.host_unit_path();
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    let stale = format!(
+        "[Service]\nExecStart=/opt/hb/homebased daemon serve --home {}\nKillMode=process\n",
+        h.home.display()
+    );
+    fs::write(&unit, &stale).unwrap();
+    let lock = homebased::home::flock_exclusive(
+        &unit.with_file_name(".homebased.service.lock"),
+        homebased::home::LockMode::Blocking,
+    )
+    .unwrap();
+    h.clear_supervisor_log();
+
+    // the daemon blocks in its startup refresh until the lock is released
+    let newer = h.dir.path().join("other-state");
+    let installer = {
+        let unit = unit.clone();
+        let stale = stale.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1500));
+            // the refresh waited rather than rewriting the unit it would read
+            let seen = fs::read_to_string(&unit).unwrap();
+            let newer_unit = format!(
+                "[Service]\nExecStart=/usr/bin/homebased daemon serve --home {}\n\
+                 KillMode=process\n",
+                newer.display()
+            );
+            fs::write(&unit, &newer_unit).unwrap();
+            drop(lock);
+            (seen == stale, newer_unit)
+        })
+    };
+    h.restart_daemon();
+    let (waited, newer_unit) = installer.join().unwrap();
+
+    assert!(
+        waited,
+        "startup refresh rewrote the unit while it was locked"
+    );
+    assert_eq!(fs::read_to_string(&unit).unwrap(), newer_unit);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        h.supervisor_calls().is_empty(),
+        "{:?}",
+        h.supervisor_calls()
+    );
+}
+
 // a unit linked from a checkout stays a link to its source
 #[test]
 #[cfg(target_os = "linux")]

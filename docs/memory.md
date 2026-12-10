@@ -139,7 +139,10 @@ write, and when they differ it rewrites the unit and runs `systemctl --user
 daemon-reload`. It keeps the unit's `ExecStart` and `Environment=` lines, which
 `daemon install` took from the installing shell, and the reload applies the
 new settings to the running daemon. The first start after `homebased update`
-does this, whichever release ran the update. Lines it drops are logged. Keep
+does this, whichever release ran the update. The refresh and `daemon install`
+take the same lock, `~/.config/systemd/user/.homebased.service.lock`, so a
+refresh that starts while an install is writing waits and then reads the new
+unit instead of writing the old one back. Lines it drops are logged. Keep
 settings of your own, such as `MemoryMax`, in a drop-in like
 `~/.config/systemd/user/homebased.service.d/memory-cap.conf`; neither this
 refresh nor `daemon install` touches drop-ins.

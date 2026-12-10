@@ -5,7 +5,7 @@ use std::process::Command;
 
 use crate::config::CONFIG_ENV;
 use crate::error::AppError;
-use crate::home::Home;
+use crate::home::{Home, LockMode, flock_exclusive};
 use crate::install::{
     HostUnitState, WEB_LISTEN_ENV, agent_paths, binary_path, classify_configured_home,
     installer_path, web_listen_env,
@@ -17,6 +17,30 @@ use crate::pool::boot::SYSTEMD_SERVICE_LIFETIME;
 pub fn unit_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(home).join(".config/systemd/user/homebased.service")
+}
+
+/// Exclusive hold on the unit file, shared by every process that reads the
+/// unit to decide what to write back
+///
+/// `daemon install` runs in its own process and a daemon of another home can
+/// start at the same time, so an in-process lock would not serialize them. The
+/// lock is a sibling file without a unit suffix, so systemd ignores it, and the
+/// flock is released when the guard drops
+#[must_use]
+struct UnitLock {
+    _file: std::fs::File,
+}
+
+impl UnitLock {
+    /// Wait for the lock beside `unit`, creating its directory if needed
+    fn acquire(unit: &Path) -> Result<Self, AppError> {
+        let dir = unit.parent().ok_or_else(|| AppError::Internal {
+            message: format!("{} has no parent directory", unit.display()),
+        })?;
+        std::fs::create_dir_all(dir)?;
+        let _file = flock_exclusive(&dir.join(".homebased.service.lock"), LockMode::Blocking)?;
+        Ok(Self { _file })
+    }
 }
 
 /// Inspect whether the installed unit belongs to `home`.
@@ -217,6 +241,21 @@ pub fn refresh_installed_unit(home: &Home) -> UnitReload {
         return UnitReload::NotNeeded;
     }
     let path = unit_path();
+    // with no unit there is nothing to refresh, and no lock file to leave
+    // behind; the checks below repeat under the lock
+    if std::fs::symlink_metadata(&path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        return UnitReload::NotNeeded;
+    }
+    // held from the read through the rename, so a concurrent `daemon install`
+    // or uninstall either lands first and is re-read, or waits for this write
+    let _lock = match UnitLock::acquire(&path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!("lock {}: {err}", path.display());
+            return UnitReload::NotNeeded;
+        }
+    };
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             // a linked unit lives in someone's checkout; replacing the link
@@ -327,12 +366,15 @@ async fn reload_with_timeout() -> Result<(), String> {
 
 /// Write, verify, enable, and start with an optional explicit config file.
 pub fn install(home: &Home, config: Option<&Path>) -> Result<(), AppError> {
-    let text = render(home, config)?;
     let path = unit_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    {
+        // render reads the installed unit for its dashboard bind, so the lock
+        // covers that read and the write; a startup refresh waiting on it then
+        // re-reads this unit instead of writing back the old one
+        let _lock = UnitLock::acquire(&path)?;
+        let text = render(home, config)?;
+        std::fs::write(&path, &text)?;
     }
-    std::fs::write(&path, &text)?;
     verify(&path)?;
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["enable", "--now", "homebased.service"])?;
@@ -346,7 +388,9 @@ pub fn uninstall() -> Result<(), AppError> {
     let _ = run_systemctl(&["disable", "--now", "homebased.service"]);
     let path = unit_path();
     if path.exists() {
-        std::fs::remove_file(path)?;
+        // a startup refresh that already read the unit must not rename it back
+        let _lock = UnitLock::acquire(&path)?;
+        std::fs::remove_file(&path)?;
     }
     // a stale generation only matters to systemd, not to this command's result
     let _ = run_systemctl(&["daemon-reload"]);
