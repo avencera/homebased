@@ -181,7 +181,7 @@ impl Store {
                 });
             }
             Settlement::Attempt(outcome) => {
-                attempt_delivery(outcome, attempts, last_error, waiting_since)?
+                attempt_delivery(outcome, attempts, last_error, waiting_since, clock.now())?
             }
         };
         let settled = !delivery.is_unsettled();
@@ -473,6 +473,7 @@ fn attempt_delivery(
     attempts: u8,
     last_error: Option<String>,
     waiting_since: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
 ) -> Result<DeliveryState, EventError> {
     Ok(match outcome {
         DeliveryOutcome::Delivered if attempts > 0 => DeliveryState::Delivered {
@@ -480,9 +481,9 @@ fn attempt_delivery(
             last_error,
         },
         DeliveryOutcome::Deferred(reason) if attempts > 0 => {
-            let since = waiting_since.unwrap_or_else(Utc::now);
+            let since = waiting_since.unwrap_or(now);
             let attempts = attempts.saturating_sub(1);
-            if Utc::now() - since >= THREAD_WAIT_LIMIT {
+            if now - since >= THREAD_WAIT_LIMIT {
                 DeliveryState::DeliveryFailed {
                     attempts,
                     last_error: format!(

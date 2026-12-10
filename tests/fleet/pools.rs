@@ -313,6 +313,8 @@ fn a_pool_boots_machines_for_jobs_hands_over_secrets_and_releases_idle_machines(
             "3s",
             "--env-file",
             &env_text,
+            "--spend-cap",
+            "12.50",
         ],
     );
 
@@ -400,6 +402,8 @@ fn a_pool_boots_machines_for_jobs_hands_over_secrets_and_releases_idle_machines(
         let written = fs::read_to_string(outputs.join(job.to_string())).unwrap();
         assert_eq!(written, "s3cret-upload-token");
     }
+    // the run create carried the pool's spend cap in cents
+    assert_eq!(fake.spend_caps()["afv"], Some(1250));
     let leases = fake.leases();
     assert_eq!(
         leases.len(),
@@ -574,52 +578,6 @@ fn renewal_lasts_while_output_flows_and_a_stalled_job_fails_with_its_machine() {
     );
 }
 
-#[test]
-fn a_pool_whose_run_cloudlease_lost_ends_and_fails_its_waiting_jobs() {
-    let fake = FakeCloudlease::start(Duration::from_secs(4));
-    let origin = coordinator(&fake);
-    let thread = thread(&origin);
-    cli(
-        &origin,
-        thread,
-        &[
-            "pool",
-            "create",
-            "lost",
-            "--machine-class",
-            "do-c16",
-            "--max",
-            "1",
-            "--deadline",
-            "1h",
-        ],
-    );
-    // the coordinator asks for a machine, which never boots here
-    let job = run(&origin, thread, "lost", "true");
-    assert!(wait_until(Duration::from_secs(30), || !fake
-        .leases()
-        .is_empty()));
-
-    fake.forget_runs();
-    assert!(
-        wait_until(Duration::from_secs(30), || {
-            pool(&origin, thread, "lost")["state"] == "released"
-        }),
-        "the pool never ended: {}",
-        pool(&origin, thread, "lost")
-    );
-    let shown = pool(&origin, thread, "lost");
-    assert_eq!(shown["code"], "run_not_found", "{shown}");
-    assert!(wait_until(Duration::from_secs(20), || final_event(
-        &origin, job
-    )
-    .is_some()));
-    assert_eq!(
-        final_event(&origin, job).unwrap().event,
-        JobEventKind::JobFailed
-    );
-}
-
 /// Error code a job that never got a machine ended with
 fn held_code(event: &JobEvent) -> Value {
     serde_json::to_value(&event.held_ending).unwrap()["code"].clone()
@@ -638,101 +596,6 @@ fn class_capacity(daemon: &Daemon, thread: ThreadId, class: &str) -> Option<u64>
         }
     }
     find(&cli(daemon, thread, &["ci", "slots"]), class)
-}
-
-#[test]
-fn a_pool_stops_asking_after_machines_the_provider_cannot_create() {
-    let fake = FakeCloudlease::start(Duration::from_secs(4));
-    let origin = coordinator(&fake);
-    let thread = thread(&origin);
-    fake.fail_creates(10);
-    cli(
-        &origin,
-        thread,
-        &[
-            "pool",
-            "create",
-            "flaky",
-            "--machine-class",
-            "do-c16",
-            "--max",
-            "2",
-            "--deadline",
-            "1h",
-            "--spend-cap",
-            "12.50",
-        ],
-    );
-    let job = run(&origin, thread, "flaky", "true");
-
-    // three failed creates, with a pause after each, and then no more
-    assert!(
-        wait_until(Duration::from_secs(60), || {
-            pool(&origin, thread, "flaky")["state"] == "released"
-        }),
-        "the pool never stopped: {}",
-        pool(&origin, thread, "flaky")
-    );
-    let shown = pool(&origin, thread, "flaky");
-    assert_eq!(shown["reason"], "create_failed", "{shown}");
-    let leases = fake.leases();
-    assert_eq!(leases.len(), 3, "{leases:?}");
-    let created: Vec<_> = leases.iter().map(|lease| lease.created_at).collect();
-    assert!(
-        created
-            .windows(2)
-            .all(|pair| pair[1] - pair[0] >= chrono::Duration::seconds(3)),
-        "creates did not back off: {created:?}"
-    );
-    for machine in shown["machines"].as_array().unwrap() {
-        assert_eq!(machine["reason"], "create_failed", "{shown}");
-    }
-    assert_eq!(fake.spend_caps()["flaky"], Some(1250));
-
-    assert!(wait_until(Duration::from_secs(20), || final_event(
-        &origin, job
-    )
-    .is_some()));
-    let event = final_event(&origin, job).unwrap();
-    assert_eq!(event.event, JobEventKind::JobFailed);
-    assert_eq!(held_code(&event), "create_failed");
-}
-
-#[test]
-fn creates_whose_answers_were_lost_still_count_as_failed_in_a_row() {
-    let fake = FakeCloudlease::start(Duration::from_secs(4));
-    let origin = coordinator(&fake);
-    let thread = thread(&origin);
-    // each create's answer is lost, and the lease shows provisioning for a few
-    // passes before the provider fails it
-    fake.fail_creates(10);
-    fake.slow_creates(10);
-    cli(
-        &origin,
-        thread,
-        &[
-            "pool",
-            "create",
-            "slow",
-            "--machine-class",
-            "do-c16",
-            "--max",
-            "1",
-            "--deadline",
-            "1h",
-        ],
-    );
-    run(&origin, thread, "slow", "true");
-
-    assert!(
-        wait_until(Duration::from_secs(90), || {
-            pool(&origin, thread, "slow")["state"] == "released"
-        }),
-        "the pool never stopped: {}",
-        pool(&origin, thread, "slow")
-    );
-    assert_eq!(pool(&origin, thread, "slow")["reason"], "create_failed");
-    assert_eq!(fake.leases().len(), 3);
 }
 
 #[test]
@@ -1120,46 +983,6 @@ fn a_run_cloudlease_ends_outside_the_coordinator_ends_the_pool() {
         "spend_cap"
     );
     assert_eq!(fake.leases().len(), 1);
-}
-
-#[test]
-fn a_machine_that_never_joins_frees_its_slot_when_its_boot_grace_ends() {
-    let fake = FakeCloudlease::start(Duration::from_secs(4));
-    // a lease's first heartbeat deadline gives the boot grace
-    fake.set_boot_grace(Duration::from_secs(8));
-    let origin = coordinator(&fake);
-    let thread = thread(&origin);
-    create_pool(&origin, thread, "slowboot", &["--max", "1"]);
-    run(&origin, thread, "slowboot", "true");
-
-    // no machine boots here, so cloudlease lets the first lease's heartbeat
-    // lapse at the end of its grace, and the job that still waits gets a
-    // second machine under --max 1
-    assert!(
-        wait_until(Duration::from_secs(40), || fake.leases().len() == 2),
-        "no second machine was asked for: {}\n{:?}",
-        pool(&origin, thread, "slowboot"),
-        fake.leases()
-    );
-    let first = fake.leases().remove(0);
-    assert_eq!(
-        first.release.as_ref().unwrap(),
-        &("heartbeat_lapsed".to_owned(), "cloudlease"),
-        "{first:?}"
-    );
-    let shown = pool(&origin, thread, "slowboot");
-    let machine = shown["machines"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|machine| machine["name"] == first.hostname.as_str())
-        .unwrap();
-    assert_eq!(
-        (&machine["state"], &machine["reason"]),
-        (&json!("released"), &json!("heartbeat_lapsed")),
-        "{shown}"
-    );
-    cli(&origin, thread, &["pool", "release", "slowboot"]);
 }
 
 #[test]

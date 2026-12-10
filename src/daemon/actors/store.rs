@@ -61,7 +61,7 @@ fn identity_error(error: IdentityError) -> AppError {
     }
 }
 
-fn event_error(error: EventError) -> AppError {
+pub(crate) fn event_error(error: EventError) -> AppError {
     match error {
         EventError::RouteNotFound { task } => AppError::RouteNotFound { task },
         EventError::OwnerConflict { task } => AppError::ClusterTaskConflict { task },
@@ -1381,6 +1381,12 @@ impl StoreChanges {
                 }
             }
         }
+    }
+
+    /// Changes a simulation signals itself through `notify`
+    #[cfg(test)]
+    pub(crate) fn from_notify(notify: Arc<Notify>) -> Self {
+        Self { notify }
     }
 
     /// Wait for a change since the last wait, for `deadline`, or for

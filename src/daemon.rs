@@ -438,6 +438,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
             state.supervisor.clone(),
             state.machine.identity.machine,
             state.fleet.clone(),
+            state.clock,
         ),
     );
     loops.spawn_required("job_events", event_sender::jobs::run(state.clone()));

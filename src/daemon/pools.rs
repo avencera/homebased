@@ -30,16 +30,17 @@ use crate::config::PoolsConfig;
 use crate::domain::API_VERSION;
 use crate::error::AppError;
 use crate::fleet::advertisement::MACHINE_PROBE_PATH;
+use crate::machine::MachineName;
 use crate::pool::boot::{BootPayload, BootPlan};
 use crate::pool::cloudlease::{
     CloudleaseClient, CloudleaseError, Lease, LeaseState, Run, RunState,
 };
 use crate::pool::{
     DEFAULT_IDLE_LIMIT, DEFAULT_JOB_RETRIES, DEFAULT_MIN_FREE_DISK_GIB, DEFAULT_STALL_AFTER,
-    JoinAnswer, JoinRequest, JoinToken, JoinedMachine, MAX_JOB_RETRIES, MAX_LIFETIME, MAX_MACHINES,
-    MachineClass, MachineLease, MachineReleased, MachineState, Pool, PoolCode, PoolEnd, PoolError,
-    PoolMachine, PoolName, PoolReach, PoolSettings, PoolState, PoolView, ReleaseReason, Rerun,
-    RerunPolicy, RunEndCause, SlotId, parse_env_file,
+    JoinAnswer, JoinRequest, JoinToken, JoinedMachine, LeaseId, MAX_JOB_RETRIES, MAX_LIFETIME,
+    MAX_MACHINES, MachineClass, MachineLease, MachineReleased, MachineState, Pool, PoolCode,
+    PoolEnd, PoolError, PoolMachine, PoolName, PoolReach, PoolSettings, PoolState, PoolView,
+    ReleaseReason, Rerun, RerunPolicy, RunEndCause, RunId, SlotId, parse_env_file,
 };
 use crate::pool::{
     DEFAULT_SETUP_TIMEOUT, MAX_SETUP_FAILURES, MAX_SETUP_TIMEOUT, MachineSetup, PoolSetup,
@@ -760,6 +761,79 @@ async fn save_machine(state: &AppState, machine: &PoolMachine) -> Result<(), App
     .await
 }
 
+/// What the coordinator asks cloudlease
+///
+/// The daemon's [`CloudleaseClient`] sends each call over HTTP; a simulation
+/// answers from a seeded fake that loses answers, refuses, and fails creates
+pub(super) trait Cloudlease: Send + Sync {
+    /// Create the pool's run; the same `request` returns the same run
+    fn create_run(
+        &self,
+        request: uuid::Uuid,
+        pool: &PoolName,
+        settings: &PoolSettings,
+    ) -> impl Future<Output = Result<Run, CloudleaseError>> + Send;
+
+    /// Read a run with every lease, released ones too
+    fn run(&self, run: &RunId) -> impl Future<Output = Result<Run, CloudleaseError>> + Send;
+
+    /// Release a run and every lease of it
+    fn release_run(&self, run: &RunId) -> impl Future<Output = Result<(), CloudleaseError>> + Send;
+
+    /// Ask for one machine; the same slot returns the same lease
+    fn create_machine(
+        &self,
+        run: &RunId,
+        slot: SlotId,
+        name: &MachineName,
+        boot: &BootPayload,
+    ) -> impl Future<Output = Result<Lease, CloudleaseError>> + Send;
+
+    /// Release one machine's lease
+    fn release_lease(
+        &self,
+        lease: &LeaseId,
+    ) -> impl Future<Output = Result<(), CloudleaseError>> + Send;
+}
+
+impl Cloudlease for CloudleaseClient {
+    async fn create_run(
+        &self,
+        request: uuid::Uuid,
+        pool: &PoolName,
+        settings: &PoolSettings,
+    ) -> Result<Run, CloudleaseError> {
+        let (client, pool, settings) = (self.clone(), pool.clone(), settings.clone());
+        blocking(move || client.create_run(request, &pool, &settings)).await
+    }
+
+    async fn run(&self, run: &RunId) -> Result<Run, CloudleaseError> {
+        let (client, run) = (self.clone(), run.clone());
+        blocking(move || client.run(&run)).await
+    }
+
+    async fn release_run(&self, run: &RunId) -> Result<(), CloudleaseError> {
+        let (client, run) = (self.clone(), run.clone());
+        blocking(move || client.release_run(&run)).await
+    }
+
+    async fn create_machine(
+        &self,
+        run: &RunId,
+        slot: SlotId,
+        name: &MachineName,
+        boot: &BootPayload,
+    ) -> Result<Lease, CloudleaseError> {
+        let (client, run, name, boot) = (self.clone(), run.clone(), name.clone(), boot.clone());
+        blocking(move || client.create_machine(&run, slot, &name, &boot)).await
+    }
+
+    async fn release_lease(&self, lease: &LeaseId) -> Result<(), CloudleaseError> {
+        let (client, lease) = (self.clone(), lease.clone());
+        blocking(move || client.release_lease(&lease)).await
+    }
+}
+
 /// Run blocking cloudlease calls off the async runtime
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, CloudleaseError> + Send + 'static,
@@ -780,6 +854,12 @@ pub(super) async fn run(state: AppState) {
     };
     let client =
         CloudleaseClient::new(&config.cloudlease_url, config.cloudlease_token_file.clone());
+    reconcile_forever(&state, &config, &client).await;
+}
+
+/// Reconcile every pool that is not released against `cloudlease`, once per
+/// `reconcile_interval`, forever
+async fn reconcile_forever<C: Cloudlease>(state: &AppState, config: &PoolsConfig, cloudlease: &C) {
     let mut tick = tokio::time::interval(config.reconcile_interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -794,15 +874,15 @@ pub(super) async fn run(state: AppState) {
         for pool in pools {
             let name = pool.name.clone();
             let pass = Pass {
-                state: &state,
-                client: &client,
-                config: &config,
+                state,
+                cloudlease,
+                config,
             };
             // a released pool ended its held jobs as it wound down; a job of
             // its class submitted since waits for a Fleet machine that
             // offers the class, so it is not the pool's to end
             if let PoolState::Released { .. } = &pool.state {
-                if let Err(error) = super::bundles::remove_if_released(&state, &name).await {
+                if let Err(error) = super::bundles::remove_if_released(state, &name).await {
                     warn!(pool = %name, "removing a released pool's bundles: {error}");
                 }
                 continue;
@@ -814,13 +894,14 @@ pub(super) async fn run(state: AppState) {
     }
 }
 
-struct Pass<'a> {
+/// One reconcile pass over one pool
+struct Pass<'a, C> {
     state: &'a AppState,
-    client: &'a CloudleaseClient,
+    cloudlease: &'a C,
     config: &'a PoolsConfig,
 }
 
-impl Pass<'_> {
+impl<C: Cloudlease> Pass<'_, C> {
     async fn reconcile(&self, mut pool: Pool) -> Result<(), AppError> {
         if matches!(pool.state, PoolState::Open | PoolState::Stopped { .. })
             && self.state.clock.now() >= pool.settings.deadline_at
@@ -928,10 +1009,10 @@ impl Pass<'_> {
             if !matches!(pool.state, PoolState::Open) {
                 return Ok(None);
             }
-            let client = self.client.clone();
-            let (request, name, settings) =
-                (pool.run_request, pool.name.clone(), pool.settings.clone());
-            let created = blocking(move || client.create_run(request, &name, &settings)).await;
+            let created = self
+                .cloudlease
+                .create_run(pool.run_request, &pool.name, &pool.settings)
+                .await;
             match created {
                 Ok(run) => {
                     info!(pool = %pool.name, run = %run.run_id, "cloudlease run created");
@@ -952,8 +1033,7 @@ impl Pass<'_> {
         let Some(run) = pool.run.clone() else {
             return Ok(None);
         };
-        let client = self.client.clone();
-        match blocking(move || client.run(&run)).await {
+        match self.cloudlease.run(&run).await {
             Ok(run) => {
                 pool.last_error = None;
                 if matches!(pool.state, PoolState::Open) && run.state != RunState::Open {
@@ -1135,9 +1215,7 @@ impl Pass<'_> {
         let Some(lease) = machine.state.lease().cloned() else {
             return;
         };
-        let client = self.client.clone();
-        let id = lease.lease.clone();
-        match blocking(move || client.release_lease(&id)).await {
+        match self.cloudlease.release_lease(&lease.lease).await {
             Ok(()) => {}
             Err(error) if error.is_gone() => {}
             Err(error) => {
@@ -1388,9 +1466,10 @@ impl Pass<'_> {
         let Some(run) = pool.run.clone() else {
             return Ok(None);
         };
-        let client = self.client.clone();
-        let (slot, name, boot) = (machine.slot, machine.name.clone(), boot.clone());
-        let created = blocking(move || client.create_machine(&run, slot, &name, &boot)).await;
+        let created = self
+            .cloudlease
+            .create_machine(&run, machine.slot, &machine.name, boot)
+            .await;
         let end = match created {
             Ok(lease) => {
                 info!(pool = %pool.name, machine = %machine.name, lease = %lease.lease_id, "temporary machine requested");
@@ -1447,9 +1526,7 @@ impl Pass<'_> {
         // the pool is not released before cloudlease took the run's release
         let mut run_open = false;
         if let Some(run) = run.filter(|run| run.state == RunState::Open) {
-            let client = self.client.clone();
-            let id = run.run_id.clone();
-            match blocking(move || client.release_run(&id)).await {
+            match self.cloudlease.release_run(&run.run_id).await {
                 Ok(()) => {}
                 Err(error) if error.is_gone() => {}
                 Err(error) => {
@@ -1525,12 +1602,12 @@ impl Pass<'_> {
 }
 
 /// What sizing reads for one pool on this daemon
-struct PoolReads<'a> {
-    pass: &'a Pass<'a>,
+struct PoolReads<'a, C> {
+    pass: &'a Pass<'a, C>,
     pool: &'a Pool,
 }
 
-impl<'a> SizingReads for PoolReads<'a> {
+impl<'a, C: Cloudlease> SizingReads for PoolReads<'a, C> {
     type Machine = &'a JoinedMachine;
 
     async fn ready_kills(&self) -> Result<Vec<Duration>, AppError> {
@@ -1728,3 +1805,6 @@ fn local_reason(state: &MachineState) -> Option<ReleaseReason> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod sim;

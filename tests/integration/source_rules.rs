@@ -92,10 +92,13 @@ fn grep_src(path: &Path, needle: &str) -> Vec<String> {
 
 /// Whether `file` is a child test module such as `foo/tests.rs`, `foo/tests/bar.rs`,
 /// `foo/tests/bar/baz.rs`, or `foo/test_support.rs`, which production code only declares
-/// behind `#[cfg(test)]`
+/// behind `#[cfg(test)]`, or any child module its parent declares behind `#[cfg(test)]`
 fn is_test_module_file(file: &Path) -> bool {
     let stem = file.file_stem().and_then(|s| s.to_str());
     if matches!(stem, Some("tests" | "test_support")) {
+        return true;
+    }
+    if stem.is_some_and(|stem| declared_behind_cfg_test(file, stem)) {
         return true;
     }
     // relative, so a checkout under a directory named tests exempts nothing
@@ -105,6 +108,22 @@ fn is_test_module_file(file: &Path) -> bool {
     inside
         .parent()
         .is_some_and(|dir| dir.components().any(|part| part.as_os_str() == "tests"))
+}
+
+/// Whether the parent of `file` (`foo.rs` for `foo/bar.rs`) declares `mod {stem};`
+/// directly under `#[cfg(test)]`, so the module never compiles into the daemon
+fn declared_behind_cfg_test(file: &Path, stem: &str) -> bool {
+    let Some(parent) = file.parent().map(|dir| dir.with_extension("rs")) else {
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(parent) else {
+        return false;
+    };
+    let declaration = format!("mod {stem};");
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    lines
+        .windows(2)
+        .any(|pair| pair[0] == "#[cfg(test)]" && pair[1] == declaration)
 }
 
 fn walkdir_files(root: &Path) -> Vec<PathBuf> {
