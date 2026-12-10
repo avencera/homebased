@@ -13,6 +13,7 @@ use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::task::AbortHandle;
 
 use crate::cleanup;
+use crate::clock::Clock;
 use crate::container::lifecycle::{OBSERVED_EXIT_FILE, read_observed_exit};
 use crate::daemon::actors::{StoreMsg, call};
 use crate::domain::{
@@ -60,6 +61,8 @@ pub struct TaskActor {
     pub home: Home,
     /// Store actor
     pub(crate) store: ActorRef<StoreMsg>,
+    /// Wall-clock time for the inactivity check
+    pub(crate) clock: Clock,
 }
 
 /// In-memory attention phase for one watch actor
@@ -186,7 +189,7 @@ impl Actor for TaskActor {
             (AttentionPhase::Done, None)
         } else {
             let output = self.home.task_paths(id).output;
-            let timer = arm_attention_timer(myself.clone(), &row, output);
+            let timer = arm_attention_timer(myself.clone(), &row, output, self.clock);
             (AttentionPhase::Armed, Some(timer))
         };
         Ok(TaskWatch {
@@ -584,13 +587,14 @@ fn arm_attention_timer(
     myself: ActorRef<TaskMsg>,
     row: &TaskRow,
     output: impl AsRef<Path>,
+    clock: Clock,
 ) -> AbortHandle {
     let created_at = row.created_at;
     let timeout = row.timeout;
     let output = output.as_ref().to_path_buf();
     tokio::spawn(async move {
         loop {
-            let wait = inactivity_wait(created_at, last_output_at(&output), timeout, Utc::now());
+            let wait = inactivity_wait(created_at, last_output_at(&output), timeout, clock.now());
             if wait.is_zero() {
                 break;
             }
@@ -651,12 +655,15 @@ async fn start_attention_reminder(
         row.created_at,
         last_output_at(&output),
         row.timeout,
-        Utc::now(),
+        actor.clock.now(),
     )
     .is_zero()
     {
         return Ok(AttentionStep::Deferred(arm_attention_timer(
-            myself, &row, output,
+            myself,
+            &row,
+            output,
+            actor.clock,
         )));
     }
 
@@ -1482,6 +1489,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id_pid,
         )
@@ -1521,6 +1529,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id_flock,
         )
@@ -1666,6 +1675,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: flaky_store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id,
         )
@@ -1732,6 +1742,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id,
         )
@@ -1807,6 +1818,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             id,
         )
@@ -1866,6 +1878,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             utf8_id,
         )
@@ -1897,6 +1910,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             conflict_id,
         )
@@ -1950,6 +1964,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             container_id,
         )
@@ -1996,6 +2011,7 @@ mod tests {
             super::TaskActor {
                 home: home.clone(),
                 store: store.clone(),
+                clock: crate::clock::Clock::System,
             },
             mismatch_id,
         )

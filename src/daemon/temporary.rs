@@ -1028,6 +1028,7 @@ mod tests {
             presence: Presence::start(Default::default()),
             message_receiver: message_receiver::MessageReceiver::default(),
             locks: DaemonLocks::default(),
+            clock: crate::clock::Clock::System,
             thread_titles: None,
             waiters,
             shutdown,

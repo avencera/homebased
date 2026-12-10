@@ -70,7 +70,7 @@ pub(crate) async fn run(state: AppState) {
                             "service delivery worker exited abnormally: {error}"
                         ))),
                     };
-                    record_attempt(&mut pending, id, outcome);
+                    record_attempt(&mut pending, id, outcome, state.clock.now());
                 }
             }
         }
@@ -89,6 +89,7 @@ fn record_attempt(
     pending: &mut HashMap<ServiceId, Pending>,
     id: ServiceId,
     result: Result<(), Unsettled>,
+    now: DateTime<Utc>,
 ) {
     let Err(unsettled) = result else {
         pending.remove(&id);
@@ -101,7 +102,7 @@ fn record_attempt(
             error
         }
         Unsettled::Later(error) => {
-            entry.deferred_since.get_or_insert_with(Utc::now);
+            entry.deferred_since.get_or_insert(now);
             error
         }
     };
@@ -142,7 +143,7 @@ async fn schedule(
         // wait ends at the limit task callbacks have
         let waited_out = memory
             .and_then(|memory| memory.deferred_since)
-            .is_some_and(|since| Utc::now() - since >= THREAD_WAIT_LIMIT);
+            .is_some_and(|since| state.clock.now() - since >= THREAD_WAIT_LIMIT);
         let state = state.clone();
         workers.spawn(id, async move {
             deliver(&state, &record, last, waited_out).await

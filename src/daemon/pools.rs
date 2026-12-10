@@ -15,7 +15,7 @@ use std::time::Duration;
 use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
@@ -35,20 +35,23 @@ use crate::pool::cloudlease::{
     CloudleaseClient, CloudleaseError, Lease, LeaseState, Run, RunState,
 };
 use crate::pool::{
-    ComingSlots, DEFAULT_IDLE_LIMIT, DEFAULT_JOB_RETRIES, DEFAULT_MIN_FREE_DISK_GIB,
-    DEFAULT_STALL_AFTER, JoinAnswer, JoinRequest, JoinToken, JoinedMachine, MAX_JOB_RETRIES,
-    MAX_LIFETIME, MAX_MACHINES, MachineClass, MachineLease, MachineReleased, MachineState, Pool,
-    PoolCode, PoolEnd, PoolError, PoolMachine, PoolName, PoolReach, PoolSettings, PoolState,
-    PoolView, ReleaseReason, Rerun, RerunPolicy, RunEndCause, SlotId, parse_env_file,
+    DEFAULT_IDLE_LIMIT, DEFAULT_JOB_RETRIES, DEFAULT_MIN_FREE_DISK_GIB, DEFAULT_STALL_AFTER,
+    JoinAnswer, JoinRequest, JoinToken, JoinedMachine, MAX_JOB_RETRIES, MAX_LIFETIME, MAX_MACHINES,
+    MachineClass, MachineLease, MachineReleased, MachineState, Pool, PoolCode, PoolEnd, PoolError,
+    PoolMachine, PoolName, PoolReach, PoolSettings, PoolState, PoolView, ReleaseReason, Rerun,
+    RerunPolicy, RunEndCause, SlotId, parse_env_file,
 };
 use crate::pool::{
     DEFAULT_SETUP_TIMEOUT, MAX_SETUP_FAILURES, MAX_SETUP_TIMEOUT, MachineSetup, PoolSetup,
     SetupOutcome, SetupReport, SetupResult, read_setup_script, setup_failures,
 };
-use crate::queue::JobId;
 use crate::queue::ci::{CiSpec, SlotCapacity};
 use crate::queue::delivery::{HeldJobEnding, JobRoute};
 use crate::store::PoolInsert;
+pub(crate) use sizing::PlacementLocks;
+use sizing::{LiveSlots, SizingLimits, SizingReads};
+
+mod sizing;
 
 /// Socket routes that change pools: create and release
 pub fn socket_routes() -> Router<AppState> {
@@ -163,7 +166,7 @@ struct CreateBody {
 }
 
 impl CreateBody {
-    fn into_pool(self) -> Result<Pool, AppError> {
+    fn into_pool(self, now: DateTime<Utc>) -> Result<Pool, AppError> {
         let usage = |message: String| AppError::Usage { message };
         if self.api_version != API_VERSION {
             return Err(usage(format!("api_version must be {API_VERSION}")));
@@ -213,7 +216,7 @@ impl CreateBody {
                 "--min-free-disk {min_free_disk_gib} GiB is too large"
             )));
         }
-        let now = Utc::now();
+
         let deadline = chrono::Duration::from_std(self.deadline)
             .map_err(|_| usage("--deadline does not fit the clock".into()))?;
         Ok(Pool {
@@ -263,7 +266,7 @@ async fn create(
             message: "pools need fleet.enabled = true, so machines can join".into(),
         });
     }
-    let pool = body.into_pool()?;
+    let pool = body.into_pool(state.clock.now())?;
     refuse_fleet_class(&state, &pool.name).await?;
     let inserted = call(&state.store, |reply| StoreMsg::InsertPool {
         pool: Box::new(pool),
@@ -422,7 +425,7 @@ pub(super) async fn admit_pool_job(state: &AppState, ci: &CiSpec) -> Result<bool
                 reply,
             })
             .await?;
-            let reach = PoolReach::new(&pool, &machines, Utc::now());
+            let reach = PoolReach::new(&pool, &machines, state.clock.now());
             let kill = ci.kill_after.get();
             if !reach.can_run(kill) {
                 return Err(out_of_reach(&pool, &reach, kill).into());
@@ -588,7 +591,7 @@ pub(super) async fn join(
                 machine: request.machine,
                 endpoint: peer.endpoint,
                 address: address.clone(),
-                joined_at: Utc::now(),
+                joined_at: state.clock.now(),
                 setup: None,
             };
             machine.state = MachineState::Joined {
@@ -690,7 +693,7 @@ pub(super) async fn setup_report(
     }
     joined.setup = Some(SetupResult {
         outcome: report.outcome,
-        at: Utc::now(),
+        at: state.clock.now(),
     });
     save_machine(&state, &machine).await?;
     Ok(Json(json!({ "api_version": API_VERSION })))
@@ -820,7 +823,7 @@ struct Pass<'a> {
 impl Pass<'_> {
     async fn reconcile(&self, mut pool: Pool) -> Result<(), AppError> {
         if matches!(pool.state, PoolState::Open | PoolState::Stopped { .. })
-            && Utc::now() >= pool.settings.deadline_at
+            && self.state.clock.now() >= pool.settings.deadline_at
         {
             pool.state = PoolState::Releasing {
                 end: PoolEnd::Deadline,
@@ -895,7 +898,7 @@ impl Pass<'_> {
 
         match &pool.state {
             PoolState::Open => {
-                let reach = PoolReach::new(&pool, &synced, Utc::now());
+                let reach = PoolReach::new(&pool, &synced, self.state.clock.now());
                 self.end_out_of_reach(&pool, &reach).await?;
                 self.grow(&mut pool, run.as_ref(), &live, &reach).await?;
             }
@@ -954,7 +957,8 @@ impl Pass<'_> {
             Ok(run) => {
                 pool.last_error = None;
                 if matches!(pool.state, PoolState::Open) && run.state != RunState::Open {
-                    let end = ended_outside(&run, pool.settings.deadline_at);
+                    let end =
+                        ended_outside(&run, pool.settings.deadline_at, self.state.clock.now());
                     warn!(pool = %pool.name, code = end.job_code(), "cloudlease ended the pool's run");
                     pool.state = PoolState::Releasing { end };
                 }
@@ -1002,8 +1006,8 @@ impl Pass<'_> {
                 let reason = local_reason(&machine.state)
                     .or_else(|| lease.release_reason())
                     .unwrap_or(ReleaseReason::Other("unknown".into()));
-                count_create_failure(pool, &machine, &reason);
-                let gone_at = lease.gone_at.unwrap_or_else(Utc::now);
+                count_create_failure(pool, &machine, &reason, self.state.clock.now());
+                let gone_at = lease.gone_at.unwrap_or_else(|| self.state.clock.now());
                 return self.finish(pool, machine, reason, gone_at).await;
             }
             // keep the reason this coordinator gave, if it gave one
@@ -1016,7 +1020,7 @@ impl Pass<'_> {
                 // the stored lease keeps the boot deadline, which renewals
                 // moved on cloudlease's side
                 let kept = state.lease().cloned();
-                count_create_failure(pool, &machine, &reason);
+                count_create_failure(pool, &machine, &reason, self.state.clock.now());
                 machine.state = MachineState::Releasing {
                     lease: kept.unwrap_or_else(|| machine_lease(lease)),
                     joined,
@@ -1057,7 +1061,7 @@ impl Pass<'_> {
                 // the run ended, or the pool stopped, with no lease for this
                 // slot; a create that still lands later holds a lease no
                 // record knows, which ends with the run
-                _ => machine.state = never_created(),
+                _ => machine.state = never_created(self.state.clock.now()),
             },
             (None, _) if run.is_some() => {
                 // cloudlease lists every lease of a run, released ones too, so
@@ -1067,7 +1071,7 @@ impl Pass<'_> {
                         pool,
                         machine,
                         ReleaseReason::Other("lease_not_found".into()),
-                        Utc::now(),
+                        self.state.clock.now(),
                     )
                     .await;
             }
@@ -1078,7 +1082,7 @@ impl Pass<'_> {
                         pool,
                         machine,
                         ReleaseReason::Other("run_not_found".into()),
-                        Utc::now(),
+                        self.state.clock.now(),
                     )
                     .await;
             }
@@ -1203,7 +1207,7 @@ impl Pass<'_> {
         reach: &PoolReach,
     ) -> Result<(), AppError> {
         let backoff = self.config.reconcile_interval * CREATE_BACKOFF_PASSES;
-        if run.is_none() || !pool.creates_allowed(Utc::now(), backoff) {
+        if run.is_none() || !pool.creates_allowed(self.state.clock.now(), backoff) {
             return Ok(());
         }
         let wanted = self.wanted_machines(pool, live, reach).await?;
@@ -1218,7 +1222,7 @@ impl Pass<'_> {
                 pool: pool.name.clone(),
                 name: pool.name.machine_name(slot),
                 join_token: token.hash(),
-                requested_at: Utc::now(),
+                requested_at: self.state.clock.now(),
                 state: MachineState::Requested,
             };
             let Some(boot) = self.boot_data(pool, &machine, &token).await else {
@@ -1246,74 +1250,47 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// How many machines to ask for now: ready jobs with no slot that a new
-    /// machine could run to their kill limit, less the slots of machines
-    /// still booting and free slots on joined ones, within the pool's limit
+    /// How many machines to ask for now, from one moment of the class; see
+    /// [`sizing::wanted_machines`]
     async fn wanted_machines(
         &self,
         pool: &Pool,
         live: &[PoolMachine],
         reach: &PoolReach,
     ) -> Result<u32, AppError> {
-        // checked first so an idle pool asks its machines nothing
-        let before = self.waiting_kills(pool, reach).await?;
-        if before.is_empty() {
-            return Ok(0);
-        }
-        let slots = pool.settings.slots.get().max(1);
-        let mut coming = Vec::with_capacity(live.len());
-        for machine in live {
-            let free = match &machine.state {
-                MachineState::Requested | MachineState::Booting { .. } => slots,
-                MachineState::Joined { joined, .. } => self.free_slots(pool, joined).await,
-                MachineState::Releasing { .. } | MachineState::Released { .. } => continue,
-            };
-            let ends_at = machine.state.lease().map(|lease| lease.hard_deadline_at);
-            coming.push(ComingSlots { ends_at, free });
-        }
-        // only jobs waiting on both sides of the slot reads count: placement
-        // marks a job placed before it sends it, so a job placed meanwhile
-        // drops out instead of counting both as waiting and as taking its
-        // slot, and a job that became ready meanwhile, perhaps as another
-        // ended and freed a slot already read as busy, waits one pass. The
-        // reads still see no single moment: a job placed into a slot read as
-        // free can leave another job counted against that slot for a pass,
-        // and a slot freed after its read can still start a machine
-        let kills: Vec<Duration> = self
-            .waiting_kills(pool, reach)
-            .await?
-            .into_iter()
-            .filter(|(job, _)| before.iter().any(|(earlier, _)| earlier == job))
-            .map(|(_, kill)| kill)
-            .collect();
-        // a free slot on a machine that ends before a job's kill limit does
-        // not take the job, so it must not stand in for a new machine
-        let missing = reach.jobs_without_slot(kills, coming);
-        let room = pool
-            .settings
-            .max_machines
-            .saturating_sub(u32::try_from(live.len()).unwrap_or(u32::MAX));
-        Ok(missing.div_ceil(slots).min(room))
-    }
-
-    /// Ready jobs with no slot that a new machine could run to the end, with
-    /// their kill limits
-    async fn waiting_kills(
-        &self,
-        pool: &Pool,
-        reach: &PoolReach,
-    ) -> Result<Vec<(JobId, Duration)>, AppError> {
-        let held = held_ci_routes(self.state, pool.name.class()).await?;
-        // a job only a machine the pool has can run waits for its slot; a
-        // new machine would idle out without it
-        Ok(held
-            .ready
+        let slots_of: Vec<LiveSlots<&JoinedMachine>> = live
             .iter()
-            .filter_map(|route| {
-                let kill = route.spec.ci.as_ref()?.kill_after.get();
-                reach.new_machine_can_run(kill).then_some((route.job, kill))
+            .filter_map(|machine| {
+                let ends_at = machine.state.lease().map(|lease| lease.hard_deadline_at);
+                match &machine.state {
+                    MachineState::Requested | MachineState::Booting { .. } => {
+                        Some(LiveSlots::Coming { ends_at })
+                    }
+                    MachineState::Joined { joined, .. } => Some(LiveSlots::Joined {
+                        machine: joined,
+                        ends_at,
+                    }),
+                    MachineState::Releasing { .. } | MachineState::Released { .. } => None,
+                }
             })
-            .collect())
+            .collect();
+        let limits = SizingLimits {
+            slots: pool.settings.slots.get(),
+            room: pool
+                .settings
+                .max_machines
+                .saturating_sub(u32::try_from(live.len()).unwrap_or(u32::MAX)),
+        };
+        let reads = PoolReads { pass: self, pool };
+        sizing::wanted_machines(
+            &reads,
+            &self.state.locks.ci_placement,
+            pool.name.class(),
+            reach,
+            &slots_of,
+            limits,
+        )
+        .await
     }
 
     /// Free slots of the pool's class a joined machine offers now; one that
@@ -1337,7 +1314,7 @@ impl Pass<'_> {
             (Some(setup), None) => JOIN_SETTLE + setup.timeout,
             _ => JOIN_SETTLE,
         };
-        let settling = (Utc::now() - joined.joined_at)
+        let settling = (self.state.clock.now() - joined.joined_at)
             .to_std()
             .is_ok_and(|age| age < settle);
         let unknown = if settling {
@@ -1420,7 +1397,7 @@ impl Pass<'_> {
                 // cloudlease answers a provider failure with the lease already ending
                 match lease.release_reason() {
                     Some(reason) => {
-                        count_create_failure(pool, machine, &reason);
+                        count_create_failure(pool, machine, &reason, self.state.clock.now());
                         machine.state = MachineState::Releasing {
                             lease: machine_lease(&lease),
                             joined: None,
@@ -1438,12 +1415,12 @@ impl Pass<'_> {
             }
             Err(error) if error.is_capacity() => {
                 pool.last_error = Some(error.to_string());
-                machine.state = refused_state();
+                machine.state = refused_state(self.state.clock.now());
                 None
             }
             Err(error @ CloudleaseError::Refused { .. }) => {
                 pool.last_error = Some(error.to_string());
-                machine.state = refused_state();
+                machine.state = refused_state(self.state.clock.now());
                 Some(refused_end(&error))
             }
             Err(error) => {
@@ -1489,7 +1466,7 @@ impl Pass<'_> {
             super::bundles::remove(self.state, &pool.name);
             pool.state = PoolState::Released {
                 end,
-                at: Utc::now(),
+                at: self.state.clock.now(),
             };
         }
         Ok(())
@@ -1547,6 +1524,29 @@ impl Pass<'_> {
     }
 }
 
+/// What sizing reads for one pool on this daemon
+struct PoolReads<'a> {
+    pass: &'a Pass<'a>,
+    pool: &'a Pool,
+}
+
+impl<'a> SizingReads for PoolReads<'a> {
+    type Machine = &'a JoinedMachine;
+
+    async fn ready_kills(&self) -> Result<Vec<Duration>, AppError> {
+        let held = held_ci_routes(self.pass.state, self.pool.name.class()).await?;
+        Ok(held
+            .ready
+            .iter()
+            .filter_map(|route| Some(route.spec.ci.as_ref()?.kill_after.get()))
+            .collect())
+    }
+
+    async fn free_slots(&self, machine: &Self::Machine) -> u32 {
+        self.pass.free_slots(self.pool, machine).await
+    }
+}
+
 /// Whether jobs of `pool` that lost the machine in `lost` run again: its
 /// other machines, as stored, give the pool's reach
 async fn rerun_policy(
@@ -1560,7 +1560,7 @@ async fn rerun_policy(
         reply,
     })
     .await?;
-    Ok(RerunPolicy::new(pool, &machines, lost, Utc::now()))
+    Ok(RerunPolicy::new(pool, &machines, lost, state.clock.now()))
 }
 
 /// Rerun or fail each job this origin sent to a machine cloudlease
@@ -1619,7 +1619,7 @@ fn machine_lease(lease: &Lease) -> MachineLease {
 /// The run itself carries no reason, so its leases tell: a spend cap
 /// releases them with `spend_cap`. A run past its deadline ends like the
 /// pool's own deadline, whichever clock saw it first
-fn ended_outside(run: &Run, deadline: chrono::DateTime<Utc>) -> PoolEnd {
+fn ended_outside(run: &Run, deadline: DateTime<Utc>, now: DateTime<Utc>) -> PoolEnd {
     let spend_cap = run
         .machines
         .iter()
@@ -1629,7 +1629,7 @@ fn ended_outside(run: &Run, deadline: chrono::DateTime<Utc>) -> PoolEnd {
             cause: RunEndCause::SpendCap,
         };
     }
-    if Utc::now() >= deadline || Utc::now() >= run.deadline_at {
+    if now >= deadline || now >= run.deadline_at {
         return PoolEnd::Deadline;
     }
     PoolEnd::RunEnded {
@@ -1638,12 +1638,12 @@ fn ended_outside(run: &Run, deadline: chrono::DateTime<Utc>) -> PoolEnd {
 }
 
 /// A machine whose create cloudlease never took, now that its run ended
-fn never_created() -> MachineState {
+fn never_created(now: DateTime<Utc>) -> MachineState {
     MachineState::Released {
         lease: None,
         joined: None,
         reason: ReleaseReason::Other("never_created".into()),
-        gone_at: Utc::now(),
+        gone_at: now,
     }
 }
 
@@ -1667,7 +1667,12 @@ fn stop(pool: &mut Pool, end: PoolEnd) {
 
 /// Count a machine that ended before it ever joined because the provider
 /// could not create it
-fn count_create_failure(pool: &mut Pool, machine: &PoolMachine, reason: &ReleaseReason) {
+fn count_create_failure(
+    pool: &mut Pool,
+    machine: &PoolMachine,
+    reason: &ReleaseReason,
+    now: DateTime<Utc>,
+) {
     let unjoined = matches!(
         machine.state,
         MachineState::Requested | MachineState::Booting { .. }
@@ -1675,7 +1680,7 @@ fn count_create_failure(pool: &mut Pool, machine: &PoolMachine, reason: &Release
     if *reason != ReleaseReason::CreateFailed || !unjoined {
         return;
     }
-    pool.create_failed(Utc::now());
+    pool.create_failed(now);
     let failures = pool.create_failures.map_or(0, |failures| failures.count);
     warn!(pool = %pool.name, machine = %machine.name, failures, "the provider could not create a machine");
 }
@@ -1694,12 +1699,12 @@ fn ends_with_pool(pool: &PoolState, machine: &MachineState) -> bool {
     }
 }
 
-fn refused_state() -> MachineState {
+fn refused_state(now: DateTime<Utc>) -> MachineState {
     MachineState::Released {
         lease: None,
         joined: None,
         reason: ReleaseReason::Refused,
-        gone_at: Utc::now(),
+        gone_at: now,
     }
 }
 
