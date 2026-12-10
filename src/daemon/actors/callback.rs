@@ -738,10 +738,13 @@ impl InboxWorkers {
     /// Ask every worker to stop before its next attempt and wait until each has
     async fn stop(&mut self) {
         self.stopping.send_replace(true);
-        for (_, worker) in self.running.drain() {
+        // the handles stay tracked while awaited, so a kill that cancels this
+        // wait still aborts the workers when the state drops
+        for worker in self.running.values_mut() {
             // a worker that panicked has nothing left to settle
             let _ = worker.await;
         }
+        self.running.clear();
     }
 }
 

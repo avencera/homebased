@@ -848,50 +848,141 @@ impl SimulatedThread for BlockingThread {
     }
 }
 
+/// A home whose one task holds one event for its origin thread, and a thread
+/// that takes it on a blocking thread once released
+struct SendUnderWay {
+    _dir: tempfile::TempDir,
+    home: Home,
+    task: TaskId,
+    thread: Option<BlockingThread>,
+    started: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl SendUnderWay {
+    fn new() -> Result<Self, String> {
+        let dir = scratch_dir()?;
+        let home = Home::resolve(Some(dir.path().join("state"))).map_err(text)?;
+        home.ensure().map_err(text)?;
+        let machine =
+            MachineId::from_uuid(Uuid::from_u128(0x0400_0000_0000_7000_8000_0000_0000_0001));
+        let route = route(0, machine, machine, dir.path())?;
+        let mut store = Store::open(&home.db_path()).map_err(text)?;
+        store.insert_origin_route(&route).map_err(text)?;
+        store
+            .accept_inbound_event(&next_event(&route, 1, true)?)
+            .map_err(text)?;
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        Ok(Self {
+            _dir: dir,
+            home,
+            task: route.task,
+            thread: Some(BlockingThread {
+                started: Mutex::new(Some(started_tx)),
+                release: Mutex::new(Some(release_rx)),
+            }),
+            started,
+            release,
+        })
+    }
+
+    fn door(&mut self) -> Result<ThreadDoor, String> {
+        let thread = self.thread.take().ok_or("the door is already taken")?;
+        Ok(ThreadDoor::Simulated(Arc::new(thread)))
+    }
+
+    /// Wait until the send runs on its blocking thread
+    async fn started(&mut self) -> Result<(), String> {
+        tokio::time::timeout(Duration::from_secs(30), &mut self.started)
+            .await
+            .map_err(text)?
+            .map_err(text)
+    }
+
+    /// How the event stands in the inbox
+    fn delivery(&self) -> Result<Option<DeliveryState>, String> {
+        let inbox = Store::open(&self.home.db_path())
+            .map_err(text)?
+            .inbound_events(self.task)
+            .map_err(text)?;
+        Ok(inbox.into_iter().next().map(|entry| entry.delivery))
+    }
+}
+
 /// A daemon that stops while a send to the origin thread is under way waits
 /// for the send and saves its result, so the next daemon does not send the
 /// event again
 #[tokio::test]
 async fn daemon_stop_saves_a_send_under_way() -> Result<(), String> {
     let _guard = SUPERVISOR_TEST_LOCK.lock().await;
-    let dir = scratch_dir()?;
-    let home = Home::resolve(Some(dir.path().join("state"))).map_err(text)?;
-    home.ensure().map_err(text)?;
-    let machine = MachineId::from_uuid(Uuid::from_u128(0x0400_0000_0000_7000_8000_0000_0000_0001));
-    let route = route(0, machine, machine, dir.path())?;
-    {
-        let mut store = Store::open(&home.db_path()).map_err(text)?;
-        store.insert_origin_route(&route).map_err(text)?;
-        store
-            .accept_inbound_event(&next_event(&route, 1, true)?)
-            .map_err(text)?;
-    }
-    let (started_tx, started) = tokio::sync::oneshot::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
-    let thread = BlockingThread {
-        started: Mutex::new(Some(started_tx)),
-        release: Mutex::new(Some(release_rx)),
-    };
-    let args =
-        SupervisorArgs::new(home.clone(), None).with_door(ThreadDoor::Simulated(Arc::new(thread)));
+    let mut send = SendUnderWay::new()?;
+    let args = SupervisorArgs::new(send.home.clone(), None).with_door(send.door()?);
     let (supervisor, handle) = Actor::spawn(None, SupervisorActor, args)
         .await
         .map_err(text)?;
-    tokio::time::timeout(Duration::from_secs(30), started)
-        .await
-        .map_err(text)?
-        .map_err(text)?;
+    send.started().await?;
     supervisor.stop(None);
     // a stop that cut the send off would be done by now
     tokio::time::sleep(Duration::from_millis(300)).await;
-    release.send(()).map_err(text)?;
+    send.release.send(()).map_err(text)?;
     handle.await.map_err(text)?;
-    let inbox = Store::open(&home.db_path())
-        .map_err(text)?
-        .inbound_events(route.task)
-        .map_err(text)?;
-    match inbox.first().map(|entry| &entry.delivery) {
+    match send.delivery()? {
         Some(DeliveryState::Delivered { .. }) => Ok(()),
         other => Err(format!("the sent event settled as {other:?}")),
+    }
+}
+
+/// A callback actor killed while its stop waits for a send aborts the worker,
+/// so nothing it left behind delivers or settles after the actor ended
+#[tokio::test]
+async fn a_kill_during_the_stop_wait_aborts_the_worker() -> Result<(), String> {
+    let mut send = SendUnderWay::new()?;
+    let clock = Clock::System;
+    let (store, store_handle) = Actor::spawn(
+        None,
+        StoreActor,
+        StoreArgs {
+            path: send.home.db_path(),
+            clock,
+        },
+    )
+    .await
+    .map_err(text)?;
+    let (callback, handle) = Actor::spawn(
+        None,
+        CallbackActor,
+        CallbackArgs {
+            store: store.clone(),
+            home: send.home.clone(),
+            notifier: None,
+            machine_name: "simulation".into(),
+            claude_sessions: None,
+            waiters: WaiterRegistry::spawn(None).await.map_err(text)?,
+            door: send.door()?,
+        },
+    )
+    .await
+    .map_err(text)?;
+    callback
+        .cast(CallbackMsg::DispatchInbox { id: send.task })
+        .map_err(text)?;
+    send.started().await?;
+    callback.stop(None);
+    // let the stop reach its wait for the worker
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    callback.kill();
+    handle.await.map_err(text)?;
+    send.release.send(()).map_err(text)?;
+    // a worker that outlived its actor would settle the event by now
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let delivery = send.delivery()?;
+    store.stop(None);
+    let _ = store_handle.await;
+    match delivery {
+        Some(DeliveryState::PendingDelivery { .. }) => Ok(()),
+        other => Err(format!(
+            "a worker outlived its killed actor and settled the event as {other:?}"
+        )),
     }
 }
