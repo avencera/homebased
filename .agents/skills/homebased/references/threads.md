@@ -25,7 +25,7 @@ homebased --json thread detach [<ref>]
 | T3 chip text, copied whole | `[Thread: Fix upload; ref=910af7b5-…]` |
 | T3 thread id | `thread_3f2a…`, bare id, or `threadId: …` from `<t3_context>` |
 | T3 link | `t3-thread://v2/<env>/<id>` or `t3code://threads/<env>/<id>` (picks machine) |
-| Session/conversation UUID | Claude session, Codex thread, or Antigravity conversation UUID |
+| Session/conversation UUID | Claude session, Codex thread, Antigravity conversation, or Cursor session UUID (or `agent-<uuid>`) |
 | Omitted | Calling thread (`T3CODE_THREAD_ID`, `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`) |
 | `--task <id>` / `--worker <id>` | Origin thread or worker session of a task (`--machine` naming a different machine fails with `usage`) |
 
@@ -37,7 +37,7 @@ homebased --json thread detach [<ref>]
 
 ## `thread context`
 
-Fields per entry: `machine_name`, `host` (`t3`, `worker`, `terminal`), `provider` (`claude`, `codex`, `antigravity`), `session`, `session_exists`, `t3_thread`, `t3_link`, `title`, `state`, `task_finished`, `settled`, `tokens`, `tokens_estimated` (`true` right after compaction until next request), `context_window` and `percent` (`null` for Claude), `last_active`, `cache_warm` (1h prompt cache for Claude/Codex; `null` for Antigravity), `compacted_at` (within last 4 MiB of transcript/rollout, or latest T3 compaction item for Antigravity), optional `model`, `effort`, `project`, `branch`, `workspace`, `parent_title`, `pull_request`, and `child_thread` (`link`, `parent`, `reported`, `report`, `closed`). Human output formats times in US Central.
+Fields per entry: `machine_name`, `host` (`t3`, `worker`, `terminal`), `provider` (`claude`, `codex`, `antigravity`, `cursor`), `session`, `session_exists`, `t3_thread`, `t3_link`, `title`, `state`, `task_finished`, `settled`, `tokens`, `tokens_estimated` (`true` right after compaction until next request), `context_window` and `percent` (`null` for Claude), `last_active`, `cache_warm` (1h prompt cache for Claude/Codex; `null` for Antigravity and Cursor), `compacted_at` (within last 4 MiB of transcript/rollout, or latest T3 compaction item for Antigravity and Cursor), optional `model`, `effort`, `project`, `branch`, `workspace`, `parent_title`, `pull_request`, and `child_thread` (`link`, `parent`, `reported`, `report`, `closed`). Human output formats times in US Central.
 
 - `state`: `running`, `idle`, `waiting` (owed homebased events, a T3 subagent report, or a child thread report; non-homebased `t3_background_wait` does not count), `settled`, `archived`, or `unknown`.
 - `task_finished`: `true` when T3 recorded the delegated task ended and no run remains (human output prints `finished` when idle).

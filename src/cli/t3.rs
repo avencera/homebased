@@ -310,7 +310,7 @@ async fn launch(ctx: &Ctx, args: LaunchArgs) -> Result<ExitCode, AppError> {
     let (source_thread, child_of) = match (args.child, args.reply_route, args.source_thread) {
         (true, _, _) => (None, Some(child_caller()?)),
         (false, true, _) => (
-            Some(calling_thread().ok_or_else(|| AppError::Usage {
+            Some(calling_thread()?.ok_or_else(|| AppError::Usage {
                 message: "--reply-route found no calling agent thread; pass --source-thread".into(),
             })?),
             None,
@@ -838,12 +838,23 @@ fn child_caller() -> Result<Caller, AppError> {
     Ok(caller)
 }
 
-/// The agent thread this command runs in, from the variables Codex and Claude Code set
-fn calling_thread() -> Option<ThreadId> {
-    THREAD_ENV_VARS
+/// The agent thread this command runs in, from provider session variables or
+/// `T3CODE_THREAD_ID` in local T3 state
+fn calling_thread() -> Result<Option<ThreadId>, AppError> {
+    if let Some(thread) = THREAD_ENV_VARS
         .iter()
         .filter_map(std::env::var_os)
         .find_map(|value| value.to_str()?.parse().ok())
+    {
+        return Ok(Some(thread));
+    }
+    let Some(t3_thread) = Caller::t3_thread_from_env() else {
+        return Ok(None);
+    };
+    crate::t3::active_session_for_thread(&crate::t3::T3Env::from_env().userdata(), &t3_thread)
+        .map_err(|detail| AppError::Internal {
+            message: format!("read T3 session for {t3_thread}: {detail}"),
+        })
 }
 
 fn read_message(path: &PathBuf) -> Result<String, AppError> {

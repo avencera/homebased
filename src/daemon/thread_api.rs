@@ -632,7 +632,7 @@ pub(crate) async fn message_thread(
             })?;
             thread.session.ok_or_else(|| AppError::Usage {
                 message: format!(
-                    "{reference} has not started a Claude Code session, Codex thread, or Antigravity session yet"
+                    "{reference} has not started a Claude Code session, Codex thread, Antigravity session, or Cursor session yet"
                 ),
             })
         }

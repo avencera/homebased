@@ -797,7 +797,11 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
     let mut sessions: HashMap<String, Vec<String>> = HashMap::new();
     for (thread, session) in pairs(SESSIONS_SQL, "provider threads")? {
         if let Some(session) = session {
-            sessions.entry(thread).or_default().push(session);
+            let entry = sessions.entry(thread).or_default();
+            if let Some(uuid) = session.strip_prefix(crate::t3::CURSOR_NATIVE_PREFIX) {
+                entry.push(uuid.to_owned());
+            }
+            entry.push(session);
         }
     }
     let active_runs = ids(&active_runs_sql(), "runs")?;

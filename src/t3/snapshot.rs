@@ -280,13 +280,17 @@ impl T3Snapshot {
             let (Some(native), Some(thread)) = (&provider.native, &provider.thread) else {
                 continue;
             };
-            natives.entry(native.clone()).or_default().push(NativeRow {
-                provider: provider.id.clone(),
-                thread: thread.clone(),
-                driver: provider.driver.clone(),
-                updated_at: provider.updated_at.clone(),
-                rowid: provider.rowid,
-            });
+            let canonical = ProviderThread::canonical_native(&provider.driver, native);
+            natives
+                .entry(canonical.to_owned())
+                .or_default()
+                .push(NativeRow {
+                    provider: provider.id.clone(),
+                    thread: thread.clone(),
+                    driver: provider.driver.clone(),
+                    updated_at: provider.updated_at.clone(),
+                    rowid: provider.rowid,
+                });
         }
         for rows in natives.values_mut() {
             rows.sort_by(newest_first);
@@ -329,6 +333,15 @@ impl T3Snapshot {
     /// The non-deleted thread `id`
     pub(crate) fn thread(&self, id: &str) -> Option<&T3Thread> {
         self.by_id.get(id).map(|&index| &self.threads[index])
+    }
+
+    /// Current active provider session of non-deleted thread `id`, even when
+    /// a provider switch is pending for the next turn
+    pub(crate) fn active_session(&self, id: &str) -> Option<ProviderThread> {
+        let index = *self.by_id.get(id)?;
+        let provider_id = self.extras[index].active_provider.as_deref()?;
+        let active = self.providers.get(provider_id)?;
+        ProviderThread::from_driver_native(&active.driver, active.native.as_deref()?)
     }
 
     /// Non-deleted threads T3 is due to wake with a delegated task's report
@@ -374,12 +387,13 @@ impl T3Snapshot {
     }
 
     /// T3 thread that owns `thread`, a session of an unknown provider, trying
-    /// Claude, then Codex, then Antigravity
+    /// Claude, then Codex, then Antigravity, then Cursor
     pub(crate) fn owning_thread(&self, thread: ThreadId) -> Option<&str> {
         [
             ProviderThread::Claude(thread),
             ProviderThread::Codex(thread),
             ProviderThread::Antigravity(thread),
+            ProviderThread::Cursor(thread),
         ]
         .into_iter()
         .find_map(|candidate| self.find_thread(candidate))
@@ -390,15 +404,23 @@ impl T3Snapshot {
     pub(crate) fn has_recorded_session(&self, provider_thread: ProviderThread) -> bool {
         let (driver, _, session) = provider_thread.mapping();
         let native = session.to_string();
-        self.providers
-            .values()
-            .any(|row| row.driver == driver && row.native.as_deref() == Some(native.as_str()))
+        self.providers.values().any(|row| {
+            row.driver == driver
+                && row
+                    .native
+                    .as_deref()
+                    .map(|raw| ProviderThread::canonical_native(&row.driver, raw))
+                    == Some(native.as_str())
+        })
     }
 
     /// Title of the non-deleted thread whose newest provider thread of any
     /// driver, else whose newest imported session cursor, is `native`, when
     /// that title is not blank
     pub(crate) fn title_of(&self, native: &str) -> Option<&str> {
+        let native = native
+            .strip_prefix(super::CURSOR_NATIVE_PREFIX)
+            .unwrap_or(native);
         let title = |thread: &str| {
             self.thread(thread)
                 .map(|thread| thread.title.trim())
@@ -415,18 +437,22 @@ impl T3Snapshot {
         title(&imported.thread)
     }
 
-    /// Every non-deleted Antigravity conversation id, newest first
-    pub(crate) fn antigravity_sessions(&self) -> Vec<ThreadId> {
+    /// Every non-deleted session UUID of `driver`, newest first
+    pub(crate) fn driver_sessions(&self, driver: &str) -> Vec<ThreadId> {
         let mut rows: Vec<&NativeRow> = self
             .natives
             .values()
             .flatten()
-            .filter(|row| row.driver == "antigravity" && self.by_id.contains_key(&row.thread))
+            .filter(|row| row.driver == driver && self.by_id.contains_key(&row.thread))
             .collect();
         rows.sort_by(|a, b| newest_first(a, b));
         rows.into_iter()
             .filter_map(|row| self.providers.get(&row.provider)?.native.as_ref())
-            .filter_map(|native| native.parse().ok())
+            .filter_map(|native| {
+                ProviderThread::canonical_native(driver, native)
+                    .parse()
+                    .ok()
+            })
             .collect()
     }
 
@@ -502,7 +528,7 @@ impl T3Snapshot {
     /// a listed thread is left out. V2's settled state is unverified, so every
     /// one counts as unsettled
     fn open_sessions(&self) -> Vec<OpenThread> {
-        const DRIVERS: [&str; 3] = ["claudeAgent", "codex", "antigravity"];
+        const DRIVERS: [&str; 4] = ["claudeAgent", "codex", "antigravity", "cursor"];
         let open = |thread: &str| self.thread(thread).filter(|thread| !thread.archived);
         let mut providers: Vec<&NativeRow> = self
             .natives
@@ -529,12 +555,9 @@ impl T3Snapshot {
             let Some(thread) = open(thread) else {
                 continue;
             };
-            // a native id that is not a UUID is no session homebased reads
-            let Some(session) = native
-                .parse::<ThreadId>()
-                .ok()
-                .and_then(|native| ProviderThread::from_driver(driver, native))
-            else {
+            // a native id that is not a UUID (or Cursor `agent-<uuid>`) is no
+            // session homebased reads
+            let Some(session) = ProviderThread::from_driver_native(driver, native) else {
                 continue;
             };
             if sessions.contains(&session.id()) || threads.contains(thread.id.as_str()) {
@@ -611,7 +634,7 @@ fn session_of(tables: &Tables, record: &ThreadRecord) -> Option<ProviderThread> 
     if Some(&active.instance) != record.selected_instance.as_ref() {
         return None;
     }
-    ProviderThread::from_driver(&active.driver, active.native.as_deref()?.parse().ok()?)
+    ProviderThread::from_driver_native(&active.driver, active.native.as_deref()?)
 }
 
 /// Display details of `record`, empty when its payload is not JSON

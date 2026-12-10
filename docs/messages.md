@@ -1,7 +1,7 @@
 # Direct messages
 
-Send a message to a Claude Code session, Codex thread, or T3-owned Antigravity
-conversation on a known machine.
+Send a message to a Claude Code session, Codex thread, T3-owned Antigravity
+conversation, or T3-owned Cursor session on a known machine.
 `--thread` takes any thread reference that `homebased thread` takes, looked up
 on that machine; a UUID the lookup cannot find is sent as given. The daemon
 looks it up after it checks the message's saved binding, so a retry with the
@@ -20,10 +20,9 @@ the origin thread for a task with `--task <task-uuid>` alone. This is the
 origin thread, not the task worker. A send to its own source thread returns
 `message_to_self`; use `task followup` for a finished worker. A Claude
 session with no live process gets the message as a new turn in the T3 Code
-thread that owns it, and so does a live session that a T3 thread owns. An
-Antigravity conversation owned by T3 also gets it as a T3 turn. A
-Codex thread that T3 owns also gets it as a T3 turn, and any other Codex thread
-gets it through `codex queue`. A message to a thread that is running a turn
+thread that owns it, and so does a live session that a T3 thread owns. An Antigravity conversation or Cursor session owned by T3 also gets it as a T3
+turn. A Codex thread that T3 owns also gets it as a T3 turn, and any other
+Codex thread gets it through `codex queue`. A message to a thread that is running a turn
 waits for that turn to end; `--steer` delivers it into the running turn
 instead, for a stop, a correction, or an answer the turn is blocked on. Pass the same
 `--message-id <uuid>` to retry after a lost response. When the local daemon

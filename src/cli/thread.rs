@@ -472,7 +472,7 @@ pub async fn run(ctx: &Ctx, command: ThreadCommand) -> Result<ExitCode, AppError
             let path = if all {
                 "/v1/threads/watches?all=true".to_owned()
             } else {
-                let caller = select_thread(thread, crate::domain::session_thread()?)?;
+                let caller = select_thread(thread, crate::t3::session_thread_from_env()?)?;
                 format!("/v1/threads/watches?caller={caller}")
             };
             let response: WatchesResponse = serde_json::from_value(client.get(&path).await?)?;
@@ -771,6 +771,7 @@ fn child_line(child: &ThreadContext) -> String {
             crate::thread_ref::Provider::Claude => "claude ",
             crate::thread_ref::Provider::Codex => "codex ",
             crate::thread_ref::Provider::Antigravity => "antigravity ",
+            crate::thread_ref::Provider::Cursor => "cursor ",
         })
         .unwrap_or_default();
     format!("{provider}{}", child.human_line())

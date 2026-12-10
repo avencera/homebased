@@ -82,8 +82,8 @@ pub struct WaitArgs {
     /// once, so the turn can end. The daemon then wakes this thread only with
     /// each target's final event, which lists the progress events it held, or
     /// with an alert. A Claude T3 subagent, which T3 reports done when its
-    /// turn ends, waits up to 115m instead; a Codex or Antigravity one is
-    /// refused
+    /// turn ends, waits up to 115m instead; a Codex, Antigravity, or Cursor
+    /// one is refused
     #[arg(long, conflicts_with = "timeout")]
     long: bool,
 }
@@ -103,8 +103,8 @@ impl LongWait {
     ///
     /// # Errors
     ///
-    /// Refuses a homebased worker, whose run ends with its turn, and a Codex
-    /// or Antigravity T3 subagent, which cannot wait in the turn
+    /// Refuses a homebased worker, whose run ends with its turn, and a Codex,
+    /// Antigravity, or Cursor T3 subagent, which cannot wait in the turn
     fn of(thread: ThreadId) -> Result<Self, AppError> {
         Self::decide(
             &T3Env::from_env(),
@@ -236,7 +236,7 @@ pub(super) async fn wait(ctx: &Ctx, args: WaitArgs) -> Result<ExitCode, AppError
     let ids = WaitIds::new(args.ids.clone()).map_err(|error| AppError::Usage {
         message: error.to_string(),
     })?;
-    let thread = select_thread(args.thread, crate::domain::session_thread()?)?;
+    let thread = select_thread(args.thread, crate::t3::session_thread_from_env()?)?;
     let client = Client::new(ctx.home.sock_path());
     if args.long {
         match LongWait::of(thread)? {

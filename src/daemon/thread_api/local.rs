@@ -59,6 +59,7 @@ pub(crate) struct LocalIndex {
     rollouts: OnceLock<CodexRollouts>,
     claude: OnceLock<Vec<ThreadId>>,
     antigravity: OnceLock<Vec<ThreadId>>,
+    cursor: OnceLock<Vec<ThreadId>>,
     now: DateTime<Utc>,
 }
 
@@ -118,6 +119,7 @@ impl LocalIndex {
             rollouts: OnceLock::new(),
             claude: OnceLock::new(),
             antigravity: OnceLock::new(),
+            cursor: OnceLock::new(),
             now,
         })
     }
@@ -156,6 +158,15 @@ impl LocalIndex {
     fn antigravity_sessions(&self) -> &[ThreadId] {
         self.antigravity.get_or_init(|| {
             let mut ids = crate::t3::antigravity_session_ids(&self.home().join(".t3/userdata"));
+            ids.sort_unstable_by_key(|id| id.0);
+            ids.dedup();
+            ids
+        })
+    }
+
+    fn cursor_sessions(&self) -> &[ThreadId] {
+        self.cursor.get_or_init(|| {
+            let mut ids = crate::t3::cursor_session_ids(&self.home().join(".t3/userdata"));
             ids.sort_unstable_by_key(|id| id.0);
             ids.dedup();
             ids
@@ -226,6 +237,12 @@ impl LocalIndex {
                             .is_ok()
                         {
                             add(Found::Session(ProviderThread::Antigravity(session)));
+                        } else if self
+                            .cursor_sessions()
+                            .binary_search_by_key(&session.0, |id| id.0)
+                            .is_ok()
+                        {
+                            add(Found::Session(ProviderThread::Cursor(session)));
                         } else if let Some(worker) = self.worker(session) {
                             // a Claude worker saves no transcript unless asked,
                             // yet its task knows the session it runs
@@ -233,55 +250,76 @@ impl LocalIndex {
                                 Provider::Claude => ProviderThread::Claude(session),
                                 Provider::Codex => ProviderThread::Codex(session),
                                 Provider::Antigravity => ProviderThread::Antigravity(session),
+                                Provider::Cursor => ProviderThread::Cursor(session),
                             }));
                         }
                     }
                 } else if prefixes && let Some(prefix) = reference.uuid_prefix() {
                     // a session id prints in lowercase, while a T3 id is opaque
-                    // and keeps its case
-                    let session_prefix = prefix.to_ascii_lowercase();
+                    // and keeps its case; `agent-<prefix>` narrows to Cursor
+                    let cursor_only = prefix.starts_with(crate::t3::CURSOR_NATIVE_PREFIX);
+                    let session_prefix = prefix
+                        .strip_prefix(crate::t3::CURSOR_NATIVE_PREFIX)
+                        .unwrap_or(prefix)
+                        .to_ascii_lowercase();
                     let session_prefix = session_prefix.as_str();
                     let mut owned = HashSet::new();
                     for (index, t3) in self.t3.threads().iter().enumerate() {
                         let session = t3.session.map(ProviderThread::id);
                         owned.extend(session);
-                        let session_matches =
-                            session.is_some_and(|id| id.to_string().starts_with(session_prefix));
+                        let session_matches = t3.session.is_some_and(|session| {
+                            (!cursor_only || matches!(session, ProviderThread::Cursor(_)))
+                                && session.id().to_string().starts_with(session_prefix)
+                        });
                         if t3.id.starts_with(prefix) || session_matches {
                             add(Found::T3(index));
                         }
                     }
-                    for session in self.claude_sessions() {
+                    if !cursor_only {
+                        for session in self.claude_sessions() {
+                            if !owned.contains(session)
+                                && session.to_string().starts_with(session_prefix)
+                            {
+                                add(Found::Session(ProviderThread::Claude(*session)));
+                            }
+                        }
+                        for session in self.rollouts().ids() {
+                            if !owned.contains(&session)
+                                && session.to_string().starts_with(session_prefix)
+                            {
+                                add(Found::Session(ProviderThread::Codex(session)));
+                            }
+                        }
+                        for session in self.antigravity_sessions() {
+                            if !owned.contains(session)
+                                && session.to_string().starts_with(session_prefix)
+                            {
+                                add(Found::Session(ProviderThread::Antigravity(*session)));
+                            }
+                        }
+                    }
+                    for session in self.cursor_sessions() {
                         if !owned.contains(session)
                             && session.to_string().starts_with(session_prefix)
                         {
-                            add(Found::Session(ProviderThread::Claude(*session)));
+                            add(Found::Session(ProviderThread::Cursor(*session)));
                         }
                     }
-                    for session in self.rollouts().ids() {
-                        if !owned.contains(&session)
-                            && session.to_string().starts_with(session_prefix)
-                        {
-                            add(Found::Session(ProviderThread::Codex(session)));
-                        }
-                    }
-                    for session in self.antigravity_sessions() {
-                        if !owned.contains(session)
-                            && session.to_string().starts_with(session_prefix)
-                        {
-                            add(Found::Session(ProviderThread::Antigravity(*session)));
-                        }
-                    }
-                    // a worker with no transcript or rollout yet, as for a whole id
-                    for worker in &self.sources.workers {
-                        if !owned.contains(&worker.thread)
-                            && worker.thread.to_string().starts_with(session_prefix)
-                        {
-                            add(Found::Session(match worker.provider {
-                                Provider::Claude => ProviderThread::Claude(worker.thread),
-                                Provider::Codex => ProviderThread::Codex(worker.thread),
-                                Provider::Antigravity => ProviderThread::Antigravity(worker.thread),
-                            }));
+                    if !cursor_only {
+                        // a worker with no transcript or rollout yet, as for a whole id
+                        for worker in &self.sources.workers {
+                            if !owned.contains(&worker.thread)
+                                && worker.thread.to_string().starts_with(session_prefix)
+                            {
+                                add(Found::Session(match worker.provider {
+                                    Provider::Claude => ProviderThread::Claude(worker.thread),
+                                    Provider::Codex => ProviderThread::Codex(worker.thread),
+                                    Provider::Antigravity => {
+                                        ProviderThread::Antigravity(worker.thread)
+                                    }
+                                    Provider::Cursor => ProviderThread::Cursor(worker.thread),
+                                }));
+                            }
                         }
                     }
                 }
@@ -512,7 +550,7 @@ impl LocalIndex {
                         ContextUse::read_claude(self.home(), id, Missing::Recent)
                     }
                     ProviderThread::Codex(id) => self.rollouts().context(id),
-                    ProviderThread::Antigravity(_) => None,
+                    ProviderThread::Antigravity(_) | ProviderThread::Cursor(_) => None,
                 }?;
                 usage
                     .idle_compaction_due(self.now, resumption)
@@ -544,6 +582,7 @@ impl LocalIndex {
             ProviderThread::Antigravity(id) => {
                 ContextUse::read_antigravity_with_compaction(self.home(), id)
             }
+            ProviderThread::Cursor(id) => ContextUse::read_cursor_with_compaction(self.home(), id),
         });
         let session_id = session.map(ProviderThread::id);
         let worker = session_id.and_then(|id| self.worker(id));
@@ -568,6 +607,11 @@ impl LocalIndex {
                         t3.is_some()
                             || usage.is_some()
                             || crate::t3::maps_session(self.env(), ProviderThread::Antigravity(id))
+                    }
+                    ProviderThread::Cursor(id) => {
+                        t3.is_some()
+                            || usage.is_some()
+                            || crate::t3::maps_session(self.env(), ProviderThread::Cursor(id))
                     }
                 }
         });
@@ -1238,6 +1282,53 @@ mod tests {
         assert_eq!(by_session[0].t3_thread, ctx.t3_thread);
 
         // Antigravity is excluded from automatic idle compaction
+        assert!(index.idle_compaction_due().is_empty());
+    }
+
+    #[test]
+    fn cursor_thread_resolves_session_context_and_skips_idle_compaction() {
+        const T3_CURSOR: &str = "63968f2f-b735-4059-ab03-7326eee006b8";
+        const CURSOR_SESSION: &str = "163a796f-56f3-4bf3-bd3e-94953e4317c4";
+        let native_id = format!("agent-{CURSOR_SESSION}");
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        fs::create_dir_all(home.join(".t3/userdata")).unwrap();
+        let now = Utc::now();
+        let idle_at = (now - TimeDelta::minutes(57)).to_rfc3339();
+        V2State::create(&state_path(home))
+            .project("warpspec", "/work/warpspec")
+            .thread(T3_CURSOR, "Cursor Thread", false)
+            .native("cursor", &native_id, T3_CURSOR)
+            .context_usage(&native_id, 225_000, Some(300_000), &idle_at);
+
+        let mut src = sources(home);
+        src.waiting.insert(CURSOR_SESSION.parse().unwrap());
+        let index = LocalIndex::load(src, now, Freshness::Latest).unwrap();
+
+        // lookup works by T3 thread id, bare UUID, `agent-<uuid>`, and `agent-<prefix>`
+        let by_t3 = index.find(&ThreadRef::parse(T3_CURSOR).unwrap(), false);
+        let by_uuid = index.find(&ThreadRef::parse(CURSOR_SESSION).unwrap(), false);
+        let by_agent = index.find(&ThreadRef::parse(&native_id).unwrap(), false);
+        let by_agent_prefix = index.find(&ThreadRef::parse("agent-163a796f").unwrap(), true);
+        assert_eq!(by_t3.len(), 1);
+        assert_eq!(by_uuid.len(), 1);
+        assert_eq!(by_agent.len(), 1);
+        assert_eq!(by_agent_prefix.len(), 1);
+        let ctx = &by_t3[0];
+        assert_eq!(ctx.t3_thread.as_deref(), Some(T3_CURSOR));
+        assert_eq!(ctx.provider, Some(Provider::Cursor));
+        assert_eq!(ctx.session, Some(CURSOR_SESSION.parse().unwrap()));
+        assert_eq!(ctx.session_exists, Some(true));
+        assert_eq!(ctx.state, ThreadState::Waiting);
+        assert_eq!(ctx.tokens, Some(225_000));
+        assert_eq!(ctx.context_window, Some(300_000));
+        assert_eq!(ctx.percent, Some(75.0));
+        assert_eq!(ctx.cache_warm, None);
+        assert_eq!(by_uuid[0].t3_thread, ctx.t3_thread);
+        assert_eq!(by_agent[0].t3_thread, ctx.t3_thread);
+        assert_eq!(by_agent_prefix[0].t3_thread, ctx.t3_thread);
+
+        // Cursor is excluded from automatic idle compaction
         assert!(index.idle_compaction_due().is_empty());
     }
 

@@ -96,7 +96,7 @@ const NATIVE_THREAD_SQL: &str = "
     WHERE t.deleted_at IS NULL
       AND COALESCE(p.driver, p.provider) = ?1
       AND CASE WHEN json_valid(p.payload_json)
-          THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?2
+          THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') IN (?2, ?3)
           ELSE 0 END
     ORDER BY p.updated_at DESC
     LIMIT 1";
@@ -125,7 +125,7 @@ const ACTIVE_THREAD_SQL: &str = "
     FROM orchestration_v2_projection_threads t
     JOIN orchestration_v2_projection_provider_threads p
       ON p.provider_thread_id = t.active_provider_thread_id
-    WHERE t.thread_id = ?1";
+    WHERE t.thread_id = ?1 AND t.deleted_at IS NULL";
 // T3's composer context records: `contextId` is the chip's `ref`, unique
 // only within the message that carried it
 macro_rules! chip_records_sql {
@@ -219,12 +219,12 @@ const REQUIRED_STATE_SQL: &str = "
     JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
     LIMIT 0";
 
-const ANTIGRAVITY_SESSIONS_SQL: &str = "
+const DRIVER_SESSIONS_SQL: &str = "
     SELECT json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
     FROM orchestration_v2_projection_provider_threads p
     JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
     WHERE t.deleted_at IS NULL
-      AND COALESCE(p.driver, p.provider) = 'antigravity'
+      AND COALESCE(p.driver, p.provider) = ?1
       AND json_valid(p.payload_json)
       AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
     ORDER BY p.updated_at DESC";
@@ -241,7 +241,7 @@ const SESSION_WORKSPACE_SQL: &str = "
     WHERE t.deleted_at IS NULL
       AND COALESCE(p.driver, p.provider) = ?1
       AND json_valid(p.payload_json)
-      AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?2
+      AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') IN (?2, ?3)
     ORDER BY (t.active_provider_thread_id = p.provider_thread_id) DESC, p.updated_at DESC
     LIMIT 1";
 
@@ -250,7 +250,7 @@ const HAS_PROVIDER_SESSION_SQL: &str = "
     FROM orchestration_v2_projection_provider_threads p
     WHERE COALESCE(p.driver, p.provider) = ?1
       AND json_valid(p.payload_json)
-      AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?2
+      AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') IN (?2, ?3)
     LIMIT 1";
 
 const PROVIDER_CONTEXT_SQL: &str = "
@@ -264,7 +264,7 @@ const PROVIDER_CONTEXT_SQL: &str = "
     WHERE t.deleted_at IS NULL
       AND COALESCE(p.driver, p.provider) = ?1
       AND json_valid(p.payload_json)
-      AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?2
+      AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') IN (?2, ?3)
     ORDER BY (t.active_provider_thread_id = p.provider_thread_id) DESC, p.updated_at DESC
     LIMIT 1";
 
@@ -290,9 +290,11 @@ pub(super) fn find_thread(
 ) -> Result<Option<String>, String> {
     with_db(path, |db| {
         let (provider, cursor, session) = provider_thread.mapping();
-        let session = session.to_string();
+        let (primary, fallback) = provider_thread.native_id_candidates();
         let native = db
-            .query_row(NATIVE_THREAD_SQL, [provider, &session], |row| row.get(0))
+            .query_row(NATIVE_THREAD_SQL, [provider, &primary, &fallback], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(|_| "statev2.sqlite thread lookup failed".to_string())?;
         if native.is_some() {
@@ -305,6 +307,7 @@ pub(super) fn find_thread(
             return Ok(None);
         }
 
+        let session = session.to_string();
         db.query_row(
             LEGACY_THREAD_SQL,
             rusqlite::params![provider, cursor, session],
@@ -315,20 +318,22 @@ pub(super) fn find_thread(
     })
 }
 
-/// Every non-deleted Antigravity conversation UUID recorded in T3's state
-pub(super) fn antigravity_session_ids(path: &Path) -> Result<Vec<crate::domain::ThreadId>, String> {
+/// Every non-deleted session UUID of `driver` recorded in T3's state
+pub(super) fn driver_session_ids(
+    path: &Path,
+    driver: &str,
+) -> Result<Vec<crate::domain::ThreadId>, String> {
     with_db(path, |db| {
         let mut statement = db
-            .prepare(ANTIGRAVITY_SESSIONS_SQL)
-            .map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
+            .prepare(DRIVER_SESSIONS_SQL)
+            .map_err(|_| format!("statev2.sqlite {driver} session query failed"))?;
         let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
+            .query_map([driver], |row| row.get::<_, String>(0))
+            .map_err(|_| format!("statev2.sqlite {driver} session query failed"))?;
         let mut ids = Vec::new();
         for row in rows {
-            let raw =
-                row.map_err(|_| "statev2.sqlite Antigravity session query failed".to_string())?;
-            if let Ok(id) = raw.parse() {
+            let raw = row.map_err(|_| format!("statev2.sqlite {driver} session query failed"))?;
+            if let Ok(id) = ProviderThread::canonical_native(driver, &raw).parse() {
                 ids.push(id);
             }
         }
@@ -345,11 +350,15 @@ pub(super) fn session_workspace(
     provider_thread: ProviderThread,
 ) -> Result<Option<Option<String>>, String> {
     with_db(path, |db| {
-        let (driver, _, session) = provider_thread.mapping();
-        let session = session.to_string();
-        db.query_row(SESSION_WORKSPACE_SQL, [driver, &session], |row| row.get(0))
-            .optional()
-            .map_err(|_| "statev2.sqlite session workspace lookup failed".to_string())
+        let (driver, _, _) = provider_thread.mapping();
+        let (primary, fallback) = provider_thread.native_id_candidates();
+        db.query_row(
+            SESSION_WORKSPACE_SQL,
+            [driver, &primary, &fallback],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "statev2.sqlite session workspace lookup failed".to_string())
     })
 }
 
@@ -360,12 +369,16 @@ pub(super) fn has_provider_session(
     provider_thread: ProviderThread,
 ) -> Result<bool, String> {
     with_db(path, |db| {
-        let (driver, _, session) = provider_thread.mapping();
-        let session = session.to_string();
-        db.query_row(HAS_PROVIDER_SESSION_SQL, [driver, &session], |_| Ok(()))
-            .optional()
-            .map(|row| row.is_some())
-            .map_err(|_| "statev2.sqlite provider session lookup failed".to_string())
+        let (driver, _, _) = provider_thread.mapping();
+        let (primary, fallback) = provider_thread.native_id_candidates();
+        db.query_row(
+            HAS_PROVIDER_SESSION_SQL,
+            [driver, &primary, &fallback],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
+        .map_err(|_| "statev2.sqlite provider session lookup failed".to_string())
     })
 }
 
@@ -376,10 +389,10 @@ pub(super) fn provider_context_usage(
     with_compaction: bool,
 ) -> Result<Option<super::T3ContextUsage>, String> {
     with_db(path, |db| {
-        let (driver, _, session) = provider_thread.mapping();
-        let session = session.to_string();
+        let (driver, _, _) = provider_thread.mapping();
+        let (primary, fallback) = provider_thread.native_id_candidates();
         let row = db
-            .query_row(PROVIDER_CONTEXT_SQL, [driver, &session], |row| {
+            .query_row(PROVIDER_CONTEXT_SQL, [driver, &primary, &fallback], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,

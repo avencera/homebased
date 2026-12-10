@@ -17,7 +17,7 @@ use crate::callback::{
     CodexWakeError, HomebasedEvent, OriginSession, PendingRetry, PendingT3Send, ReachableOrigin,
     append_fallback, check_saved_callback, find_saved_inbox_origin, retry_pending_t3,
     send_codex_queue_attempt, send_t3_claude, wake_antigravity_thread, wake_codex_thread,
-    wake_stopped_session,
+    wake_cursor_thread, wake_stopped_session,
 };
 use crate::daemon::actors::{StoreMsg, WaiterRegistry, call, send_reply};
 use crate::domain::{ActiveTurn, TaskId, ThreadId};
@@ -1595,6 +1595,7 @@ impl OriginAttempt {
             Ok(OriginSession::T3Claude(origin)) => self.send_t3_claude(origin).await?,
             Ok(OriginSession::Stopped) => self.wake(callback).await?,
             Ok(OriginSession::T3Antigravity) => self.wake_antigravity().await?,
+            Ok(OriginSession::T3Cursor) => self.wake_cursor().await?,
             Ok(OriginSession::T3Codex) => self.wake_codex().await?,
             Ok(OriginSession::Codex) => self.send_codex(None).await?,
             Err(error) => AttemptOutcome::Settle(DeliveryOutcome::Retryable(error)),
@@ -1691,6 +1692,30 @@ impl OriginAttempt {
         let thread = self.thread;
         let woken = run_blocking("T3 Antigravity wake", move || {
             wake_antigravity_thread(
+                &self.context,
+                thread,
+                &self.line,
+                &self.paths.callback_log,
+                &self.pending,
+                self.gate(),
+            )
+        })
+        .await?;
+        Ok(match woken {
+            Ok(()) => AttemptOutcome::Settle(DeliveryOutcome::Delivered),
+            Err(SendFailure::Suppressed) => AttemptOutcome::Suppressed,
+            Err(SendFailure::Failed(reason)) => AttemptOutcome::WakeFailed(reason),
+            Err(SendFailure::Held(reason)) => {
+                AttemptOutcome::Settle(DeliveryOutcome::Deferred(reason))
+            }
+        })
+    }
+
+    /// Send to a T3-owned Cursor session through T3
+    async fn wake_cursor(self) -> Result<AttemptOutcome, AppError> {
+        let thread = self.thread;
+        let woken = run_blocking("T3 Cursor wake", move || {
+            wake_cursor_thread(
                 &self.context,
                 thread,
                 &self.line,

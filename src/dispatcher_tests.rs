@@ -392,6 +392,113 @@ async fn deleted_t3_antigravity_callback_does_not_fall_back_to_codex_queue() {
 }
 
 #[tokio::test]
+async fn t3_owned_cursor_callback_uses_t3_without_codex_queue_or_cold_compaction() {
+    let (_dir, home, mut route) =
+        fixture("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\nexit 0\n");
+    // Cursor delivery never needs a Codex binary on disk
+    route.callback.codex = crate::submission::CallbackExecutable::Unavailable {
+        reason: "codex is not installed".into(),
+    };
+    let server = FakeT3Server::start(
+        Some(2),
+        vec![
+            FakeResponse::http(200, &serde_json::json!({ "ticket": "fake-ticket" })),
+            FakeResponse::WebSocket(vec![rpc_exit(
+                serde_json::json!({ "_tag": "Success", "value": { "sequence": 12 } }),
+            )]),
+        ],
+    );
+    let userdata = configure_t3(
+        &mut route,
+        &server.origin,
+        i32::try_from(std::process::id()).unwrap(),
+    );
+    let commands = PathBuf::from(&route.callback.env.home).join("commands");
+    let stale_at = (chrono::Utc::now() - chrono::TimeDelta::hours(2)).to_rfc3339();
+    let native_id = format!("agent-{}", route.thread);
+    V2State::create(&userdata.join("statev2.sqlite"))
+        .thread(T3_THREAD_ID, "Cursor thread", false)
+        .native("cursor", &native_id, T3_THREAD_ID)
+        .context_usage(&native_id, 226_856, Some(300_000), &stale_at);
+
+    let mut persisted = Store::open(&home.db_path()).unwrap();
+    persisted.insert_origin_route(&route).unwrap();
+    persisted
+        .accept_inbound_event(&event(&route, 1, true))
+        .unwrap();
+    drop(persisted);
+
+    dispatch(&home, route.task).await;
+
+    assert!(!commands.exists());
+    assert!(matches!(
+        Store::open(&home.db_path())
+            .unwrap()
+            .inbound_events(route.task)
+            .unwrap()[0]
+            .delivery,
+        DeliveryState::Delivered { .. }
+    ));
+    let ws = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "WS")
+        .collect::<Vec<_>>();
+    // exactly one dispatch: the event itself, with no automatic cold `/compact`
+    assert_eq!(ws.len(), 1);
+    let rpc: serde_json::Value = serde_json::from_str(&ws[0].body).unwrap();
+    assert_eq!(rpc["payload"]["threadId"], T3_THREAD_ID);
+    assert!(
+        rpc["payload"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("HOMEBASED_EVENT ")
+    );
+}
+
+#[tokio::test]
+async fn deleted_t3_cursor_callback_does_not_fall_back_to_codex_queue() {
+    let (_dir, home, route) =
+        fixture("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\nexit 0\n");
+    let userdata = PathBuf::from(&route.callback.env.home).join(".t3/userdata");
+    std::fs::create_dir_all(&userdata).unwrap();
+    let state_path = userdata.join("statev2.sqlite");
+    let native_id = format!("agent-{}", route.thread);
+    let state = V2State::create(&state_path)
+        .thread(T3_THREAD_ID, "Deleted Cursor thread", false)
+        .native("cursor", &native_id, T3_THREAD_ID);
+    drop(state);
+    rusqlite::Connection::open(&state_path)
+        .unwrap()
+        .execute(
+            "UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-12-10T00:00:00Z'
+             WHERE thread_id = ?1",
+            [T3_THREAD_ID],
+        )
+        .unwrap();
+    let commands = PathBuf::from(&route.callback.env.home).join("commands");
+
+    let mut persisted = Store::open(&home.db_path()).unwrap();
+    persisted.insert_origin_route(&route).unwrap();
+    persisted
+        .accept_inbound_event(&event(&route, 1, true))
+        .unwrap();
+    drop(persisted);
+
+    dispatch(&home, route.task).await;
+
+    assert!(!commands.exists());
+    assert!(matches!(
+        Store::open(&home.db_path())
+            .unwrap()
+            .inbound_events(route.task)
+            .unwrap()[0]
+            .delivery,
+        DeliveryState::AwaitingThread { .. }
+    ));
+}
+
+#[tokio::test]
 async fn unreadable_t3_state_retries_instead_of_falling_back_to_codex_queue() {
     let (_dir, home, route) =
         fixture("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\nexit 0\n");

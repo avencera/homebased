@@ -96,6 +96,8 @@ pub(crate) enum OriginSession {
     Stopped,
     /// An Antigravity conversation owned by a T3 thread, delivered only through T3
     T3Antigravity,
+    /// A Cursor session owned by a T3 thread, delivered only through T3
+    T3Cursor,
     /// A Codex thread that may belong to T3 will be tried there first
     T3Codex,
     /// A Codex thread without a T3 owner uses `codex queue`
@@ -158,17 +160,25 @@ pub(crate) fn find_saved_inbox_origin(
         OriginSession::Codex => {
             let env = t3_env(context);
             // check T3's on-disk provider rows first (including deleted threads)
-            // so an Antigravity conversation never falls back to `codex queue`.
+            // so Antigravity and Cursor sessions never fall back to `codex queue`.
             // when T3 state is unreadable, still deliver to a Codex thread whose
             // rollout is on disk while refusing to guess `codex queue` otherwise
-            match has_recorded_session(&env, ProviderThread::Antigravity(thread)) {
-                Ok(true) => return Ok(OriginSession::T3Antigravity),
-                Ok(false) => {}
-                Err(error) => {
-                    if has_codex_rollout(Path::new(&context.env.home), thread) {
-                        return Ok(OriginSession::T3Codex);
+            for (provider_thread, session) in [
+                (
+                    ProviderThread::Antigravity(thread),
+                    OriginSession::T3Antigravity,
+                ),
+                (ProviderThread::Cursor(thread), OriginSession::T3Cursor),
+            ] {
+                match has_recorded_session(&env, provider_thread) {
+                    Ok(true) => return Ok(session),
+                    Ok(false) => {}
+                    Err(error) => {
+                        if has_codex_rollout(Path::new(&context.env.home), thread) {
+                            return Ok(OriginSession::T3Codex);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
                 }
             }
             match owner(&env, ProviderThread::Codex(thread)) {
@@ -415,6 +425,9 @@ fn send_direct_message(
         OriginSession::T3Antigravity => {
             wake_antigravity_thread(context, thread, line, log_path, pending, gate)
         }
+        OriginSession::T3Cursor => {
+            wake_cursor_thread(context, thread, line, log_path, pending, gate)
+        }
         // T3 runs a `codex queue` message without showing it in the thread,
         // so a thread that T3 owns takes the message as a T3 turn
         OriginSession::T3Codex => {
@@ -507,24 +520,63 @@ pub(crate) fn wake_antigravity_thread(
     pending: &PendingT3Send,
     gate: SendGate<'_>,
 ) -> Result<(), SendFailure> {
-    let provider_thread = ProviderThread::Antigravity(thread);
+    wake_t3_only_thread(
+        context,
+        ProviderThread::Antigravity(thread),
+        "Antigravity session",
+        line,
+        log_path,
+        pending,
+        gate,
+    )
+}
+
+/// Start a turn in the T3 thread that owns a Cursor session
+///
+/// An error explains why T3 could not take the event; there is no fallback
+/// outside T3
+pub(crate) fn wake_cursor_thread(
+    context: &CallbackContext,
+    thread: ThreadId,
+    line: &str,
+    log_path: &Path,
+    pending: &PendingT3Send,
+    gate: SendGate<'_>,
+) -> Result<(), SendFailure> {
+    wake_t3_only_thread(
+        context,
+        ProviderThread::Cursor(thread),
+        "Cursor session",
+        line,
+        log_path,
+        pending,
+        gate,
+    )
+}
+
+fn wake_t3_only_thread(
+    context: &CallbackContext,
+    provider_thread: ProviderThread,
+    label: &str,
+    line: &str,
+    log_path: &Path,
+    pending: &PendingT3Send,
+    gate: SendGate<'_>,
+) -> Result<(), SendFailure> {
+    let thread = provider_thread.id();
     let message =
         match wake_provider_thread(context, provider_thread, line, log_path, pending, gate)? {
             WakeOutcome::Woken { .. } => return Ok(()),
-            WakeOutcome::NotT3Thread => {
-                format!("Antigravity session {thread} has no owning T3 thread")
-            }
+            WakeOutcome::NotT3Thread => format!("{label} {thread} has no owning T3 thread"),
             WakeOutcome::Unavailable(detail) => {
-                format!("T3 unavailable for Antigravity session {thread}: {detail}")
+                format!("T3 unavailable for {label} {thread}: {detail}")
             }
-            WakeOutcome::Refused(detail) => {
-                format!("T3 refused Antigravity session {thread}: {detail}")
-            }
+            WakeOutcome::Refused(detail) => format!("T3 refused {label} {thread}: {detail}"),
             WakeOutcome::Uncertain(detail) => {
-                format!("T3 may have started a turn for Antigravity session {thread}: {detail}")
+                format!("T3 may have started a turn for {label} {thread}: {detail}")
             }
             WakeOutcome::ApiChanged(detail) => {
-                format!("T3 API changed for Antigravity session {thread}: {detail}")
+                format!("T3 API changed for {label} {thread}: {detail}")
             }
         };
     Err(SendFailure::Failed(message))
@@ -763,6 +815,7 @@ fn turn_start(
         ProviderThread::Claude(thread) => format!("Claude session {thread}"),
         ProviderThread::Codex(thread) => format!("Codex thread {thread}"),
         ProviderThread::Antigravity(thread) => format!("Antigravity session {thread}"),
+        ProviderThread::Cursor(thread) => format!("Cursor session {thread}"),
     };
     Err(SendFailure::Held(format!(
         "waiting for T3 to compact {session} ({} context tokens)",

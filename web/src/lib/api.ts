@@ -794,8 +794,8 @@ export type ThreadDetails = typeof ThreadDetailsSchema.Type;
 
 /** One open T3 thread and the size of its context. */
 const ContextThreadSchema = Schema.Struct({
-	provider: Schema.Literal('claude', 'codex', 'antigravity'),
-	/** Claude Code session id, Codex thread id, or Antigravity conversation id. */
+	provider: Schema.Literal('claude', 'codex', 'antigravity', 'cursor'),
+	/** Claude Code session id, Codex thread id, Antigravity conversation id, or Cursor session id. */
 	session: Schema.String,
 	t3_thread: Schema.String,
 	title: Schema.String,

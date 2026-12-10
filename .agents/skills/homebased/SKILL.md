@@ -5,12 +5,12 @@ description: "Run long, unattended agent CLIs and task commands through the home
 
 # Homebased
 
-`homebased` (`$homebased`, `$hbd`) is a user daemon that runs detached tasks, GPU/CI queue jobs, and services, and sends `HOMEBASED_EVENT` messages to the submitting Codex thread, Claude Code session, or T3-owned Antigravity conversation. Submit work, end the turn, and act when events arrive.
+`homebased` (`$homebased`, `$hbd`) is a user daemon that runs detached tasks, GPU/CI queue jobs, and services, and sends `HOMEBASED_EVENT` messages to the submitting Codex thread, Claude Code session, T3-owned Antigravity conversation, or T3-owned Cursor session. Submit work, end the turn, and act when events arrive.
 
 ## Rules that hold everywhere
 
 - **Delivery belongs to `homebased`.** Never run `codex queue` or write to a Claude Code messaging socket yourself, and never tell a worker to do either.
-- **Leave `thread` out.** Submit fills in a worker's parent task thread, or the calling session (`CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`). A plain terminal submits detached work whose events reach no session.
+- **Leave `thread` out.** Submit fills in a worker's parent task thread, or the calling session (`CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or the active session of `T3CODE_THREAD_ID`, such as Cursor). A plain terminal submits detached work whose events reach no session.
 - **Pick the right workload.** Prefer `homebased task run --name "<goal>" -- <program> <args...>` for long commands and CI watchers; use a JSON spec with `task submit` only for `agent`, `container`, or fields `task run` lacks. Use `agent` only when a model must reason and report.
 - **Set `name` to a short goal label**, not the agent or CLI. Pass `--json` on data commands and parse the result.
 - **Do not poll in a loop.** Submit, tell the user the id, end the turn, and wait for events. Event delivery is at-least-once: deduplicate by `(task, seq)`, `(job, seq)`, or `(watch, seq)`.

@@ -50,7 +50,7 @@ pub struct ContextThread {
     /// Time of the last session activity
     pub last_active: DateTime<Utc>,
     /// Whether the one-hour prompt cache is still alive (Claude and Codex),
-    /// or `None` for providers without a one-hour cache window (Antigravity)
+    /// or `None` for providers without a one-hour cache window (Antigravity, Cursor)
     pub cache_warm: Option<bool>,
     /// Project, branch, model, and other context T3 records for the thread
     pub details: ThreadDetails,
@@ -202,6 +202,7 @@ fn context_threads(
                 }
                 ProviderThread::Codex(id) => rollouts.context(id),
                 ProviderThread::Antigravity(id) => ContextUse::read_antigravity(&env.home, id),
+                ProviderThread::Cursor(id) => ContextUse::read_cursor(&env.home, id),
             }?;
             let session = thread.session.id();
             listing
@@ -584,6 +585,47 @@ mod tests {
         let (outcome, detail) = compact_session(
             &fixture.env,
             AG_SESSION.parse().unwrap(),
+            &log,
+            Trigger::Manual,
+        );
+        assert_eq!(outcome, CompactOutcome::Started, "{detail:?}");
+        let ws: Vec<serde_json::Value> = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "WS")
+            .map(|request| serde_json::from_str::<serde_json::Value>(&request.body).unwrap())
+            .collect();
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0]["payload"]["threadId"], T3_THREAD_ID);
+        assert_eq!(ws[0]["payload"]["text"], "/compact");
+    }
+
+    #[test]
+    fn cursor_thread_is_listed_and_can_be_compacted_manually() {
+        const CURSOR_SESSION: &str = "163a796f-56f3-4bf3-bd3e-94953e4317c4";
+        let native_id = format!("agent-{CURSOR_SESSION}");
+        let server = FakeT3Server::start(Some(2), vec![ticket(), dispatched()]);
+        let fixture = Fixture::empty(Some(&server), live_pid());
+        let now = Utc::now();
+        let active_at = (now - TimeDelta::minutes(10)).to_rfc3339();
+        fixture
+            .v2_state()
+            .thread(T3_THREAD_ID, "Cursor thread", false)
+            .native("cursor", &native_id, T3_THREAD_ID)
+            .context_usage(&native_id, 226_856, Some(300_000), &active_at);
+
+        let listed = context_threads(&fixture.env, now, &Listing::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].provider, Provider::Cursor);
+        assert_eq!(listed[0].session, CURSOR_SESSION.parse().unwrap());
+        assert_eq!(listed[0].tokens, 226_856);
+        assert_eq!(listed[0].context_window, Some(300_000));
+        assert_eq!(listed[0].cache_warm, None);
+
+        let log = fixture.dir.path().join("compactions.jsonl");
+        let (outcome, detail) = compact_session(
+            &fixture.env,
+            CURSOR_SESSION.parse().unwrap(),
             &log,
             Trigger::Manual,
         );

@@ -307,7 +307,7 @@ pub enum AppError {
         /// Thread that receives the parent task's events
         parent_thread: ThreadId,
     },
-    /// A Codex or Antigravity T3 subagent submitted work that reports later
+    /// A Codex, Antigravity, or Cursor T3 subagent submitted work that reports later
     #[error(
         "thread {thread} is a {} that T3 runs as a subagent: T3 reports a subagent to its parent once a turn ends with no wait running, which this provider cannot keep, so homebased events would arrive after that report. Run short local commands in the turn, or finish and ask the caller to run the work in a child thread (`homebased t3 launch --child`)",
         destination.label()

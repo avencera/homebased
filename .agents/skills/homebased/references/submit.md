@@ -7,7 +7,7 @@ For GPU work, use [resource-queue.md](resource-queue.md). `after` accepts both t
 Leave `thread` out of the spec. `task submit`, `task run`, and `resource job submit` fill it in:
 
 - Inside a worker (`HOMEBASED_TASK_ID` set): the parent task's thread (none if the parent's origin is another machine).
-- Otherwise: the calling Codex thread, Claude Code session, or Antigravity conversation from `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`.
+- Otherwise: the calling Codex thread, Claude Code session, Antigravity conversation, or Cursor session from `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or the active session of `T3CODE_THREAD_ID` in local T3 state.
 - Plain terminal: none (`task` and `container` run detached and `homebased wait` cannot follow them; `agent` requires a thread).
 
 Set `thread` only to target another known session, or `null` for a detached `task`/`container` (nil UUID is refused). Unknown ids fail with `unknown_thread` ([errors.md](errors.md)).

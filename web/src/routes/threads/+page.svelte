@@ -123,8 +123,8 @@
 				stale: false
 			},
 			{
-				key: 'antigravity',
-				title: 'Active, Antigravity',
+				key: 'no-cache-window',
+				title: 'Active, Antigravity & Cursor',
 				note: 'no one-hour prompt cache window',
 				threads: newestFirst(noCacheWindow),
 				stale: false
@@ -229,7 +229,12 @@
 		return `${Math.round((100 * thread.tokens) / thread.context_window)}%`;
 	}
 
-	const PROVIDER_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' } as const;
+	const PROVIDER_NAMES = {
+		claude: 'Claude',
+		codex: 'Codex',
+		antigravity: 'Antigravity',
+		cursor: 'Cursor'
+	} as const;
 
 	const ESTIMATE_NOTE =
 		"Estimated from the summary until the thread's next message reports the size";
@@ -257,8 +262,8 @@
 
 	<p class="mt-2 max-w-4xl text-muted-foreground">
 		{showSmall
-			? 'Every open T3 Claude, Codex, and Antigravity thread.'
-			: `Open T3 Claude, Codex, and Antigravity threads whose context is at least ${tokens(minTokens)} tokens.`}
+			? 'Every open T3 Claude, Codex, Antigravity, and Cursor thread.'
+			: `Open T3 Claude, Codex, Antigravity, and Cursor threads whose context is at least ${tokens(minTokens)} tokens.`}
 		Compacting while the cache is warm reads the context at the cached price. A cold thread pays one full
 		read, which its next message would pay anyway, and every later request then reads the short summary.
 	</p>
@@ -465,7 +470,9 @@
 							? 'bg-sky-500/15 text-sky-800 dark:text-sky-200'
 							: thread.provider === 'antigravity'
 								? 'bg-violet-500/15 text-violet-800 dark:text-violet-200'
-								: 'bg-orange-500/15 text-orange-800 dark:text-orange-200'
+								: thread.provider === 'cursor'
+									? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
+									: 'bg-orange-500/15 text-orange-800 dark:text-orange-200'
 					]}
 				>
 					{PROVIDER_NAMES[thread.provider]}

@@ -136,6 +136,9 @@ fn read_environment_id(userdata: &Path) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// Prefix T3's Cursor driver puts on native agent ids (`agent-<uuid>`)
+pub(crate) const CURSOR_NATIVE_PREFIX: &str = "agent-";
+
 /// Provider session that T3 can resume in its owning thread
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderThread {
@@ -145,6 +148,8 @@ pub enum ProviderThread {
     Codex(ThreadId),
     /// Antigravity conversation id
     Antigravity(ThreadId),
+    /// Cursor agent session id (UUID portion of T3's `agent-<uuid>` native id)
+    Cursor(ThreadId),
 }
 
 impl ProviderThread {
@@ -155,54 +160,83 @@ impl ProviderThread {
             Self::Claude(thread) => ("claudeAgent", Some("$.resume"), thread),
             Self::Codex(thread) => ("codex", Some("$.threadId"), thread),
             Self::Antigravity(thread) => ("antigravity", None, thread),
+            Self::Cursor(thread) => ("cursor", None, thread),
         }
     }
 
-    /// The session or thread of T3 driver `driver` with native id `native`
-    fn from_driver(driver: &str, native: ThreadId) -> Option<Self> {
+    /// Native id forms T3's `nativeThreadRef.nativeId` can hold for this session
+    ///
+    /// Cursor writes `agent-<uuid>`, while other drivers write the bare UUID;
+    /// matching both lets bare UUIDs work if T3 ever drops the prefix
+    fn native_id_candidates(self) -> (String, String) {
+        let id = self.id().to_string();
+        match self {
+            Self::Cursor(_) => (format!("{CURSOR_NATIVE_PREFIX}{id}"), id),
+            Self::Claude(_) | Self::Codex(_) | Self::Antigravity(_) => (id.clone(), id),
+        }
+    }
+
+    /// Canonicalize `native` from T3's `nativeThreadRef.nativeId` for `driver`
+    pub(super) fn canonical_native<'a>(driver: &str, native: &'a str) -> &'a str {
+        if driver == "cursor" {
+            native.strip_prefix(CURSOR_NATIVE_PREFIX).unwrap_or(native)
+        } else {
+            native
+        }
+    }
+
+    /// Parse T3 driver `driver` and raw `nativeThreadRef.nativeId` `native`
+    pub(super) fn from_driver_native(driver: &str, native: &str) -> Option<Self> {
+        let id = Self::canonical_native(driver, native).parse().ok()?;
         match driver {
-            "claudeAgent" => Some(Self::Claude(native)),
-            "codex" => Some(Self::Codex(native)),
-            "antigravity" => Some(Self::Antigravity(native)),
+            "claudeAgent" => Some(Self::Claude(id)),
+            "codex" => Some(Self::Codex(id)),
+            "antigravity" => Some(Self::Antigravity(id)),
+            "cursor" => Some(Self::Cursor(id)),
             _ => None,
         }
     }
 
-    /// Parse a saved provider label (`claude`, `codex`, or `antigravity`) with `thread`
+    /// Parse a saved provider label (`claude`, `codex`, `antigravity`, or `cursor`) with `thread`
     #[must_use]
     pub fn from_provider(provider: &str, thread: ThreadId) -> Option<Self> {
         match provider {
             "claude" => Some(Self::Claude(thread)),
             "codex" => Some(Self::Codex(thread)),
             "antigravity" => Some(Self::Antigravity(thread)),
+            "cursor" => Some(Self::Cursor(thread)),
             _ => None,
         }
     }
 
-    /// Claude session id, Codex thread id, or Antigravity conversation id
+    /// Claude session id, Codex thread id, Antigravity conversation id, or Cursor session id
     #[must_use]
     pub fn id(self) -> ThreadId {
         match self {
-            Self::Claude(thread) | Self::Codex(thread) | Self::Antigravity(thread) => thread,
+            Self::Claude(thread)
+            | Self::Codex(thread)
+            | Self::Antigravity(thread)
+            | Self::Cursor(thread) => thread,
         }
     }
 
-    /// `claude`, `codex`, or `antigravity`
+    /// `claude`, `codex`, `antigravity`, or `cursor`
     #[must_use]
     pub fn provider(self) -> &'static str {
         match self {
             Self::Claude(_) => "claude",
             Self::Codex(_) => "codex",
             Self::Antigravity(_) => "antigravity",
+            Self::Cursor(_) => "cursor",
         }
     }
 
     /// Whether homebased automatically compacts this provider's idle or cold
     /// threads based on a one-hour prompt cache lifetime
     ///
-    /// Antigravity manages its own compaction and does not share Claude/Codex's
-    /// one-hour cache penalty, though manual and watch-triggered `/compact`
-    /// still run through T3
+    /// Antigravity and Cursor manage their own compaction and do not share
+    /// Claude/Codex's one-hour cache penalty, though manual and watch-triggered
+    /// `/compact` still run through T3
     #[must_use]
     pub const fn auto_compacts(self) -> bool {
         matches!(self, Self::Claude(_) | Self::Codex(_))
@@ -407,12 +441,60 @@ pub(crate) fn next_session(env: &T3Env, thread: ProviderThread) -> NextSession {
 /// of the selected instance with a native id homebased can read
 fn resumed(active: &v2::ActiveThread) -> Option<ProviderThread> {
     let native = active.native.as_deref().filter(|_| active.selected)?;
-    ProviderThread::from_driver(&active.driver, native.parse().ok()?)
+    ProviderThread::from_driver_native(&active.driver, native)
 }
 
-/// T3 thread that owns `thread`, a Claude session, Codex thread, or
-/// Antigravity conversation whose provider is unknown, as its current session
-/// or an earlier one
+/// The active provider thread's session, ignoring any pending next-turn
+/// provider switch so a running turn still resolves its own session
+fn current_session(active: &v2::ActiveThread) -> Option<ProviderThread> {
+    let native = active.native.as_deref()?;
+    ProviderThread::from_driver_native(&active.driver, native)
+}
+
+/// Active session UUID of T3 thread `t3_thread` in `userdata`, if T3 has one
+///
+/// Used when an agent runs under T3 without a provider-specific session env var
+/// (such as Cursor, which receives `T3CODE_THREAD_ID`). Returns `Err` when an
+/// existing T3 state database cannot be read, so callers never silently fall
+/// back to detached work
+pub(crate) fn active_session_for_thread(
+    userdata: &Path,
+    t3_thread: &str,
+) -> Result<Option<ThreadId>, String> {
+    if let Some(found) = shared_lookup(userdata, |snapshot| {
+        snapshot.active_session(t3_thread).map(ProviderThread::id)
+    }) {
+        return found;
+    }
+    let state = state_path(userdata);
+    if !state.is_file() {
+        return Ok(None);
+    }
+    Ok(v2::active_thread(&state, t3_thread)?
+        .as_ref()
+        .and_then(current_session)
+        .map(ProviderThread::id))
+}
+
+/// The calling agent's own session id from [`crate::domain::THREAD_ENV_VARS`],
+/// falling back to the active session of `T3CODE_THREAD_ID` in local T3 state
+pub(crate) fn session_thread_from_env() -> Result<Option<ThreadId>, crate::error::AppError> {
+    if let Some(thread) = crate::domain::session_thread()? {
+        return Ok(Some(thread));
+    }
+    let Some(t3_thread) = crate::thread_ref::Caller::t3_thread_from_env() else {
+        return Ok(None);
+    };
+    active_session_for_thread(&T3Env::from_env().userdata(), &t3_thread).map_err(|detail| {
+        crate::error::AppError::Internal {
+            message: format!("read T3 session for {t3_thread}: {detail}"),
+        }
+    })
+}
+
+/// T3 thread that owns `thread`, a Claude session, Codex thread, Antigravity
+/// conversation, or Cursor session whose provider is unknown, as its current
+/// session or an earlier one
 ///
 /// `None` when no T3 thread owns it or T3's state cannot be read
 pub(crate) fn owning_thread(env: &T3Env, thread: ThreadId) -> Option<String> {
@@ -426,13 +508,14 @@ pub(crate) fn owning_thread(env: &T3Env, thread: ThreadId) -> Option<String> {
         ProviderThread::Claude(thread),
         ProviderThread::Codex(thread),
         ProviderThread::Antigravity(thread),
+        ProviderThread::Cursor(thread),
     ]
     .into_iter()
     .find_map(|candidate| find_thread(&userdata, candidate).ok().flatten())
 }
 
 /// Context usage T3 records on a provider thread row, used for providers
-/// without local JSONL transcripts (such as Antigravity)
+/// without local JSONL transcripts (such as Antigravity and Cursor)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct T3ContextUsage {
     /// Used tokens reported on the provider thread
@@ -445,40 +528,52 @@ pub(crate) struct T3ContextUsage {
     pub(crate) compacted_at: Option<DateTime<Utc>>,
 }
 
-/// Every non-deleted Antigravity conversation UUID recorded in T3's state
+/// Every non-deleted session UUID of T3 driver `driver` recorded in T3's state
 ///
 /// Empty when T3 is not installed or its state cannot be read
-pub(crate) fn antigravity_session_ids(userdata: &Path) -> Vec<ThreadId> {
+fn driver_session_ids(userdata: &Path, driver: &str, label: &str) -> Vec<ThreadId> {
     if let Some(state) = T3State::installed(userdata) {
         return state.view(Freshness::Recent).snapshot().map_or_else(
             |detail| {
-                tracing::debug!(%detail, "T3 Antigravity sessions cannot be read");
+                tracing::debug!(%detail, "T3 {label} sessions cannot be read");
                 Vec::new()
             },
-            |snapshot| snapshot.antigravity_sessions(),
+            |snapshot| snapshot.driver_sessions(driver),
         );
     }
     let state = state_path(userdata);
     if !state.is_file() {
         return Vec::new();
     }
-    v2::antigravity_session_ids(&state).unwrap_or_else(|detail| {
-        tracing::debug!(%detail, "T3 Antigravity sessions cannot be read");
+    v2::driver_session_ids(&state, driver).unwrap_or_else(|detail| {
+        tracing::debug!(%detail, "T3 {label} sessions cannot be read");
         Vec::new()
     })
 }
 
-/// Working directory of the non-deleted T3 thread that owns Antigravity
-/// conversation `thread`, if any
+/// Every non-deleted Antigravity conversation UUID recorded in T3's state
 ///
-/// Falls back to `env.home` when T3 owns the conversation without an absolute
+/// Empty when T3 is not installed or its state cannot be read
+pub(crate) fn antigravity_session_ids(userdata: &Path) -> Vec<ThreadId> {
+    driver_session_ids(userdata, "antigravity", "Antigravity")
+}
+
+/// Every non-deleted Cursor session UUID recorded in T3's state
+///
+/// Empty when T3 is not installed or its state cannot be read
+pub(crate) fn cursor_session_ids(userdata: &Path) -> Vec<ThreadId> {
+    driver_session_ids(userdata, "cursor", "Cursor")
+}
+
+/// Working directory of the non-deleted T3 thread that owns `session`, if any
+///
+/// Falls back to `env.home` when T3 owns the session without an absolute
 /// project or worktree path
-pub(crate) fn antigravity_session_cwd(
+pub(crate) fn provider_session_cwd(
     env: &T3Env,
-    thread: ThreadId,
+    session: ProviderThread,
 ) -> Result<Option<PathBuf>, String> {
     let userdata = env.userdata();
-    let session = ProviderThread::Antigravity(thread);
     let workspace = match shared_lookup(&userdata, |snapshot| snapshot.session_workspace(session)) {
         Some(found) => found?,
         None => {
@@ -2182,5 +2277,44 @@ mod tests {
             "the ended notice must not be dispatched"
         );
         assert_eq!(fixture.revocations(), ["fake-session"]);
+    }
+
+    #[test]
+    fn active_session_for_thread_survives_pending_switch_and_surfaces_read_errors() {
+        const CURSOR_SESSION: &str = "163a796f-56f3-4bf3-bd3e-94953e4317c4";
+        let dir = tempfile::tempdir().unwrap();
+        let userdata = dir.path().join(".t3/userdata");
+        fs::create_dir_all(&userdata).unwrap();
+        let state_file = userdata.join("statev2.sqlite");
+
+        // no database yet means no session, not an error
+        assert_eq!(
+            super::active_session_for_thread(&userdata, T3_THREAD_ID).unwrap(),
+            None
+        );
+
+        let state = super::test_support::V2State::create(&state_file)
+            .thread(T3_THREAD_ID, "Cursor thread switching provider", false)
+            .native("cursor", &format!("agent-{CURSOR_SESSION}"), T3_THREAD_ID)
+            .select("claude", T3_THREAD_ID);
+        drop(state);
+
+        let expected: ThreadId = CURSOR_SESSION.parse().unwrap();
+        // direct SQLite path ignores the pending next-turn provider switch
+        assert_eq!(
+            super::active_session_for_thread(&userdata, T3_THREAD_ID).unwrap(),
+            Some(expected)
+        );
+        // installed T3State snapshot path matches direct SQLite
+        let installed = super::T3State::install(&userdata);
+        assert_eq!(
+            super::active_session_for_thread(&userdata, T3_THREAD_ID).unwrap(),
+            Some(expected)
+        );
+        drop(installed);
+
+        // unreadable database returns Err instead of silently returning Ok(None)
+        fs::write(&state_file, "not a database").unwrap();
+        assert!(super::active_session_for_thread(&userdata, T3_THREAD_ID).is_err());
     }
 }

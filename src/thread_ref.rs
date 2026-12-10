@@ -129,23 +129,31 @@ impl ThreadRef {
         })
     }
 
-    /// The full UUID a bare id is, if it is one
+    /// The full UUID a bare id is, if it is one (including Cursor's `agent-<uuid>`)
     #[must_use]
     pub fn uuid(&self) -> Option<Uuid> {
         match self {
-            Self::Id(id) => Uuid::parse_str(id).ok(),
+            Self::Id(id) => {
+                let raw = id
+                    .strip_prefix(crate::t3::CURSOR_NATIVE_PREFIX)
+                    .unwrap_or(id);
+                Uuid::parse_str(raw).ok()
+            }
             Self::T3 { .. } | Self::Chip { .. } => None,
         }
     }
 
     /// The UUID prefix a bare id may be: UUID-shaped text, bare or after
-    /// `mcp:`, that is not a whole UUID
+    /// `mcp:` or `agent-`, that is not a whole UUID
     #[must_use]
     pub fn uuid_prefix(&self) -> Option<&str> {
         let Self::Id(id) = self else {
             return None;
         };
-        let digits = id.strip_prefix("mcp:").unwrap_or(id);
+        let digits = id
+            .strip_prefix("mcp:")
+            .or_else(|| id.strip_prefix(crate::t3::CURSOR_NATIVE_PREFIX))
+            .unwrap_or(id);
         let shaped = digits.len() >= MIN_PREFIX_CHARS
             && digits.len() < 36
             && digits.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
@@ -224,12 +232,25 @@ impl Caller {
     ///
     /// # Errors
     ///
-    /// `usage` when a session variable is set but is not a UUID
+    /// `usage` when a session variable is set but is not a UUID, or `internal`
+    /// when `T3CODE_THREAD_ID` is set without a session variable and local T3
+    /// state cannot be read
     pub fn from_env() -> Result<Self, AppError> {
-        Ok(Self {
-            t3_thread: Self::t3_thread_from_env(),
-            session: crate::domain::session_thread()?,
-        })
+        let t3_thread = Self::t3_thread_from_env();
+        let session = match crate::domain::session_thread()? {
+            Some(session) => Some(session),
+            None => match t3_thread.as_deref() {
+                Some(thread) => crate::t3::active_session_for_thread(
+                    &crate::t3::T3Env::from_env().userdata(),
+                    thread,
+                )
+                .map_err(|detail| AppError::Internal {
+                    message: format!("read T3 session for {thread}: {detail}"),
+                })?,
+                None => None,
+            },
+        };
+        Ok(Self { t3_thread, session })
     }
 
     /// Only the caller's T3 thread, for a command that must not fail on a
@@ -333,6 +354,8 @@ pub enum Provider {
     Codex,
     /// Antigravity
     Antigravity,
+    /// Cursor
+    Cursor,
 }
 
 impl From<crate::t3::ProviderThread> for Provider {
@@ -341,6 +364,7 @@ impl From<crate::t3::ProviderThread> for Provider {
             crate::t3::ProviderThread::Claude(_) => Self::Claude,
             crate::t3::ProviderThread::Codex(_) => Self::Codex,
             crate::t3::ProviderThread::Antigravity(_) => Self::Antigravity,
+            crate::t3::ProviderThread::Cursor(_) => Self::Cursor,
         }
     }
 }
@@ -633,6 +657,14 @@ mod tests {
         let bare = ThreadRef::parse(" 6c8e923e-f25a-4727-9f05-83cedd5d3fd8 ").unwrap();
         assert!(bare.uuid().is_some());
         assert_eq!(bare.uuid_prefix(), None);
+
+        let cursor_agent = ThreadRef::parse("agent-6c8e923e-f25a-4727-9f05-83cedd5d3fd8").unwrap();
+        assert_eq!(cursor_agent.uuid(), bare.uuid());
+        assert_eq!(cursor_agent.uuid_prefix(), None);
+        assert_eq!(
+            ThreadRef::parse("agent-6c8e923e").unwrap().uuid_prefix(),
+            Some("agent-6c8e923e")
+        );
 
         assert_eq!(
             ThreadRef::parse("6c8e923e").unwrap().uuid_prefix(),

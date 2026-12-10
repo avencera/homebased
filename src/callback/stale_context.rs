@@ -145,13 +145,14 @@ impl ContextUse {
             ProviderThread::Claude(session) => Self::read_claude(home, session, missing),
             ProviderThread::Codex(thread) => CodexRollouts::scan(home).context(thread),
             ProviderThread::Antigravity(session) => Self::read_antigravity(home, session),
+            ProviderThread::Cursor(session) => Self::read_cursor(home, session),
         }
     }
 
     /// Read a thread whose provider is unknown, and name the provider
     ///
     /// The ids are UUIDs, so providers never share one; Claude is checked
-    /// first, then Codex, then T3-owned Antigravity
+    /// first, then Codex, then T3-owned Antigravity, then T3-owned Cursor
     pub(crate) fn find(
         home: &Path,
         thread: ThreadId,
@@ -163,8 +164,11 @@ impl ContextUse {
         if let Some(usage) = CodexRollouts::scan(home).context(thread) {
             return Some((ProviderThread::Codex(thread), usage));
         }
-        let usage = Self::read_antigravity(home, thread)?;
-        Some((ProviderThread::Antigravity(thread), usage))
+        if let Some(usage) = Self::read_antigravity(home, thread) {
+            return Some((ProviderThread::Antigravity(thread), usage));
+        }
+        let usage = Self::read_cursor(home, thread)?;
+        Some((ProviderThread::Cursor(thread), usage))
     }
 
     /// Read the session where T3 runs the next turn of the T3 thread that owns
@@ -183,6 +187,7 @@ impl ContextUse {
             ProviderThread::Claude(thread),
             ProviderThread::Codex(thread),
             ProviderThread::Antigravity(thread),
+            ProviderThread::Cursor(thread),
         ] {
             match next_session(env, candidate) {
                 NextSession::Unowned => {}
@@ -195,31 +200,45 @@ impl ContextUse {
         Self::find(&env.home, thread, missing)
     }
 
-    /// Read the Antigravity conversation `thread` from T3's state under `home`
-    pub(crate) fn read_antigravity(home: &Path, thread: ThreadId) -> Option<Self> {
-        let usage =
-            crate::t3::provider_context_usage(home, ProviderThread::Antigravity(thread), false)?;
+    fn read_t3_provider(
+        home: &Path,
+        thread: ProviderThread,
+        with_compaction: bool,
+    ) -> Option<Self> {
+        let usage = crate::t3::provider_context_usage(home, thread, with_compaction)?;
         Some(Self {
             tokens: usage.tokens,
             estimated: false,
             window: usage.window,
             last_active: usage.last_active,
-            compacted_at: None,
+            compacted_at: if with_compaction {
+                usage.compacted_at
+            } else {
+                None
+            },
         })
+    }
+
+    /// Read the Antigravity conversation `thread` from T3's state under `home`
+    pub(crate) fn read_antigravity(home: &Path, thread: ThreadId) -> Option<Self> {
+        Self::read_t3_provider(home, ProviderThread::Antigravity(thread), false)
     }
 
     /// [`Self::read_antigravity`], with the last completed compaction item
     /// recorded on the owning T3 thread
     pub(crate) fn read_antigravity_with_compaction(home: &Path, thread: ThreadId) -> Option<Self> {
-        let usage =
-            crate::t3::provider_context_usage(home, ProviderThread::Antigravity(thread), true)?;
-        Some(Self {
-            tokens: usage.tokens,
-            estimated: false,
-            window: usage.window,
-            last_active: usage.last_active,
-            compacted_at: usage.compacted_at,
-        })
+        Self::read_t3_provider(home, ProviderThread::Antigravity(thread), true)
+    }
+
+    /// Read the Cursor session `thread` from T3's state under `home`
+    pub(crate) fn read_cursor(home: &Path, thread: ThreadId) -> Option<Self> {
+        Self::read_t3_provider(home, ProviderThread::Cursor(thread), false)
+    }
+
+    /// [`Self::read_cursor`], with the last completed compaction item
+    /// recorded on the owning T3 thread
+    pub(crate) fn read_cursor_with_compaction(home: &Path, thread: ThreadId) -> Option<Self> {
+        Self::read_t3_provider(home, ProviderThread::Cursor(thread), true)
     }
 
     /// Whether the Claude session `thread` has a transcript under `home`, with

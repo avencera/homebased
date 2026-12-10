@@ -32,7 +32,7 @@ const T3_TITLE_SQL: &str = "
     JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
     WHERE t.deleted_at IS NULL
       AND CASE WHEN json_valid(p.payload_json)
-          THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?1
+          THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') IN (?1, 'agent-' || ?1)
           ELSE 0 END
     ORDER BY p.updated_at DESC
     LIMIT 1";

@@ -202,8 +202,8 @@ pub(super) async fn execution_machine(
 /// Resolve the callback directory and optional Codex executable for a remote submission
 ///
 /// Standalone Codex threads fail fast when the Codex executable is missing;
-/// Claude, Antigravity, and T3-owned threads proceed without it because their
-/// callbacks deliver through T3 or a session socket
+/// Claude, Antigravity, Cursor, and T3-owned threads proceed without it
+/// because their callbacks deliver through T3 or a session socket
 pub(super) fn callback_context(
     env: TaskEnv,
     callback_cwd: Option<std::path::PathBuf>,
@@ -922,24 +922,32 @@ mod tests {
         let userdata = home.join(".t3/userdata");
         std::fs::create_dir_all(&userdata).unwrap();
         let antigravity_thread = crate::domain::ThreadId(uuid::Uuid::now_v7());
+        let cursor_thread = crate::domain::ThreadId(uuid::Uuid::now_v7());
         crate::t3::test_support::V2State::create(&userdata.join("statev2.sqlite"))
             .thread("t3-ag-remote", "Antigravity thread", false)
             .native(
                 "antigravity",
                 &antigravity_thread.to_string(),
                 "t3-ag-remote",
+            )
+            .thread("t3-cursor-remote", "Cursor thread", false)
+            .native(
+                "cursor",
+                &format!("agent-{cursor_thread}"),
+                "t3-cursor-remote",
             );
         let env = TaskEnv {
             path: home.to_string_lossy().into_owned(),
             home: home.to_string_lossy().into_owned(),
         };
 
-        // Antigravity threads deliver through T3 and do not need a Codex binary
-        let context =
-            super::callback_context(env.clone(), Some(home.to_path_buf()), antigravity_thread)
-                .unwrap();
-        assert_eq!(context.codex.path(), None);
-        assert!(context.codex.unavailable_reason().is_some());
+        // Antigravity and Cursor threads deliver through T3 and do not need a Codex binary
+        for thread in [antigravity_thread, cursor_thread] {
+            let context =
+                super::callback_context(env.clone(), Some(home.to_path_buf()), thread).unwrap();
+            assert_eq!(context.codex.path(), None);
+            assert!(context.codex.unavailable_reason().is_some());
+        }
 
         // standalone Codex threads still fail fast when Codex cannot be resolved
         let standalone_codex = crate::domain::ThreadId(uuid::Uuid::now_v7());

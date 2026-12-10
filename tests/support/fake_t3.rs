@@ -493,6 +493,35 @@ pub fn set_antigravity_session(
     .unwrap();
 }
 
+/// Attach Cursor agent session `session` (stored as `agent-<session>`) to `thread`
+pub fn set_cursor_session(
+    db: &rusqlite::Connection,
+    thread: &str,
+    session: &str,
+    used_tokens: u64,
+    max_tokens: u64,
+) {
+    let native_id = format!("agent-{session}");
+    let id = format!("provider-thread:{native_id}");
+    let payload = json!({
+        "nativeThreadRef": { "driver": "cursor", "nativeId": native_id },
+        "contextUsage": { "usedTokens": used_tokens, "maxTokens": max_tokens }
+    });
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_provider_threads
+         (provider_thread_id, thread_id, provider, driver, provider_instance_id, updated_at, payload_json)
+         VALUES (?1, ?2, 'cursor', 'cursor', 'cursor', '2026-10-02T20:00:00Z', ?3)",
+        rusqlite::params![id, thread, payload.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE orchestration_v2_projection_threads
+         SET active_provider_thread_id = ?1, provider_instance_id = 'cursor' WHERE thread_id = ?2",
+        rusqlite::params![id, thread],
+    )
+    .unwrap();
+}
+
 /// Add the run `run` of `thread` after its others, or move it to `status`
 pub fn set_run(db: &rusqlite::Connection, thread: &str, run: &str, status: &str) {
     db.execute(

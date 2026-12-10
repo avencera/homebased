@@ -365,12 +365,12 @@ fn source(
         return Ok(MessageSourceSelector::Task { task });
     }
 
-    if let Some(thread) = crate::domain::session_thread()? {
+    if let Some(thread) = crate::t3::session_thread_from_env()? {
         return Ok(MessageSourceSelector::Thread { thread });
     }
 
     Err(AppError::Usage {
-        message: "set HOMEBASED_TASK_ID, CODEX_THREAD_ID, CODEX_SESSION_ID, CLAUDE_CODE_SESSION_ID, or ANTIGRAVITY_CONVERSATION_ID, or pass an explicit source flag".into(),
+        message: "set HOMEBASED_TASK_ID, CODEX_THREAD_ID, CODEX_SESSION_ID, CLAUDE_CODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, or T3CODE_THREAD_ID, or pass an explicit source flag".into(),
     })
 }
 

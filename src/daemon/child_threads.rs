@@ -127,7 +127,7 @@ async fn report(
         });
     }
     let report = draft.ok_or_else(|| AppError::Usage {
-        message: "this T3 thread has no Claude session, Codex thread, or Antigravity session to send the report from"
+        message: "this T3 thread has no Claude session, Codex thread, Antigravity session, or Cursor session to send the report from"
             .into(),
     })?;
     let (saved, created) = call(&state.store, |reply| StoreMsg::BeginReport {

@@ -259,13 +259,13 @@ fn resolve_thread_in(
     codex_sessions_dir: impl FnOnce() -> Result<PathBuf, AppError>,
     thread: ThreadId,
 ) -> Result<(ThreadId, PathBuf), AppError> {
-    // delivery also looks for Claude, then Antigravity, before Codex;
-    // a T3 state error must not block a standalone Codex thread, and Codex
-    // configuration is only checked if neither Claude nor Antigravity matched
+    // delivery also looks for Claude, then Antigravity, then Cursor, before
+    // Codex; a T3 state error must not block a standalone Codex thread, and
+    // Codex configuration is only checked if none of those matched
     if let Some(cwd) = claude_session_cwd_in(home, thread)? {
         return Ok((thread, cwd));
     }
-    let t3_error = match antigravity_session_cwd_in(home, thread) {
+    let t3_error = match t3_only_session_cwd_in(home, thread) {
         Ok(Some(cwd)) => return Ok((thread, cwd)),
         Ok(None) => None,
         Err(error) => Some(error),
@@ -298,18 +298,30 @@ fn claude_session_cwd_in(home: &Path, thread: ThreadId) -> Result<Option<PathBuf
     })
 }
 
-/// Working directory of the local T3-owned Antigravity conversation with this id, if any
-fn antigravity_session_cwd_in(home: &Path, thread: ThreadId) -> Result<Option<PathBuf>, AppError> {
+/// Working directory of the local T3-owned Antigravity or Cursor session with
+/// this id, if any
+fn t3_only_session_cwd_in(home: &Path, thread: ThreadId) -> Result<Option<PathBuf>, AppError> {
     let env = crate::t3::T3Env::new(
         home.to_path_buf(),
         std::env::var_os("PATH").unwrap_or_default(),
     );
-    crate::t3::antigravity_session_cwd(&env, thread).map_err(|error| {
-        tracing::warn!(%thread, "T3 Antigravity session metadata unavailable: {error}");
-        AppError::MessageUnavailable {
-            message: format!("cannot inspect local T3 Antigravity session metadata: {error}"),
+    for (session, label) in [
+        (
+            crate::t3::ProviderThread::Antigravity(thread),
+            "Antigravity",
+        ),
+        (crate::t3::ProviderThread::Cursor(thread), "Cursor"),
+    ] {
+        if let Some(cwd) = crate::t3::provider_session_cwd(&env, session).map_err(|error| {
+            tracing::warn!(%thread, "T3 {label} session metadata unavailable: {error}");
+            AppError::MessageUnavailable {
+                message: format!("cannot inspect local T3 {label} session metadata: {error}"),
+            }
+        })? {
+            return Ok(Some(cwd));
         }
-    })
+    }
+    Ok(None)
 }
 
 fn expand_receiver_cwd(cwd: &Path) -> Result<PathBuf, AppError> {
@@ -637,6 +649,30 @@ mod tests {
             super::resolve_thread_in(home, broken_codex_home, antigravity_thread).unwrap();
         assert_eq!(resolved, antigravity_thread);
         assert_eq!(cwd, PathBuf::from("/work/ag"));
+    }
+
+    #[test]
+    fn invalid_codex_home_does_not_block_cursor_message_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let userdata = home.join(".t3/userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        let cursor_thread = ThreadId(Uuid::now_v7());
+        let native_id = format!("agent-{cursor_thread}");
+        crate::t3::test_support::V2State::create(&userdata.join("statev2.sqlite"))
+            .project("Cursor project", "/work/warpspec")
+            .thread("t3-cursor-msg", "Cursor thread", false)
+            .native("cursor", &native_id, "t3-cursor-msg");
+
+        let broken_codex_home = || {
+            Err(crate::error::AppError::MessageUnavailable {
+                message: "CODEX_HOME is empty".into(),
+            })
+        };
+        let (resolved, cwd) =
+            super::resolve_thread_in(home, broken_codex_home, cursor_thread).unwrap();
+        assert_eq!(resolved, cursor_thread);
+        assert_eq!(cwd, PathBuf::from("/work/warpspec"));
     }
 
     #[test]

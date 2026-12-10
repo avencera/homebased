@@ -755,6 +755,204 @@ fn antigravity_session_submits_delivers_events_and_receives_messages_via_t3() {
 }
 
 #[test]
+fn cursor_session_submits_delivers_events_and_receives_messages_via_t3() {
+    const T3_THREAD: &str = "63968f2f-b735-4059-ab03-7326eee006b8";
+    const CURSOR_SESSION: &str = "163a796f-56f3-4bf3-bd3e-94953e4317c4";
+    let h = Harness::new();
+    let t3 = super::fake_t3::FakeT3::start(None);
+    let state = super::fake_t3::install_t3(&h.user_home, &t3.origin);
+    let db = super::fake_t3::open_state(&state);
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title)
+         VALUES (?1, 'project-app', 'Cursor Thread')",
+        [T3_THREAD],
+    )
+    .unwrap();
+    super::fake_t3::set_cursor_session(&db, T3_THREAD, CURSOR_SESSION, 226_856, 300_000);
+    drop(db);
+
+    // thread context reads provider, session, and token usage with only T3CODE_THREAD_ID set
+    let ctx_out = h
+        .cmd()
+        .env("T3CODE_THREAD_ID", T3_THREAD)
+        .args(["--json", "thread", "context"])
+        .output()
+        .unwrap();
+    assert!(
+        ctx_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ctx_out.stderr)
+    );
+    let ctx: Value = serde_json::from_slice(&ctx_out.stdout).unwrap();
+    assert_eq!(ctx["threads"][0]["provider"], "cursor");
+    assert_eq!(ctx["threads"][0]["session"], CURSOR_SESSION);
+    assert_eq!(ctx["threads"][0]["tokens"], 226_856);
+    assert_eq!(ctx["threads"][0]["context_window"], 300_000);
+    assert_eq!(ctx["threads"][0]["cache_warm"], Value::Null);
+
+    // lookup also works by Cursor's native `agent-<uuid>` form
+    let agent_out = h
+        .cmd()
+        .args([
+            "--json",
+            "thread",
+            "context",
+            &format!("agent-{CURSOR_SESSION}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        agent_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&agent_out.stderr)
+    );
+    let agent_ctx: Value = serde_json::from_slice(&agent_out.stdout).unwrap();
+    assert_eq!(agent_ctx["threads"][0]["t3_thread"], T3_THREAD);
+    assert_eq!(agent_ctx["threads"][0]["session"], CURSOR_SESSION);
+
+    // task run resolves `thread` from T3CODE_THREAD_ID and delivers the event through T3
+    let run_out = h
+        .cmd()
+        .env("T3CODE_THREAD_ID", T3_THREAD)
+        .args([
+            "--quiet",
+            "task",
+            "run",
+            "--name",
+            "cursor echo",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let task_id = String::from_utf8(run_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(h.show(&task_id)["thread"], CURSOR_SESSION);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let delivered = loop {
+        let messages = t3.dispatched("message.dispatch");
+        if let Some(found) = messages.into_iter().find(|payload| {
+            payload["threadId"] == T3_THREAD
+                && payload["text"].as_str().is_some_and(|text| {
+                    text.starts_with("HOMEBASED_EVENT ") && text.contains(&task_id)
+                })
+        }) {
+            break found;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for T3 Cursor callback"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        delivered["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"event\":\"TASK_SUCCEEDED\"")
+    );
+
+    // direct message to the T3 Cursor thread delivers through T3 without codex queue
+    let machine = ctx["threads"][0]["machine"].as_str().unwrap();
+    let send_out = h
+        .cmd()
+        .env("CODEX_THREAD_ID", THREAD)
+        .args([
+            "--json",
+            "message",
+            "send",
+            "--machine",
+            machine,
+            "--thread",
+            &format!("thread_{T3_THREAD}"),
+            "--message",
+            "hello cursor",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        send_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&send_out.stdout).unwrap();
+    assert_eq!(receipt["destination_thread"], CURSOR_SESSION);
+    let msg_delivered = t3
+        .dispatched("message.dispatch")
+        .into_iter()
+        .any(|payload| {
+            payload["threadId"] == T3_THREAD
+                && payload["text"].as_str().is_some_and(|text| {
+                    text.starts_with("HOMEBASED_MESSAGE ") && text.contains("hello cursor")
+                })
+        });
+    assert!(msg_delivered, "direct message was not dispatched to T3");
+    assert!(
+        h.queue_messages().is_empty(),
+        "fake-codex must not be invoked for Cursor"
+    );
+
+    // a Cursor thread can also send a direct message using only T3CODE_THREAD_ID as source
+    const PEER_T3: &str = "44d1e351-3524-4306-bc02-7efed9f59bba";
+    const PEER_SESSION: &str = "28b8c270-056c-470f-a343-dc1f12e453fe";
+    let db = super::fake_t3::open_state(&state);
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title)
+         VALUES (?1, 'project-app', 'Peer Antigravity Thread')",
+        [PEER_T3],
+    )
+    .unwrap();
+    super::fake_t3::set_antigravity_session(&db, PEER_T3, PEER_SESSION, 100_000, 1_048_576);
+    drop(db);
+    let reply_out = h
+        .cmd()
+        .env("T3CODE_THREAD_ID", T3_THREAD)
+        .args([
+            "--json",
+            "message",
+            "send",
+            "--machine",
+            machine,
+            "--thread",
+            &format!("thread_{PEER_T3}"),
+            "--message",
+            "reply from cursor",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reply_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply_out.stderr)
+    );
+    let reply_receipt: Value = serde_json::from_slice(&reply_out.stdout).unwrap();
+    assert_eq!(reply_receipt["destination_thread"], PEER_SESSION);
+    let reply_delivered = t3
+        .dispatched("message.dispatch")
+        .into_iter()
+        .any(|payload| {
+            payload["threadId"] == PEER_T3
+                && payload["text"].as_str().is_some_and(|text| {
+                    text.starts_with("HOMEBASED_MESSAGE ")
+                        && text.contains("reply from cursor")
+                        && text.contains(CURSOR_SESSION)
+                })
+        });
+    assert!(
+        reply_delivered,
+        "reply from Cursor thread was not dispatched with Cursor source session"
+    );
+}
+
+#[test]
 fn worker_under_a_task_without_a_thread_submits_without_one() {
     let h = Harness::new();
     let mut spec = h.gated_target("threadless-parent", 0);

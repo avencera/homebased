@@ -1,6 +1,6 @@
 # Send a direct message to a session or thread
 
-`homebased message send` sends one `HOMEBASED_MESSAGE` (max 16 KiB) to a Claude Code session, Codex thread, or T3-owned Antigravity conversation on any Fleet machine, or to a running Claude worker.
+`homebased message send` sends one `HOMEBASED_MESSAGE` (max 16 KiB) to a Claude Code session, Codex thread, T3-owned Antigravity conversation, or T3-owned Cursor session on any Fleet machine, or to a running Claude worker.
 
 ## Choose the destination
 
@@ -20,7 +20,7 @@ homebased --json message send --task <task-uuid> --message "..."
 homebased --json message send --worker <task-uuid> --message "..."
 ```
 
-- **`--machine <name|uuid>` + `--thread <ref>`**: accepts any reference from [threads.md](threads.md#thread-references) (Claude session id, Codex thread UUID, Antigravity conversation UUID, T3 chip text, `thread_<id>`, `t3-thread://` or `t3code://` link). Never use a Claude session display name (it changes on restart). A T3 thread with no session yet is a `usage` error; multiple matches fail with `thread_ref_ambiguous`. If lookup cannot run (e.g. older peer), a UUID is sent directly for the receiver to resolve.
+- **`--machine <name|uuid>` + `--thread <ref>`**: accepts any reference from [threads.md](threads.md#thread-references) (Claude session id, Codex thread UUID, Antigravity conversation UUID, Cursor session UUID or `agent-<uuid>`, T3 chip text, `thread_<id>`, `t3-thread://` or `t3code://` link). Never use a Claude session display name (it changes on restart). A T3 thread with no session yet is a `usage` error; multiple matches fail with `thread_ref_ambiguous`. If lookup cannot run (e.g. older peer), a UUID is sent directly for the receiver to resolve.
 - **`--machine` + `--cwd <abs-or-~/>`**: expands `~/` on the receiver and picks the most recently active **Codex** session with that exact `cwd` (never selects Claude sessions — use `--thread` or `--task`). No match returns `agent_thread_not_found`.
 - **`--task <uuid>`**: finds the task's origin thread across Fleet (`cluster_lookup_incomplete` if a peer cannot be checked). Targets the origin thread, not the worker; sending to yourself fails with `message_to_self`.
 
@@ -70,7 +70,7 @@ Default source: `HOMEBASED_TASK_ID`, else `CODEX_THREAD_ID`, `CODEX_SESSION_ID`,
 Receiver delivery path:
 1. T3-owned Claude session -> T3 turn (live Claude socket fallback).
 2. Unowned live Claude session -> Claude messaging socket (no live process -> `message_delivery_failed`).
-3. T3-owned Antigravity conversation -> T3 turn.
+3. T3-owned Antigravity conversation or Cursor session -> T3 turn.
 4. Codex thread -> T3 turn if T3-owned, else `codex queue`.
 
 ## T3 delivery and compaction

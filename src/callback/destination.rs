@@ -48,6 +48,8 @@ pub enum ThreadDestination {
     CodexThread,
     /// An Antigravity conversation owned by a T3 Code thread
     AntigravitySession,
+    /// A Cursor session owned by a T3 Code thread
+    CursorSession,
     /// No thread: the task was submitted without one, so its events reach no session
     Detached,
 }
@@ -59,6 +61,7 @@ impl ThreadDestination {
             Self::ClaudeSession => "Claude Code session",
             Self::CodexThread => "Codex thread",
             Self::AntigravitySession => "Antigravity session",
+            Self::CursorSession => "Cursor session",
             Self::Detached => "no thread",
         }
     }
@@ -143,7 +146,21 @@ impl SubmitOrigin {
                 .filter(|parent| parent.origin_here && !parent.thread.is_detached())
                 .map(|parent| parent.thread));
         }
-        session_thread()
+        if let Some(thread) = session_thread()? {
+            return Ok(Some(thread));
+        }
+        self.t3_thread_session(crate::thread_ref::Caller::t3_thread_from_env().as_deref())
+    }
+
+    fn t3_thread_session(&self, t3_thread: Option<&str>) -> Result<Option<ThreadId>, AppError> {
+        let Some(t3_thread) = t3_thread else {
+            return Ok(None);
+        };
+        crate::t3::active_session_for_thread(&self.t3_userdata, t3_thread).map_err(|detail| {
+            AppError::Internal {
+                message: format!("read T3 session for {t3_thread}: {detail}"),
+            }
+        })
     }
 
     /// Check that `thread` can receive events from this machine
@@ -193,7 +210,9 @@ impl SubmitOrigin {
         let destination = self.check(thread, allow_other_thread)?;
         if matches!(
             destination,
-            ThreadDestination::CodexThread | ThreadDestination::AntigravitySession
+            ThreadDestination::CodexThread
+                | ThreadDestination::AntigravitySession
+                | ThreadDestination::CursorSession
         ) {
             refuse_waitless_subagent(&self.t3_userdata, thread)?;
         }
@@ -207,7 +226,7 @@ impl SubmitOrigin {
     ) -> AppError {
         let suggestions = suggestions(thread, known);
         let mut message = format!(
-            "spec field thread {thread} names no Claude Code session, Codex thread, or Antigravity session on this machine, so its events could not be delivered"
+            "spec field thread {thread} names no Claude Code session, Codex thread, Antigravity session, or Cursor session on this machine, so its events could not be delivered"
         );
         if let Some(best) = suggestions.first() {
             message.push_str(&format!(
@@ -244,12 +263,15 @@ impl SubmitOrigin {
 
     /// Every thread id that a session store on this machine names
     ///
-    /// Claude wins over Antigravity, which wins over Codex, matching the order
-    /// in which callback delivery looks them up
+    /// Claude wins over Antigravity, which wins over Cursor, which wins over
+    /// Codex, matching the order in which callback delivery looks them up
     fn known_threads(&self) -> BTreeMap<Uuid, ThreadDestination> {
         let mut known = BTreeMap::new();
         for id in CodexRollouts::in_sessions(&self.codex_sessions).ids() {
             known.insert(id.0, ThreadDestination::CodexThread);
+        }
+        for id in crate::t3::cursor_session_ids(&self.t3_userdata) {
+            known.insert(id.0, ThreadDestination::CursorSession);
         }
         for id in crate::t3::antigravity_session_ids(&self.t3_userdata) {
             known.insert(id.0, ThreadDestination::AntigravitySession);
@@ -262,13 +284,14 @@ impl SubmitOrigin {
 }
 
 /// Refuse work that wakes `thread` after the turn that starts it, when
-/// `thread` is a Codex or Antigravity session that T3 runs as a subagent
+/// `thread` is a Codex, Antigravity, or Cursor session that T3 runs as a
+/// subagent
 ///
 /// T3 reports a subagent to its parent once a turn ends with no wait running,
-/// and neither provider can keep one running, so the wake would reach the
-/// subagent after its report. A Claude session is never refused. T3 state that
-/// cannot be read lets the work through, since a wrong refusal would block
-/// every Codex thread
+/// and none of those providers can keep one running, so the wake would reach
+/// the subagent after its report. A Claude session is never refused. T3 state
+/// that cannot be read lets the work through, since a wrong refusal would
+/// block every Codex thread
 ///
 /// # Errors
 ///
@@ -285,6 +308,10 @@ pub(crate) fn refuse_waitless_subagent(
         (
             ProviderThread::Antigravity(thread),
             ThreadDestination::AntigravitySession,
+        ),
+        (
+            ProviderThread::Cursor(thread),
+            ThreadDestination::CursorSession,
         ),
     ] {
         match crate::t3::runs_delegated_session(t3_userdata, session) {
@@ -697,9 +724,71 @@ mod tests {
     }
 
     #[test]
-    fn queued_work_is_refused_only_for_a_codex_or_antigravity_subagent() {
+    fn t3_owned_cursor_session_is_accepted_unless_deleted() {
+        const ACTIVE: &str = "163a796f-56f3-4bf3-bd3e-94953e4317c4";
+        const DELETED: &str = "88354e2a-32eb-404d-8ae7-2e809ae5a00e";
+        let (dir, origin) = origin(None);
+        let userdata = dir.path().join(".t3/userdata");
+        fs::create_dir_all(&userdata).unwrap();
+        let state = crate::t3::test_support::V2State::create(&userdata.join("statev2.sqlite"))
+            .thread("t3-cursor-active", "Active Cursor", false)
+            .native("cursor", &format!("agent-{ACTIVE}"), "t3-cursor-active")
+            .thread("t3-cursor-deleted", "Deleted Cursor", false)
+            .native("cursor", &format!("agent-{DELETED}"), "t3-cursor-deleted");
+        drop(state);
+        let db = rusqlite::Connection::open(userdata.join("statev2.sqlite")).unwrap();
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-12-10T00:00:00Z'
+             WHERE thread_id = 't3-cursor-deleted'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        assert_eq!(
+            origin.check(thread(ACTIVE), false).unwrap(),
+            ThreadDestination::CursorSession
+        );
+        assert_eq!(
+            origin.check(thread(DELETED), false).unwrap_err().code(),
+            "unknown_thread"
+        );
+    }
+
+    #[test]
+    fn t3_thread_default_propagates_read_errors_and_survives_pending_provider_switch() {
+        const SESSION: &str = "163a796f-56f3-4bf3-bd3e-94953e4317c4";
+        let (dir, origin) = origin(None);
+        let userdata = dir.path().join(".t3/userdata");
+        fs::create_dir_all(&userdata).unwrap();
+        let state = crate::t3::test_support::V2State::create(&userdata.join("statev2.sqlite"))
+            .thread("t3-cursor-switch", "Cursor switching to Claude", false)
+            .native("cursor", &format!("agent-{SESSION}"), "t3-cursor-switch")
+            .select("claude", "t3-cursor-switch");
+        drop(state);
+
+        // a pending provider switch still resolves the currently running Cursor session
+        assert_eq!(
+            origin.t3_thread_session(Some("t3-cursor-switch")).unwrap(),
+            Some(thread(SESSION))
+        );
+
+        // an unreadable T3 database must fail instead of silently submitting detached work
+        fs::write(userdata.join("statev2.sqlite"), "not a database").unwrap();
+        assert_eq!(
+            origin
+                .t3_thread_session(Some("t3-cursor-switch"))
+                .unwrap_err()
+                .code(),
+            "internal"
+        );
+    }
+
+    #[test]
+    fn queued_work_is_refused_only_for_a_codex_antigravity_or_cursor_subagent() {
         const TOP_CODEX: &str = "4a7e2c10-5b3d-4e8f-9a61-0c2d3e4f5a6b";
         const SUB_AGENT: &str = "5b8f3d21-6c4e-4f90-8b72-1d3e4f5a6b7c";
+        const SUB_CURSOR: &str = "7d0a5f43-8e60-4b12-9d94-3f5a6b7c8d9e";
         let parent = ParentTask {
             origin_here: true,
             task: TaskId(Uuid::now_v7()),
@@ -741,7 +830,10 @@ mod tests {
             .native("claudeAgent", CLAUDE, "t3-claude-sub")
             .thread("t3-ag-sub", "Read the docs", false)
             .payload("t3-ag-sub", &subagent)
-            .native("antigravity", SUB_AGENT, "t3-ag-sub");
+            .native("antigravity", SUB_AGENT, "t3-ag-sub")
+            .thread("t3-cursor-sub", "Inspect parity", false)
+            .payload("t3-cursor-sub", &subagent)
+            .native("cursor", &format!("agent-{SUB_CURSOR}"), "t3-cursor-sub");
         drop(state);
 
         let codex = origin.check_queued(thread(CODEX), false).unwrap_err();
@@ -759,6 +851,9 @@ mod tests {
                 .code(),
             "subagent_cannot_wait"
         );
+        let cursor = origin.check_queued(thread(SUB_CURSOR), false).unwrap_err();
+        assert_eq!(cursor.code(), "subagent_cannot_wait");
+        assert_eq!(cursor.input()["destination"], "cursor_session");
         // a service ends with the turn that uses it, so the plain check passes
         assert_eq!(
             origin.check(thread(CODEX), false).unwrap(),
