@@ -763,7 +763,6 @@ async fn coordinator(
             cloudlease_token_file: home.root().join("cloudlease-token"),
             machine_install: MachineInstall::release("0.0.0").map_err(text)?,
             reconcile_interval: RECONCILE,
-            private_relay_qad: None,
         }),
         fleet_link: Some(link),
         temporary: temporary::Member::new(false),

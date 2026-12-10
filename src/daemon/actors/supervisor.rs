@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort, SupervisionEvent};
 use tokio::sync::watch;
@@ -32,6 +33,9 @@ mod recovery;
 
 const STORE_NAME: &str = "homebased.store";
 const CALLBACK_NAME: &str = "homebased.callback";
+/// Longest a daemon stop waits for origin sends under way to save their
+/// results; the service manager kills the daemon 15 seconds into a stop
+const CALLBACK_STOP_LIMIT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 pub(crate) static SUPERVISOR_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -149,6 +153,7 @@ pub(crate) struct SupervisorArgs {
     ci: crate::queue::ci::CiConfig,
     commits: crate::queue::ci::CommitOrigin,
     memory: MemoryLimits,
+    door: ThreadDoor,
 }
 
 impl SupervisorArgs {
@@ -170,7 +175,15 @@ impl SupervisorArgs {
                 program: std::path::PathBuf::from("homebased"),
             },
             memory: MemoryLimits::new(&crate::config::MemoryConfig::default()),
+            door: ThreadDoor::Agents,
         }
+    }
+
+    /// Reach origin threads through `door` instead of their agents
+    #[cfg(test)]
+    pub(crate) fn with_door(mut self, door: ThreadDoor) -> Self {
+        self.door = door;
+        self
     }
 
     /// Set the memory bar and gauge from the daemon configuration
@@ -229,6 +242,7 @@ impl Actor for SupervisorActor {
             ci,
             commits,
             memory,
+            door,
         }: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         let (store, _store_handle) = StoreActor::spawn_linked(
@@ -261,7 +275,7 @@ impl Actor for SupervisorActor {
                 machine_name,
                 claude_sessions: std::env::home_dir().map(|home| home.join(".claude/sessions")),
                 waiters: waiters.clone(),
-                door: ThreadDoor::Agents,
+                door,
             },
             myself.get_cell(),
         )
@@ -372,6 +386,24 @@ impl Actor for SupervisorActor {
             SupervisorMsg::DispatchInbox { id } => {
                 state.callback.cast(CallbackMsg::DispatchInbox { id })?;
             }
+        }
+        Ok(())
+    }
+
+    async fn post_stop(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        // ractor kills the children once this returns, which would cut off an
+        // origin send under way before its result is saved; a graceful stop
+        // lets it settle while the store still runs
+        if let Err(error) = state
+            .callback
+            .stop_and_wait(None, Some(CALLBACK_STOP_LIMIT))
+            .await
+        {
+            tracing::warn!("callback actor stop: {error}");
         }
         Ok(())
     }

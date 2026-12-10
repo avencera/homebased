@@ -321,8 +321,9 @@ Only the origin machine sends `codex queue` to the original thread. It uses the
 environment and directory captured when the task was submitted. The executor
 runs the child and owns its process state, reports, and logs. A network outage
 does not stop the child. The executor keeps unacknowledged events and retries
-delivery. Callback delivery can repeat after a crash, so use the event identity
-to ignore duplicates.
+delivery. A daemon stop waits up to 10 seconds for a callback send under way to
+save its result. Callback delivery can still repeat after a crash or a send
+that outlasts that wait, so use the event identity to ignore duplicates.
 
 An event for a thread that is running a turn waits for that turn to end. Only
 the events that need action before then steer into the running turn: the

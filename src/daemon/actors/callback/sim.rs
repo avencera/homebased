@@ -7,9 +7,9 @@
 //! simulated thread stands where the agent's session would: it takes the
 //! event, refuses it, takes it without saying so, is away, cannot be woken,
 //! or the daemon is too busy to try. A seeded driver accepts events into the
-//! inbox, restarts the daemon, which stops the actors and kills every inbox
-//! worker wherever it was, and restarts the callback actor alone, as its
-//! supervisor does. Each knock on the thread checks:
+//! inbox, restarts the daemon, and restarts the callback actor alone by a
+//! graceful stop, which lets a knock under way settle, or a panic, which kills
+//! every inbox worker wherever it was. Each knock on the thread checks:
 //!
 //! - no other knock on the same thread is still in flight, so a worker left
 //!   over from a stopped actor never races its replacement
@@ -41,7 +41,10 @@ use uuid::Uuid;
 use super::{AttemptOutcome, CallbackActor, CallbackArgs, CallbackMsg, ThreadDoor};
 use crate::clock::Clock;
 use crate::daemon::actors::store::StoreArgs;
-use crate::daemon::actors::{CALL_TIMEOUT, StoreActor, StoreMsg, WaiterRegistry};
+use crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK;
+use crate::daemon::actors::{
+    CALL_TIMEOUT, StoreActor, StoreMsg, SupervisorActor, SupervisorArgs, WaiterRegistry,
+};
 use crate::domain::{ProcessStatus, TaskEnv, TaskId, ThreadId};
 use crate::error::AppError;
 use crate::events::{DeliveryOutcome, DeliveryState, EventPayload, TaskEvent};
@@ -480,7 +483,8 @@ impl Daemon {
         Ok(())
     }
 
-    /// Stop every actor, which kills the inbox workers wherever they are
+    /// Stop every actor, the callback actor first, as the daemon supervisor
+    /// does, so a knock under way settles while the store still runs
     async fn stop(self) {
         self.callback.stop(None);
         let _ = self.callback_handle.await;
@@ -494,7 +498,7 @@ impl Daemon {
 }
 
 /// How a callback-only restart ends the old actor: the two ways the daemon's
-/// callback actor ends, since the daemon never kills it
+/// callback actor ends, since the daemon kills it only past its stop limit
 #[derive(Debug, Clone, Copy)]
 enum Halt {
     /// A graceful stop, which runs `post_stop`
@@ -798,4 +802,96 @@ async fn simulate(seed: u64) -> Result<(), String> {
 #[test]
 fn origin_thread_delivery_simulation() {
     run_seeds(TEST, &seeds(0..32), simulate);
+}
+
+/// A thread whose send runs on a blocking thread, as an agent's does, and
+/// finishes only when the test lets it
+struct BlockingThread {
+    started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl SimulatedThread for BlockingThread {
+    fn knock(
+        &self,
+        _: ThreadId,
+        _: String,
+    ) -> Pin<Box<dyn Future<Output = Result<AttemptOutcome, AppError>> + Send + '_>> {
+        let started = self
+            .started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let release = self
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Box::pin(async move {
+            let Some(release) = release else {
+                return Err(AppError::Internal {
+                    message: "the event went out a second time".into(),
+                });
+            };
+            tokio::task::spawn_blocking(move || {
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
+                let _ = release.recv();
+            })
+            .await
+            .map_err(|error| AppError::Internal {
+                message: error.to_string(),
+            })?;
+            Ok(AttemptOutcome::Settle(DeliveryOutcome::Delivered))
+        })
+    }
+}
+
+/// A daemon that stops while a send to the origin thread is under way waits
+/// for the send and saves its result, so the next daemon does not send the
+/// event again
+#[tokio::test]
+async fn daemon_stop_saves_a_send_under_way() -> Result<(), String> {
+    let _guard = SUPERVISOR_TEST_LOCK.lock().await;
+    let dir = scratch_dir()?;
+    let home = Home::resolve(Some(dir.path().join("state"))).map_err(text)?;
+    home.ensure().map_err(text)?;
+    let machine = MachineId::from_uuid(Uuid::from_u128(0x0400_0000_0000_7000_8000_0000_0000_0001));
+    let route = route(0, machine, machine, dir.path())?;
+    {
+        let mut store = Store::open(&home.db_path()).map_err(text)?;
+        store.insert_origin_route(&route).map_err(text)?;
+        store
+            .accept_inbound_event(&next_event(&route, 1, true)?)
+            .map_err(text)?;
+    }
+    let (started_tx, started) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let thread = BlockingThread {
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(Some(release_rx)),
+    };
+    let args =
+        SupervisorArgs::new(home.clone(), None).with_door(ThreadDoor::Simulated(Arc::new(thread)));
+    let (supervisor, handle) = Actor::spawn(None, SupervisorActor, args)
+        .await
+        .map_err(text)?;
+    tokio::time::timeout(Duration::from_secs(30), started)
+        .await
+        .map_err(text)?
+        .map_err(text)?;
+    supervisor.stop(None);
+    // a stop that cut the send off would be done by now
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release.send(()).map_err(text)?;
+    handle.await.map_err(text)?;
+    let inbox = Store::open(&home.db_path())
+        .map_err(text)?
+        .inbound_events(route.task)
+        .map_err(text)?;
+    match inbox.first().map(|entry| &entry.delivery) {
+        Some(DeliveryState::Delivered { .. }) => Ok(()),
+        other => Err(format!("the sent event settled as {other:?}")),
+    }
 }

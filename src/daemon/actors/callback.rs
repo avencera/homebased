@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tokio::sync::watch;
-use tokio::task::AbortHandle;
+use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::callback::send_check::{SendCheck, SendFailure, SendGate};
@@ -447,9 +447,9 @@ impl Actor for CallbackActor {
         if let Some(watch) = state.registry_watch.take() {
             watch.abort();
         }
-        // ractor hands a stopped actor's state to its supervisor, which may
-        // drop it late, so a graceful stop aborts the workers now
-        state.active_inbox.abort_all();
+        // a send under way settles before the actor ends, or the next daemon
+        // would send the same event again
+        state.active_inbox.stop().await;
         Ok(())
     }
 
@@ -664,14 +664,24 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
     let claude_watch = state.claude_watch.clone();
     let door = state.door.clone();
     let myself = myself.clone();
+    let stop = state.active_inbox.stop_signal();
     let worker = tokio::spawn(async move {
         let mut guard = InboxWorkerGuard {
             id,
             myself: myself.clone(),
             completed: false,
         };
-        let dispatched =
-            dispatch_inbox_with_watch(store, home, id, myself, waiters, door, claude_watch).await;
+        let dispatched = dispatch_inbox_with_watch(InboxDrain {
+            store,
+            home,
+            id,
+            callback: myself,
+            waiters,
+            door,
+            claude_watch,
+            stop,
+        })
+        .await;
         guard.completed = match dispatched {
             Ok(completed) => completed,
             Err(error) => {
@@ -681,41 +691,91 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
         };
     });
     // the worker's finish is handled after this, so it is tracked first
-    state.active_inbox.insert(id, worker.abort_handle());
+    state.active_inbox.insert(id, worker);
 }
 
 /// The running inbox workers, at most one per task
 ///
 /// A worker must not deliver for an actor that no longer tracks it, or a new
-/// actor could start a second one for the same task. `post_stop` aborts them
-/// on a graceful stop; ractor skips it when the actor panics but drops the
-/// state at once, so dropping it aborts any left
-#[derive(Default)]
-struct InboxWorkers(HashMap<TaskId, AbortHandle>);
+/// actor could start a second one for the same task. A graceful stop asks
+/// each worker to stop before its next attempt and waits for it, so a send
+/// under way still saves its result. A panic or kill skips `post_stop` and
+/// drops the state at once, which aborts the workers wherever they are, as a
+/// crash would; an event whose send was cut off goes out again
+struct InboxWorkers {
+    running: HashMap<TaskId, JoinHandle<()>>,
+    stopping: watch::Sender<bool>,
+}
+
+impl Default for InboxWorkers {
+    fn default() -> Self {
+        Self {
+            running: HashMap::new(),
+            stopping: watch::Sender::new(false),
+        }
+    }
+}
 
 impl InboxWorkers {
     fn contains(&self, id: TaskId) -> bool {
-        self.0.contains_key(&id)
+        self.running.contains_key(&id)
     }
 
-    fn insert(&mut self, id: TaskId, worker: AbortHandle) {
-        self.0.insert(id, worker);
+    fn insert(&mut self, id: TaskId, worker: JoinHandle<()>) {
+        self.running.insert(id, worker);
     }
 
+    /// Forget a finished worker
     fn remove(&mut self, id: TaskId) {
-        self.0.remove(&id);
+        self.running.remove(&id);
     }
 
-    fn abort_all(&mut self) {
-        for (_, worker) in self.0.drain() {
-            worker.abort();
+    /// The signal a new worker stops on
+    fn stop_signal(&self) -> InboxStop {
+        InboxStop(self.stopping.subscribe())
+    }
+
+    /// Ask every worker to stop before its next attempt and wait until each has
+    async fn stop(&mut self) {
+        self.stopping.send_replace(true);
+        for (_, worker) in self.running.drain() {
+            // a worker that panicked has nothing left to settle
+            let _ = worker.await;
         }
     }
 }
 
 impl Drop for InboxWorkers {
     fn drop(&mut self) {
-        self.abort_all();
+        for worker in self.running.values() {
+            worker.abort();
+        }
+    }
+}
+
+/// Tells an inbox worker its actor is stopping
+///
+/// A worker checks it only where no attempt is under way: before reserving
+/// one and while it waits to retry
+struct InboxStop(watch::Receiver<bool>);
+
+impl InboxStop {
+    /// A signal that never fires, for a worker no actor owns
+    #[cfg(test)]
+    fn never() -> Self {
+        Self(watch::channel(false).1)
+    }
+
+    fn requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Wait until a stop is requested
+    async fn wait(&mut self) {
+        if self.0.wait_for(|stopping| *stopping).await.is_err() {
+            // the actor's state is gone, so it can never ask
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -780,10 +840,21 @@ pub(crate) async fn dispatch_inbox(
     callback: ActorRef<CallbackMsg>,
     waiters: WaiterRegistry,
 ) -> Result<bool, AppError> {
-    dispatch_inbox_with_watch(store, home, id, callback, waiters, ThreadDoor::Agents, None).await
+    dispatch_inbox_with_watch(InboxDrain {
+        store,
+        home,
+        id,
+        callback,
+        waiters,
+        door: ThreadDoor::Agents,
+        claude_watch: None,
+        stop: InboxStop::never(),
+    })
+    .await
 }
 
-async fn dispatch_inbox_with_watch(
+/// What one task's inbox worker drains the inbox with
+struct InboxDrain {
     store: ActorRef<StoreMsg>,
     home: Home,
     id: TaskId,
@@ -791,7 +862,20 @@ async fn dispatch_inbox_with_watch(
     waiters: WaiterRegistry,
     door: ThreadDoor,
     claude_watch: Option<ClaudeWatchControl>,
-) -> Result<bool, AppError> {
+    stop: InboxStop,
+}
+
+async fn dispatch_inbox_with_watch(drain: InboxDrain) -> Result<bool, AppError> {
+    let InboxDrain {
+        store,
+        home,
+        id,
+        callback,
+        waiters,
+        door,
+        claude_watch,
+        mut stop,
+    } = drain;
     loop {
         let Some(entry) = call(&store, |reply| StoreMsg::EarliestInbox { id, reply }).await? else {
             if let Some(watch) = &claude_watch {
@@ -863,6 +947,11 @@ async fn dispatch_inbox_with_watch(
                 .ok_or(AppError::Internal {
                     message: "pending inbox event has no callback payload".into(),
                 })?;
+            // once reserved, the attempt runs through settlement even if the
+            // actor stops, so a send that reached the thread is never left pending
+            if stop.requested() {
+                return Ok(false);
+            }
             let Some(reserved) = call(&store, |reply| StoreMsg::ReserveInboxAttempt {
                 id,
                 seq,
@@ -1012,7 +1101,10 @@ async fn dispatch_inbox_with_watch(
                 return Ok(false);
             }
             DeliveryState::PendingDelivery { .. } => {
-                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempts + 1))).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(200 * u64::from(attempts + 1))) => {}
+                    () = stop.wait() => return Ok(false),
+                }
             }
             // only a hold settles an event as held, and it never sends one
             DeliveryState::NotRequired | DeliveryState::Held { .. } => {}
