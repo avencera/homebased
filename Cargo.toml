@@ -25,6 +25,8 @@ hyper = { version = "1.11.1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["client-legacy", "http1", "service", "tokio"] }
 if-addrs = "0.15.0"
 iroh = { version = "1.5.0", default-features = false, features = ["tls-ring", "portmapper", "fast-apple-datapath"] }
+# names `RelayQuicConfig` and `QadHost`, which iroh does not re-export
+iroh-relay = { version = "1.5.0", default-features = false, features = ["tls-ring"] }
 jsonc-parser = { version = "0.33.2", features = ["serde"] }
 libc = "0.2.189"
 mdns-sd = "0.21.4"
@@ -69,6 +71,13 @@ predicates = "3.1.4"
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["test-util"] }
 tokio-websockets = { version = "0.13.3", default-features = false, features = ["server", "ring"] }
+
+# avencera/iroh#1 (on v1.5.0): a relay map entry can borrow another server's
+# QUIC address discovery, so the private relay stays home and machines still
+# learn their public address
+[patch.crates-io]
+iroh = { git = "https://github.com/avencera/iroh", rev = "37b57a22130cd91fdbce92db95c80d306179889d" }
+iroh-relay = { git = "https://github.com/avencera/iroh", rev = "37b57a22130cd91fdbce92db95c80d306179889d" }
 
 [lints.clippy]
 unwrap_used = "deny"

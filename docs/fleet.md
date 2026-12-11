@@ -88,8 +88,6 @@ relays = "n0"
 [fleet.iroh.private_relay]
 url = "https://relay.example.com/"
 token_file = "/home/me/.config/homebased/relay-token"   # absolute, mode 0600
-# qad = "off"   # default; or "n0", see below
-# pool_qad = "n0"   # pools coordinators only; default: qad
 ```
 
 The URL must be `https` (plain `http` only to a loopback relay, for tests),
@@ -99,60 +97,47 @@ lookup stays. iroh sends the token in the private relay's `Authorization:
 Bearer` header. Without the table the endpoint is exactly the plain `"n0"`
 one. A private relay needs `relays = "n0"`.
 
-`qad` picks which relays run QUIC address discovery (QAD), which decides the
-home relay. iroh probes every relay over HTTPS only in a full network report,
-every five minutes; the reports in between measure only relays that run QAD
-and keep the home relay among them. The private relay runs no QAD.
+#### Home relay and public address
 
-| `qad` | Home relay | Tradeoff |
-| --- | --- | --- |
-| `"off"` (default) | Stays on the relay that won the last full report, usually the private one | No relay tells the endpoint its public address and port, so NAT traversal relies on LAN and Tailscale addresses, port mapping, and the addresses peers observe on a connection |
-| `"n0"` | Moves to an n0 relay at the next report | n0's relays keep discovering the public address; the token only lets this machine reach peers homed on the private relay |
+Every machine uses the same relay map: the private relay, which borrows
+QUIC address discovery (QAD) from n0's North America east relay
+(`use1-1.relay.n0.iroh.link`), and n0's relays with QAD off, kept for
+dialing peers homed there. The borrowed QAD gives the endpoint its public
+address and port behind NAT, so it can go direct to peers behind NAT or a
+cloud firewall such as AWS, and its latency keeps the private relay the home
+relay: between iroh's full reports, every five minutes, only relays that run
+QAD are measured, and the private relay is the only one. Each report also
+sends the private relay one HTTPS `/ping`, and its QAD latency counts only
+when that answers, so a private relay that is down loses home to an n0 relay
+within about a minute and wins it back once it answers again. `/ping` is
+answered by the relay's front end, so a relay that answers it but cannot
+relay is caught by the 90-second guard below instead.
 
-#### Choosing `qad` per machine
+This needs the borrowed-QAD field from homebased's iroh fork
+(`avencera/iroh`, on iroh 1.5). Stock iroh runs QAD against only the first
+five relays in URL order, and the map has exactly five, n0's four and the
+private one.
 
-A machine behind NAT with `qad = "off"` never learns its public address, so
-it gives up direct paths to peers that are also behind NAT or a stateful
-firewall: neither end can offer the other an address that gets through, and
-the link stays on the relay. Direct paths on the LAN, and to peers with a
-public address on their own interface, still work. A relayed link through a
-private relay can still be much faster than n0's shared relays, so the choice
-is per machine:
+Measured with a Cloudflare Worker as the private relay and a machine at home
+behind NAT:
 
-- `qad = "off"` for machines that mostly talk to each other on the LAN or to
-  peers with public addresses, so the links that do fall back to a relay use
-  the private one.
-- `qad = "n0"` for a machine that must reach peers behind NAT or a cloud
-  firewall directly, such as a pools coordinator whose machines run on AWS,
-  with `pool_qad = "n0"` in its `[fleet.iroh.private_relay]` table for its
-  pool machines. Both ends need it: the override on the pool machines alone
-  does not help when the coordinator is the end behind NAT.
+| Check | Result |
+| --- | --- |
+| Home relay over 95 s: one full report, then three incremental reports | The private relay was home in every sample, and every report found the public address |
+| Home machine and an AWS EC2 spot instance (private address on its interface, 1:1 NAT, security group) | Direct to the instance's public address at the first sample, 3 s after its daemon started; both ends stayed homed on the private relay |
+| Two home machines, 3 runs | Direct at 1-6 s, over the LAN or Tailscale |
+| Relay unreachable, its packets dropped or refused | Home moved to n0 in 30-38 s and back within 21 s of the relay answering again; the relay was never dropped |
 
-`pool_qad` (`"off"` or `"n0"`, default the table's `qad`) sets the mode a
-pools coordinator gives its pool machines. It lives in the private relay's
-table, so a config without that table has no pool QAD to get wrong: pool
-machines then boot on n0's relays alone. Older releases read it as
-`[pools] private_relay_qad`; that key is now rejected with a message
-naming `pool_qad`, so move it when upgrading.
+With QAD off on both ends, as older releases allowed, the same EC2 link stayed
+relayed for the whole 150 s watched.
 
-Measured with iroh 1.5 against a Cloudflare Worker relay, a coordinator at
-home behind NAT, and n0's production relays (time from daemon start or from
-the connection appearing to the first direct path; "relayed" means it never
-went direct in the 150 s watched):
+Older releases chose QAD per machine with `qad` and `pool_qad` in
+this table, trading the home relay for the public address. Those keys are
+now read and ignored, so delete them when convenient.
 
-| Link | `qad` on each end | Result |
-| --- | --- | --- |
-| Two Linux machines on one LAN | stock iroh (no private relay), 3 runs | direct at 3.7-3.9 s |
-| Two Linux machines on one LAN | `"off"` / `"off"`, 3 runs | both homed on the private relay; direct at 1.6-5.1 s |
-| Two Linux machines on one LAN | `"n0"` / `"n0"`, 2 runs | homed on n0; direct at 1.8-6.1 s |
-| Home machine to a DigitalOcean droplet (public IP on its interface) | `"off"` / `"off"` | direct as soon as the connection appeared |
-| Home machine to an AWS EC2 spot instance (private IP, security group) | `"off"` / `"off"` | relayed through the private relay |
-| Home machine to an AWS EC2 spot instance | `"off"` / `"n0"` (pool override only) | relayed through the private relay |
-| Home machine to an AWS EC2 spot instance | `"n0"` / `"n0"` | direct as soon as the connection appeared |
-| Same instance, plain iroh endpoints | stock / stock, 10 dials | direct at 3.1 s |
-
-Relay-only throughput in the same setup, 10 MiB each way: 2.65-3.82 MiB/s
-through the private relay, 0.11 MiB/s through n0's relays.
+Relay-only throughput from a home machine through a Cloudflare Worker relay,
+10 MiB each way: 2.65-3.82 MiB/s through the private relay, 0.11 MiB/s
+through n0's relays.
 
 
 The daemon reads the token file when it starts: the file holds the token on
@@ -171,7 +156,8 @@ it. A pools coordinator passes its token to its pool's
 machines; see [temporary machines](temporary-machines.md#private-relay).
 
 If the private relay stays this endpoint's home relay with a failed connection
-for 30 seconds, because it refuses the token or is down, the endpoint drops it
+for 90 seconds, because it refuses the token or answers `/ping` but cannot
+relay, the endpoint drops it
 and uses n0's relays until the daemon restarts. `fleet machines` then shows
 `private_relay.dropped` with the time and the connection's last error, and
 the daemon logs a warning.

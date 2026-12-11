@@ -62,7 +62,7 @@ transports = ["http", "iroh"] # omitted: entry's configured transports, HTTP fir
 
 ### Private relay
 
-With `relays = "n0"`, `[fleet.iroh.private_relay]` adds one token-gated relay to n0's relays (n0 lookup and QAD stay; the private relay gets no QAD):
+With `relays = "n0"`, `[fleet.iroh.private_relay]` adds one token-gated relay to n0's relays (n0 lookup stays):
 
 ```toml
 [fleet.iroh.private_relay]
@@ -73,9 +73,8 @@ token_file = "/home/me/.config/homebased/relay-token"   # absolute path, mode 06
 - The token is read at daemon start; a missing/empty/malformed file stops the daemon (error names the path, never the token). It never appears in `config validate`, `fleet machines`, logs or errors.
 - The private relay usually becomes the home relay, so every machine that dials this one needs the same token; a dialer without it is refused by the relay. A pools coordinator passes it to its pool machines in boot data (`/etc/homebased/relay-token`, 0600).
 - `fleet machines` (daemon route `?link=full`; peers get the v1 fields only) → `local.iroh.private_relay` (URL; `dropped` once given up), `local.iroh.home_relays` (URL, `connected`, `error`), and per peer `connection.paths` (`via.relay` URL or `via.direct` address, `selected`, `rtt_ms`). Verify relay use with `home_relays[].url` and a `selected` relay path.
-- `qad = "off"` (default): no relay runs QAD, so the private relay stays home (public address only from LAN/Tailscale, port mapping, and peers' observations). `qad = "n0"`: n0's relays keep QAD and win home; the token just lets the machine dial peers homed on the private relay. `pool_qad` in the same table overrides the mode for pool machines; without the table, pool machines use n0 alone.
-- Pick `qad` per machine: behind NAT, `"off"` gives up direct paths to peers behind NAT or a cloud firewall (measured: home coordinator to AWS EC2 stays relayed with off/off and with off + pool `"n0"`; direct only with n0/n0). LAN and public-IP peers stay direct. Use `"off"` on machines that talk on the LAN, `"n0"` on a coordinator with AWS pools plus `pool_qad = "n0"`. Private relay-only throughput ~3 MiB/s vs n0 0.11 MiB/s. Details in `docs/fleet.md` (Choosing `qad` per machine).
-- If the private relay stays home with a failed connection for 30 s (stale token, relay down), the endpoint drops it and uses n0 until restart.
+- One relay map on every machine: the private relay borrows QUIC address discovery (QAD) from n0's `use1-1.relay.n0.iroh.link` (`fleet machines` → `local.iroh.private_relay.qad_host`), n0's relays keep QAD off. So the private relay stays home and the machine still learns its public address, going direct to AWS/NAT peers. Needs the `avencera/iroh` fork (patched in `Cargo.toml`). If the relay stops answering `/ping`, home moves to n0 within ~1 min and returns when it answers. Older `qad`/`pool_qad` keys are ignored; delete them. Private relay-only throughput ~3 MiB/s vs n0 0.11 MiB/s. Details in `docs/fleet.md` (Home relay and public address).
+- If the private relay stays home with a failed connection for 90 s (stale token, or `/ping` answers but relaying fails), the endpoint drops it and uses n0 until restart. A plainly down relay loses home through net reports first (~1 min) and returns on its own.
 - `url` must be https (http only to loopback) and not an n0 relay.
 - Rotate: add the new token to the relay, write it to every machine's token file, `homebased daemon restart` each, then remove the old token from the relay once every pool open at the coordinator's restart has ended (pool machines and retried creates keep the boot-time token). Let open pools end before first enabling a private relay on a coordinator. Remove the table and restart to go back to n0 only.
 

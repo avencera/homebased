@@ -230,9 +230,8 @@ impl BootPlan<'_> {
             .private()
             .map(|private| {
                 format!(
-                    "\n[fleet.iroh.private_relay]\nurl = \"{}\"\ntoken_file = \"{RELAY_TOKEN_FILE}\"\nqad = \"{}\"\n",
+                    "\n[fleet.iroh.private_relay]\nurl = \"{}\"\ntoken_file = \"{RELAY_TOKEN_FILE}\"\n",
                     private.url(),
-                    private.qad()
                 )
             })
             .unwrap_or_default();
@@ -415,15 +414,15 @@ mod tests {
 
     #[test]
     fn a_coordinators_private_relay_token_reaches_the_machine_only_in_an_owner_only_file() {
-        use crate::fleet::iroh::{PrivateRelaySource, RelayQad, RelayToken};
+        use crate::fleet::iroh::{PrivateRelaySource, RelayToken, n0_qad_host};
 
         let secret = "relay-s3cret-token";
         let url: iroh::RelayUrl = "https://relay.example.net".parse().unwrap();
-        // the coordinator homes on the private relay, its pool machines on n0
+        // the coordinator and its pool machines share one relay map
         let relays = LinkRelays::N0(Some(PrivateRelay::new(
             url.clone(),
             RelayToken::parse(secret).unwrap(),
-            RelayQad::N0,
+            n0_qad_host().unwrap(),
         )));
         let pool: PoolName = "afv".parse().unwrap();
         let slot = SlotId::new();
@@ -468,8 +467,6 @@ mod tests {
         let source = PrivateRelaySource {
             url: url.clone(),
             token_file: RELAY_TOKEN_FILE.into(),
-            qad: RelayQad::N0,
-            pool_qad: None,
         };
         assert_eq!(iroh.relays, LinkRelays::N0(Some(source)));
 
@@ -477,16 +474,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token_file = dir.path().join("relay-token");
         std::fs::write(&token_file, &payload.files[0].content).unwrap();
-        let loaded = PrivateRelaySource {
-            url,
-            token_file,
-            qad: RelayQad::N0,
-            pool_qad: None,
-        }
-        .load()
-        .unwrap();
+        let loaded = PrivateRelaySource { url, token_file }.load().unwrap();
         assert_eq!(loaded.token().expose(), secret);
-        assert_eq!(loaded.qad(), RelayQad::N0);
+        assert_eq!(loaded, *relays.private().unwrap());
 
         // debug output of the payload, as a store message or error shows
         // it, holds neither token

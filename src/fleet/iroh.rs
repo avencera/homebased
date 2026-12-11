@@ -16,7 +16,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
 use iroh::{EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayUrl, TransportAddr};
+pub use iroh_relay::QadHost;
+use iroh_relay::RelayQuicConfig;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -26,6 +29,17 @@ pub const FLEET_ALPN: &[u8] = b"homebased/fleet/1";
 /// Default UDP port of an endpoint on IPv4, fixed so the direct addresses a
 /// peer holds still hold after a restart
 pub const DEFAULT_PORT: u16 = 7679;
+
+/// Host whose QUIC address discovery a private relay borrows: n0's
+/// North America east relay, which answers QAD from any client
+const QAD_HOST: &str = iroh::defaults::prod::NA_EAST_RELAY_HOSTNAME;
+
+/// [`QAD_HOST`], parsed
+pub fn n0_qad_host() -> Result<QadHost, String> {
+    QAD_HOST
+        .parse()
+        .map_err(|error| format!("QAD host {QAD_HOST}: {error}"))
+}
 
 /// Relay servers both ends of the link use to find a path to each other
 ///
@@ -166,83 +180,33 @@ impl fmt::Debug for RelayToken {
     }
 }
 
-/// Which relays run QUIC address discovery (QAD) in a relay map that has a
-/// private relay, which decides whether the private relay stays the home relay
-///
-/// iroh probes every relay over HTTPS only in a full report, every five
-/// minutes, and in the reports between keeps the home relay among the relays
-/// that answered QAD. The private relay runs no QAD, so with n0's relays
-/// running it the home moves to n0 at the next report
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RelayQad {
-    /// No relay runs QAD, so the home relay that won the last full report,
-    /// usually the private one, stays. The endpoint learns its public address
-    /// only from its LAN and Tailscale addresses, port mapping, and what peers
-    /// report on a connection, not from a relay
-    #[default]
-    Off,
-    /// n0's relays run QAD and become the home relay; the token only lets the
-    /// endpoint reach peers homed on the private relay
-    N0,
-}
-
-impl fmt::Display for RelayQad {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Off => "off",
-            Self::N0 => "n0",
-        })
-    }
-}
-
 /// A relay that admits only bearers of its token, used beside n0's relays
+///
+/// It serves no QUIC address discovery (QAD) itself, so its map entry borrows
+/// another host's: the endpoint learns its public address from that host, and
+/// the latency it measures there keeps the private relay the home relay
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateRelay {
     url: RelayUrl,
     token: RelayToken,
-    qad: RelayQad,
-    pool_qad: RelayQad,
+    qad_host: QadHost,
 }
 
 impl PrivateRelay {
-    /// The relay at `url`, dialed with `token`, in a map whose QAD is `qad`,
-    /// which pool machines use too
+    /// The relay at `url`, dialed with `token`, borrowing `qad_host`'s QAD
     #[must_use]
-    pub fn new(url: RelayUrl, token: RelayToken, qad: RelayQad) -> Self {
+    pub fn new(url: RelayUrl, token: RelayToken, qad_host: QadHost) -> Self {
         Self {
             url,
             token,
-            qad,
-            pool_qad: qad,
+            qad_host,
         }
     }
 
-    /// The same relay, whose pool machines use QAD `pool_qad`
+    /// The host its QAD runs against, which is not secret
     #[must_use]
-    pub fn with_pool_qad(self, pool_qad: RelayQad) -> Self {
-        Self { pool_qad, ..self }
-    }
-
-    /// The same relay as this daemon's pool machines use it
-    #[must_use]
-    pub fn for_pools(&self) -> Self {
-        self.with_qad(self.pool_qad)
-    }
-
-    /// The same relay in a map whose QAD is `qad`
-    #[must_use]
-    pub fn with_qad(&self, qad: RelayQad) -> Self {
-        Self {
-            qad,
-            ..self.clone()
-        }
-    }
-
-    /// Which relays of its map run QAD
-    #[must_use]
-    pub fn qad(&self) -> RelayQad {
-        self.qad
+    pub fn qad_host(&self) -> &QadHost {
+        &self.qad_host
     }
 
     /// Its URL, which is not secret
@@ -257,28 +221,31 @@ impl PrivateRelay {
         &self.token
     }
 
-    /// Its relay map entry, without QUIC address discovery, which a private
-    /// relay need not serve; n0's relays still do it. iroh's `Debug` of the
-    /// entry shows the token, so it goes straight to the endpoint
+    /// Its relay map entry, which runs QAD against its QAD host. iroh's
+    /// `Debug` of the entry shows the token, so it goes straight to the
+    /// endpoint
     fn relay_config(&self) -> RelayConfig {
-        RelayConfig::new(self.url.clone(), None).with_auth_token(self.token.expose())
+        let quic = RelayQuicConfig::new(DEFAULT_RELAY_QUIC_PORT).with_host(self.qad_host.clone());
+        RelayConfig::new(self.url.clone(), Some(quic)).with_auth_token(self.token.expose())
     }
 
-    /// n0's production relays and this one, with QAD on n0's relays only
-    /// for [`RelayQad::N0`]: the relay map of an endpoint that keeps n0's
-    /// relays and lookup. iroh's `Debug` of the map shows the token, so it
-    /// goes straight to the endpoint
+    /// n0's production relays with QAD off, for dialing peers homed there,
+    /// and this one, the only entry that runs QAD: the relay map of an
+    /// endpoint that keeps n0's relays and lookup
+    ///
+    /// iroh's incremental reports measure only relays that run QAD and keep
+    /// the home among them, so this relay stays home while it answers its
+    /// `/ping`, and an n0 relay takes over when it stops. n0's entries keep
+    /// QAD off so that the QAD host's own entry does not tie with this one.
+    /// iroh's `Debug` of the map shows the token, so it goes straight to the
+    /// endpoint
     #[must_use]
     pub(crate) fn relay_map(&self) -> RelayMap {
-        let n0 = iroh::defaults::prod::default_relay_map();
-        let map = match self.qad {
-            RelayQad::N0 => n0,
-            RelayQad::Off => n0
-                .urls::<Vec<RelayUrl>>()
-                .into_iter()
-                .map(|url| RelayConfig::new(url, None))
-                .collect(),
-        };
+        let map: RelayMap = iroh::defaults::prod::default_relay_map()
+            .urls::<Vec<RelayUrl>>()
+            .into_iter()
+            .map(|url| RelayConfig::new(url, None))
+            .collect();
         map.insert(self.url.clone(), self.relay_config().into());
         map
     }
@@ -294,19 +261,36 @@ impl PrivateRelay {
 /// `[fleet.iroh.private_relay]`: a private relay and the file holding its
 /// token, which the daemon reads when it starts
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawPrivateRelaySource")]
 pub struct PrivateRelaySource {
     /// The relay's URL
     pub url: RelayUrl,
     /// Absolute path of an owner-only file holding the token
     pub token_file: PathBuf,
-    /// Which relays run QAD
-    #[serde(default)]
-    pub qad: RelayQad,
-    /// Which relays run QAD on this daemon's pool machines, `qad` when unset.
-    /// It lives here, not on `[pools]`, so removing the relay removes it
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pool_qad: Option<RelayQad>,
+}
+
+/// `[fleet.iroh.private_relay]` as written, which may still hold the `qad`
+/// and `pool_qad` keys of releases that chose QAD per machine
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPrivateRelaySource {
+    url: RelayUrl,
+    token_file: PathBuf,
+    // ignored rather than refused, so a machine updated before its config
+    // was edited still starts; every machine now uses the same relay map
+    #[serde(default, rename = "qad")]
+    _qad: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "pool_qad")]
+    _pool_qad: Option<serde::de::IgnoredAny>,
+}
+
+impl From<RawPrivateRelaySource> for PrivateRelaySource {
+    fn from(raw: RawPrivateRelaySource) -> Self {
+        Self {
+            url: raw.url,
+            token_file: raw.token_file,
+        }
+    }
 }
 
 impl PrivateRelaySource {
@@ -363,11 +347,7 @@ impl PrivateRelaySource {
                 "relay token file is readable by other users; chmod 600 it"
             );
         }
-        let relay = PrivateRelay::new(self.url.clone(), token, self.qad);
-        Ok(match self.pool_qad {
-            Some(pool_qad) => relay.with_pool_qad(pool_qad),
-            None => relay,
-        })
+        Ok(PrivateRelay::new(self.url.clone(), token, n0_qad_host()?))
     }
 }
 
@@ -505,27 +485,37 @@ mod tests {
     }
 
     #[test]
-    fn a_private_relay_joins_n0s_relays_without_qad_and_never_shows_its_token() {
+    fn a_private_relay_borrows_qad_beside_n0s_relays_and_never_shows_its_token() {
         let secret = "s3cret-relay-token";
         let url: RelayUrl = "https://relay.example.net".parse().unwrap();
         let private = PrivateRelay::new(
             url.clone(),
             RelayToken::parse(secret).unwrap(),
-            RelayQad::Off,
+            n0_qad_host().unwrap(),
         );
         let n0 = iroh::defaults::prod::default_relay_map();
-        for qad in [RelayQad::Off, RelayQad::N0] {
-            let map = private.with_qad(qad).relay_map();
-            assert_eq!(map.len(), n0.len() + 1, "{qad}");
-            let entry = map.get(&url).unwrap();
-            assert_eq!(entry.quic, None);
-            assert_eq!(entry.auth_token.as_deref(), Some(secret));
-            for n0_url in n0.urls::<Vec<RelayUrl>>() {
-                let entry = map.get(&n0_url).unwrap();
-                // n0's relays carry no token, and run QAD only in N0 mode
-                assert_eq!(entry.quic.is_some(), qad == RelayQad::N0, "{qad} {n0_url}");
-                assert_eq!(entry.auth_token, None, "{n0_url}");
-            }
+        let map = private.relay_map();
+        assert_eq!(map.len(), n0.len() + 1);
+        // stock iroh runs QAD only against the first 5 relays in URL order,
+        // so with more the private relay could sort out of reach
+        assert!(map.len() <= 5, "{} relays", map.len());
+
+        // the private relay is the only entry with QAD, and borrows n0 east's
+        let entry = map.get(&url).unwrap();
+        assert_eq!(entry.auth_token.as_deref(), Some(secret));
+        assert!(entry.borrows_qad());
+        let quic = entry.quic.as_ref().unwrap();
+        assert_eq!(quic.port, 7842);
+        assert_eq!(
+            entry.qad_host().unwrap().to_string(),
+            "use1-1.relay.n0.iroh.link."
+        );
+        let use1: RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse().unwrap();
+        assert!(n0.contains(&use1), "{use1} is no longer one of n0's relays");
+        for n0_url in n0.urls::<Vec<RelayUrl>>() {
+            let entry = map.get(&n0_url).unwrap();
+            assert_eq!(entry.quic, None, "{n0_url}");
+            assert_eq!(entry.auth_token, None, "{n0_url}");
         }
 
         let relays = LinkRelays::N0(Some(private.clone()));
@@ -579,8 +569,6 @@ mod tests {
         let source = PrivateRelaySource {
             url: "https://relay.example.net".parse().unwrap(),
             token_file: "/etc/homebased/relay-token".into(),
-            qad: RelayQad::Off,
-            pool_qad: None,
         };
         assert_eq!(
             LinkRelays::new(Relays::N0, Some(source.clone())).unwrap(),

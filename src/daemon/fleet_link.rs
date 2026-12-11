@@ -51,11 +51,15 @@ use crate::machine::MachineId;
 /// How long the private relay may stay this endpoint's home relay with a
 /// failed connection before the endpoint drops it for n0's relays. The
 /// relay answers latency probes without the token, so a token it no longer
-/// admits would otherwise keep the endpoint homed where it cannot connect
-const PRIVATE_RELAY_GRACE: Duration = Duration::from_secs(30);
+/// admits would otherwise keep the endpoint homed where it cannot connect.
+/// A relay that is down loses home through net reports within about a
+/// minute, two reports 20-26 s apart plus a probe timeout each, and comes
+/// back when it answers again; the grace outlasts that, so an outage moves
+/// home without dropping the relay until restart
+const PRIVATE_RELAY_GRACE: Duration = Duration::from_secs(90);
 
 /// Seconds instead of [`PRIVATE_RELAY_GRACE`], so integration tests see the
-/// fallback without waiting half a minute
+/// fallback without waiting a minute and a half
 const PRIVATE_RELAY_GRACE_ENV: &str = "HOMEBASED_TEST_PRIVATE_RELAY_GRACE_SECS";
 
 /// How long a daemon waits for an ungranted id's enrollment stream
@@ -300,8 +304,9 @@ impl LinkPathView {
 pub struct PrivateRelayView {
     /// Its URL
     pub url: RelayUrl,
-    /// Which relays run QUIC address discovery
-    pub qad: crate::fleet::iroh::RelayQad,
+    /// The host its QUIC address discovery runs against, the map's only
+    /// entry that runs it
+    pub qad_host: crate::fleet::iroh::QadHost,
     /// Set once the endpoint stopped using it, until the daemon restarts;
     /// absent while it is in the endpoint's relay map
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,14 +402,14 @@ impl FleetLink {
         let private_relay = relays
             .private()
             .map_or_else(|| "none".to_owned(), |private| private.url().to_string());
-        let qad = relays
+        let qad_host = relays
             .private()
-            .map_or_else(|| "n0".to_owned(), |private| private.qad().to_string());
+            .map_or_else(|| "n0".to_owned(), |private| private.qad_host().to_string());
         info!(
             endpoint = %endpoint.id(),
             relays = %relays.setting(),
             private_relay,
-            qad,
+            qad_host,
             "fleet link listening"
         );
         let link = Self(Arc::new(Shared {
@@ -430,8 +435,8 @@ impl FleetLink {
 
     /// Drop the private relay once it has stayed this endpoint's home relay
     /// with a failed connection for `grace`, so a token the relay no longer
-    /// admits, or a relay that is down, leaves the endpoint on n0's relays
-    /// rather than unreachable by relay. iroh picks the home relay by probe
+    /// admits, or a relay that answers its `/ping` but cannot relay, leaves
+    /// the endpoint on n0's relays rather than unreachable by relay. iroh picks the home relay by probe
     /// latency alone and keeps retrying a home relay that refuses it
     async fn guard_private_relay(self, grace: Duration) {
         use futures_util::StreamExt;
@@ -504,16 +509,14 @@ impl FleetLink {
     /// The relays, private relay and token included, that this endpoint's
     /// pool machines use, so they can reach it through its home relay
     pub fn member_relays(&self) -> LinkRelays<PrivateRelay> {
-        self.0
-            .relays
-            .map_private(|private| private.relay.for_pools())
+        self.0.relays.map_private(|private| private.relay.clone())
     }
 
     /// The private relay and whether the endpoint dropped it
     pub fn private_relay(&self) -> Option<PrivateRelayView> {
         self.0.relays.private().map(|private| PrivateRelayView {
             url: private.relay.url().clone(),
-            qad: private.relay.qad(),
+            qad_host: private.relay.qad_host().clone(),
             dropped: private.dropped.get().cloned(),
         })
     }

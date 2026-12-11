@@ -1392,6 +1392,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "iroh",
+ "iroh-relay",
  "jsonc-parser",
  "jsonschema",
  "libc",
@@ -1771,8 +1772,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 [[package]]
 name = "iroh"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40ac5d8330439176254581b6db4bc6f1d947d7cc741fda4e04b96d758addf1db"
+source = "git+https://github.com/avencera/iroh?rev=37b57a22130cd91fdbce92db95c80d306179889d#37b57a22130cd91fdbce92db95c80d306179889d"
 dependencies = [
  "backon",
  "blake3",
@@ -1821,8 +1821,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eff8f9146946feac461ef2e5fcf7b4b795eff44958ef6faa85cba3cecea62ab3"
+source = "git+https://github.com/avencera/iroh?rev=37b57a22130cd91fdbce92db95c80d306179889d#37b57a22130cd91fdbce92db95c80d306179889d"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1841,8 +1840,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf4ac424ab7e13357c7bff7b6320b865e6ffc2320d726b58d1c8162f52a1406"
+source = "git+https://github.com/avencera/iroh?rev=37b57a22130cd91fdbce92db95c80d306179889d#37b57a22130cd91fdbce92db95c80d306179889d"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1891,8 +1889,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aef6e9c979c78b0dadf6a2aac4ff629c4ffb91ec34586275673524248dc72f55"
+source = "git+https://github.com/avencera/iroh?rev=37b57a22130cd91fdbce92db95c80d306179889d#37b57a22130cd91fdbce92db95c80d306179889d"
 dependencies = [
  "blake3",
  "bytes",
@@ -3908,7 +3905,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
