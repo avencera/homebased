@@ -34,7 +34,7 @@ homebased --json task show <id>
 | `evidence`, `output_log` | Execution task dir and combined stdout/stderr path (`output_pruned_at` set if retention pruned them) |
 | `last_event` | Last callback event object (`null` while running with no interim event) |
 | `pid`, `timeout_secs`, `check_timeout` | Display pid (liveness is `runner.lock`), inactivity timeout, `pending`\|`sent` |
-| `mem_peak`, `priority`, `memory_wait` | Memory admission: `mem_peak` when submitted with one, `priority` on local tasks, `memory_wait` while held at the memory gate (`room`, `unreadable`, or `gpu_job`) |
+| `mem_peak`, `priority`, `memory_wait` | Memory admission: `mem_peak` when submitted with one, `priority` on local tasks, `memory_wait` while held at the memory gate (`room` or `unreadable`), or `gpu_job_wait` (`job`, `priority`) while held behind a GPU job |
 | `container` | Container tasks only: `name`, `image`, `container_id`, `started_at`, `exit_evidence` |
 | `created_at`, `updated_at` | Insert time and last update (finish time once terminal) |
 

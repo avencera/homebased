@@ -991,6 +991,10 @@ mod tests {
         assert!(insert(&held_route(machine), &none, GateHold::YieldsToGpuJob).is_err());
         // a peak waits for room on its own
         assert!(insert(&local(), &peak, GateHold::YieldsToGpuJob).is_err());
+        // only a held route waits at the gate
+        let mut accepted = local();
+        accepted.submission = SubmissionState::Accepted;
+        assert!(insert(&accepted, &none, GateHold::YieldsToGpuJob).is_err());
 
         let route = local();
         insert(&route, &none, GateHold::YieldsToGpuJob).unwrap();

@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Subcommand;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::busy_retry::BusyRetry;
@@ -21,7 +22,7 @@ use crate::envrc::EnvrcPolicy;
 use crate::error::AppError;
 use crate::machine::MachineId;
 use crate::machine_wait::MachineWait;
-use crate::memory::{MemPeak, TaskMemoryWait};
+use crate::memory::{MemPeak, TaskMemoryWait, TaskMemoryWaitWire};
 use crate::queue::Priority;
 use crate::spec::{self, GpuAccess};
 use crate::store::Store;
@@ -1105,7 +1106,8 @@ fn print_dependencies(value: &Value) {
 
 /// Why a held task waits for memory, for people
 fn memory_wait_line(task: &Value) -> Option<String> {
-    let wait: TaskMemoryWait = serde_json::from_value(task.get("memory_wait")?.clone()).ok()?;
+    let wire = TaskMemoryWaitWire::deserialize(task).ok()?;
+    let wait = Option::<TaskMemoryWait>::try_from(wire).ok()??;
     Some(wait.to_string())
 }
 

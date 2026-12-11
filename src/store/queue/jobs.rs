@@ -13,6 +13,7 @@ use super::{
 };
 use crate::domain::{ExitReason, TaskEnv};
 use crate::error::AppError;
+use crate::fleet::protocol::HOST_MEMORY_PROTOCOL;
 use crate::machine::MachineId;
 use crate::memory::Room;
 use crate::queue::gpu_idle::{GpuIdleNotice, GpuSummary};
@@ -680,8 +681,9 @@ impl Store {
 
     /// Append a final or preemption event with the GPU summaries stored now
     ///
-    /// The event omits them when the job's origin predates the field; they
-    /// stay stored on the attempts, where `resource job show` reads them
+    /// The event omits them when the job's origin predates the field, and
+    /// their `host_memory` when it predates that; they stay stored whole on
+    /// the attempts, where `resource job show` reads them
     pub(super) fn append_run_end_event(
         &self,
         job: JobId,
@@ -692,6 +694,13 @@ impl Store {
     ) -> Result<JobEvent, AppError> {
         if !gpu_summaries.is_empty() && !self.origin_reads_gpu_idle(job)? {
             gpu_summaries.clear();
+        }
+        // an older origin drops the field when it stores the event, so a
+        // retry after it upgrades would no longer match its stored copy
+        if !gpu_summaries.is_empty() && !self.origin_reads(job, HOST_MEMORY_PROTOCOL)? {
+            for summary in &mut gpu_summaries {
+                summary.host_memory = None;
+            }
         }
         let lease_idle = if self.origin_reads_lease_idle(job)? {
             let last = matches!(

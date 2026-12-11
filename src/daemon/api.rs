@@ -623,10 +623,16 @@ pub(super) async fn local_task_summaries(
 }
 
 /// Why a held task waits at the memory gate, from the last release pass
+///
+/// A cancelled or refused task waits for nothing, though the last pass may
+/// still name it until the next one runs
 pub(crate) async fn memory_wait(
     state: &AppState,
     summary: &TaskSummary,
 ) -> Result<Option<crate::memory::TaskMemoryWait>, AppError> {
+    if summary.status != crate::domain::TaskStatus::Held {
+        return Ok(None);
+    }
     let task = summary.id;
     call(&state.memory, |reply| MemoryMsg::TaskWait { task, reply }).await
 }

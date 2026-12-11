@@ -294,60 +294,117 @@ impl fmt::Display for MemoryWait {
 /// without one takes no room, so it waits only while a GPU job at its level or
 /// higher has a free GPU and waits for host memory: the task would spend
 /// memory that job needs, and nothing says how much
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskMemoryWait {
-    /// Its peak does not fit the room left under the bar
-    Room {
-        /// Its peak
-        peak: MemPeak,
-        /// Bytes left for it under the bar, after the work ahead of it
-        free: u64,
-        /// The bar in bytes
-        bar: u64,
-    },
-    /// The memory in use could not be read
-    Unreadable {
-        /// What failed
-        error: String,
-    },
+    /// It waits at the gate as a job with a peak does
+    Gate(MemoryWait),
     /// It has no peak and yields to a GPU job that waits for memory
-    GpuJob {
-        /// The highest-level GPU job that waits for memory
-        job: JobId,
-        /// That job's level, at or above the task's
-        priority: Priority,
-    },
+    GpuJob(GpuJobWait),
+}
+
+/// The GPU job a task without a peak yields to
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuJobWait {
+    /// The highest-level GPU job that waits for memory
+    pub job: JobId,
+    /// That job's level, at or above the task's
+    pub priority: Priority,
 }
 
 impl From<MemoryWait> for TaskMemoryWait {
     fn from(wait: MemoryWait) -> Self {
-        match wait {
-            MemoryWait::Room { peak, free, bar } => Self::Room { peak, free, bar },
-            MemoryWait::Unreadable { error } => Self::Unreadable { error },
-        }
+        Self::Gate(wait)
     }
 }
 
 impl fmt::Display for TaskMemoryWait {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Room { peak, free, bar } => MemoryWait::Room {
-                peak: *peak,
-                free: *free,
-                bar: *bar,
-            }
-            .fmt(f),
-            Self::Unreadable { error } => MemoryWait::Unreadable {
-                error: error.clone(),
-            }
-            .fmt(f),
-            Self::GpuJob { job, priority } => write!(
+            Self::Gate(wait) => wait.fmt(f),
+            Self::GpuJob(GpuJobWait { job, priority }) => write!(
                 f,
                 "waiting for GPU job {job} ({priority}), which waits for host memory; a task \
                  without mem_peak at or below its level starts once it does"
             ),
         }
+    }
+}
+
+/// [`TaskMemoryWait`] as task JSON carries it, flattened into the task
+///
+/// Peers on the previous release read `memory_wait` as a [`MemoryWait`], and
+/// one reason they do not know would make them refuse this machine's whole
+/// task list. So `memory_wait` keeps that shape, and a wait for a GPU job goes
+/// in `gpu_job_wait`, which those peers ignore
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct TaskMemoryWaitWire {
+    /// A wait at the gate, as before
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_wait: Option<MemoryWait>,
+    /// The GPU job a task without a peak yields to
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_job_wait: Option<GpuJobWait>,
+}
+
+impl From<Option<TaskMemoryWait>> for TaskMemoryWaitWire {
+    fn from(wait: Option<TaskMemoryWait>) -> Self {
+        match wait {
+            None => Self::default(),
+            Some(TaskMemoryWait::Gate(wait)) => Self {
+                memory_wait: Some(wait),
+                gpu_job_wait: None,
+            },
+            Some(TaskMemoryWait::GpuJob(wait)) => Self {
+                memory_wait: None,
+                gpu_job_wait: Some(wait),
+            },
+        }
+    }
+}
+
+impl TryFrom<TaskMemoryWaitWire> for Option<TaskMemoryWait> {
+    type Error = &'static str;
+
+    fn try_from(wire: TaskMemoryWaitWire) -> Result<Self, Self::Error> {
+        match (wire.memory_wait, wire.gpu_job_wait) {
+            (Some(_), Some(_)) => Err("a task waits on memory_wait or gpu_job_wait, not both"),
+            (Some(wait), None) => Ok(Some(TaskMemoryWait::Gate(wait))),
+            (None, Some(wait)) => Ok(Some(TaskMemoryWait::GpuJob(wait))),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+/// Serde adapter for an `Option<TaskMemoryWait>` field flattened into a task
+pub mod task_memory_wait_fields {
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{TaskMemoryWait, TaskMemoryWaitWire};
+
+    /// Write the wait as `memory_wait` or `gpu_job_wait`
+    ///
+    /// # Errors
+    ///
+    /// Whatever the serializer returns
+    pub fn serialize<S: Serializer>(
+        wait: &Option<TaskMemoryWait>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        TaskMemoryWaitWire::from(wait.clone()).serialize(serializer)
+    }
+
+    /// Read the wait from `memory_wait` or `gpu_job_wait`
+    ///
+    /// # Errors
+    ///
+    /// When both are present, or either is malformed
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<TaskMemoryWait>, D::Error> {
+        Option::<TaskMemoryWait>::try_from(TaskMemoryWaitWire::deserialize(deserializer)?)
+            .map_err(D::Error::custom)
     }
 }
 

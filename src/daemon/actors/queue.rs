@@ -26,7 +26,7 @@ use crate::home::Home;
 use crate::invocation::CommandLine;
 use crate::invocation::{resolve_docker_binary, resolve_executable};
 use crate::machine::MachineId;
-use crate::memory::{MemPeak, TaskMemoryWait};
+use crate::memory::MemPeak;
 use crate::message::schedule::ScheduleMessageRequest;
 use crate::message::{MessageId, MessageSendRequest, MessageSourceSelector, MessageTarget};
 use crate::queue::ci::{Admission, CiConfig};
@@ -379,10 +379,7 @@ async fn reconcile<P: RunProcesses>(
     };
     // CI runs are tasks too: one at or below a GPU job that waits for memory
     // waits with the undeclared tasks, decided in this same pass
-    let ci_yields_to = jobs.yields_to(Priority::Low).and_then(|wait| match wait {
-        TaskMemoryWait::GpuJob { priority, .. } => Some(priority),
-        _ => None,
-    });
+    let ci_yields_to = jobs.yields_to(Priority::Low).map(|wait| wait.priority);
     if let Some(alerts) = &args.stall {
         let now = args.clock.now();
         let idle = idle_gpus(&snapshot);

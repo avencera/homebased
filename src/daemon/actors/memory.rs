@@ -40,8 +40,8 @@ use crate::domain::TaskId;
 use crate::error::AppError;
 use crate::machine::MachineId;
 use crate::memory::{
-    Claim, ClaimOwner, Gauge, Gib, HostMemoryPeak, MemPeak, MemoryHold, MemoryReview, MemoryWait,
-    Residence, Room, TaskMemoryWait,
+    Claim, ClaimOwner, Gauge, Gib, GpuJobWait, HostMemoryPeak, MemPeak, MemoryHold, MemoryReview,
+    MemoryWait, Residence, Room, TaskMemoryWait,
 };
 use crate::queue::{JobId, Priority};
 
@@ -203,7 +203,7 @@ pub(crate) enum MemoryMsg {
     /// because a GPU job at that level or higher waits for memory
     Yields {
         priority: Priority,
-        reply: RpcReplyPort<Result<Option<TaskMemoryWait>, AppError>>,
+        reply: RpcReplyPort<Result<Option<GpuJobWait>, AppError>>,
     },
     /// Read running GPU queue runs' process trees and save each run's peak
     SampleRuns,
@@ -256,13 +256,13 @@ impl JobMemory {
     /// A job that waits on an unreadable gauge is left out: nothing with a
     /// peak starts then, and holding every other task too would stall the
     /// machine for a fault of the gauge
-    pub(crate) fn yields_to(&self, priority: Priority) -> Option<TaskMemoryWait> {
+    pub(crate) fn yields_to(&self, priority: Priority) -> Option<GpuJobWait> {
         self.waits
             .iter()
             .filter(|(_, wait)| matches!(wait.value, MemoryWait::Room { .. }))
             .filter(|(_, wait)| wait.priority >= priority)
             .max_by_key(|(_, wait)| wait.priority)
-            .map(|(job, wait)| TaskMemoryWait::GpuJob {
+            .map(|(job, wait)| GpuJobWait {
                 job: *job,
                 priority: wait.priority,
             })
@@ -624,7 +624,7 @@ impl MemoryState {
                 Demand::Undeclared => {
                     match self.jobs.yields_to(candidate.priority) {
                         Some(wait) => {
-                            waits.insert(candidate.task, wait);
+                            waits.insert(candidate.task, TaskMemoryWait::GpuJob(wait));
                         }
                         None if !candidate.backing_off => admitted.push(candidate.task),
                         None => {}
@@ -762,7 +762,7 @@ mod tests {
     use crate::daemon::actors::{StoreActor, call};
     use crate::domain::TaskId;
     use crate::machine::MachineId;
-    use crate::memory::{Gauge, MemPeak, MemoryHold, MemoryWait, Room, TaskMemoryWait};
+    use crate::memory::{Gauge, GpuJobWait, MemPeak, MemoryHold, MemoryWait, Room, TaskMemoryWait};
     use crate::queue::{JobId, Priority};
 
     const GIB: u64 = 1 << 30;
@@ -839,7 +839,7 @@ mod tests {
             .insert(medium_job, at(Priority::Medium, room_wait("30")));
 
         // the highest-level waiting job is the one a task names
-        let medium = Some(TaskMemoryWait::GpuJob {
+        let medium = Some(GpuJobWait {
             job: medium_job,
             priority: Priority::Medium,
         });
@@ -955,10 +955,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             wait,
-            Some(TaskMemoryWait::GpuJob {
+            Some(TaskMemoryWait::GpuJob(GpuJobWait {
                 job,
                 priority: Priority::Medium
-            })
+            }))
         );
         // a new undeclared task at the job's level is held at submit too
         let yields = call(&memory, |reply| MemoryMsg::Yields {
@@ -1052,7 +1052,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            matches!(wait, Some(TaskMemoryWait::Room { free, .. }) if free == 4 * GIB),
+            matches!(wait, Some(TaskMemoryWait::Gate(MemoryWait::Room { free, .. })) if free == 4 * GIB),
             "{wait:?}"
         );
         assert_eq!(job_room().await, known(4 * GIB));

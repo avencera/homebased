@@ -1059,7 +1059,7 @@ impl RawGpuStall {
         let machine = self
             .machine
             .map(|machine| {
-                AlertMachine::parse(machine.trim())
+                AlertMachine::parse(&machine)
                     .map_err(|error| format!("resource.gpu_stall.machine: {error}"))
             })
             .transpose()?;

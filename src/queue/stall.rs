@@ -35,12 +35,13 @@ pub enum AlertMachine {
 }
 
 impl AlertMachine {
-    /// Parse a machine UUID, or else a machine name
+    /// Parse a machine UUID, or else a machine name, ignoring surrounding space
     ///
     /// # Errors
     ///
     /// Returns why `raw` is no machine name, such as being blank
     pub fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
         if let Ok(id) = raw.parse::<MachineId>() {
             return Ok(Self::Id(id));
         }
@@ -304,10 +305,31 @@ mod tests {
     use chrono::{DateTime, TimeZone, Utc};
 
     use super::{
-        AlertThread, GpuStallConfig, IdleGpu, StallDue, StallWatch, StalledHead, alert_body,
+        AlertMachine, AlertThread, GpuStallConfig, IdleGpu, StallDue, StallWatch, StalledHead,
+        alert_body,
     };
     use crate::memory::{MemPeak, MemoryWait};
     use crate::queue::{JobId, Priority, ResourceId};
+
+    #[test]
+    fn alert_targets_ignore_surrounding_space_and_refuse_blanks() {
+        let id = "01a24852-decd-721b-931f-461ec6441c15";
+        assert_eq!(AlertMachine::parse(" forge "), AlertMachine::parse("forge"));
+        assert!(matches!(
+            AlertMachine::parse(" forge "),
+            Ok(AlertMachine::Name(_))
+        ));
+        assert_eq!(
+            AlertMachine::parse(&format!(" {id} ")).unwrap(),
+            AlertMachine::Id(id.parse().unwrap())
+        );
+        assert!(AlertMachine::parse("  ").is_err());
+        assert_eq!(
+            AlertThread::parse(" thread_root ").unwrap().as_str(),
+            "thread_root"
+        );
+        assert!(AlertThread::parse("  ").is_err());
+    }
 
     #[test]
     fn the_alert_names_the_gpu_the_head_job_and_why_it_waits() {

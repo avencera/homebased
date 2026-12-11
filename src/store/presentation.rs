@@ -57,7 +57,9 @@ pub struct TaskPresentation {
     pub attention_delivered: bool,
     /// Chain of an agent run that parked or continues parked work
     pub chain: Option<ChainView>,
-    /// The peak it was submitted with, when it declared one
+    /// How it meets this machine's memory gate: its level, and the peak it
+    /// was submitted with when it declared one; `None` for a task that never
+    /// meets the gate, such as one that runs on another machine
     pub memory: Option<TaskMemory>,
 }
 

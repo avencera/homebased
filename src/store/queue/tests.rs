@@ -2841,3 +2841,43 @@ fn a_running_gpu_run_is_sampled_and_keeps_the_highest_host_memory_seen() {
         Some(HostMemoryPeak::new(5 * GIB, None))
     );
 }
+
+#[test]
+fn a_final_event_carries_host_memory_only_to_an_origin_that_keeps_it() {
+    use crate::fleet::protocol::{ClusterProtocolVersion, HOST_MEMORY_PROTOCOL};
+
+    const GIB: u64 = 1 << 30;
+    let f = Fixture::new();
+    // a remote origin on the previous protocol, then one on the current
+    for (protocol, kept, gpu) in [
+        (
+            ClusterProtocolVersion(HOST_MEMORY_PROTOCOL.0 - 1),
+            false,
+            "gpu0",
+        ),
+        (HOST_MEMORY_PROTOCOL, true, "gpu1"),
+    ] {
+        let job = JobId::new();
+        let mut submitted = new_job(job, f.machine, spec(Priority::Low, 1));
+        submitted.origin = MachineId::new();
+        submitted.origin_protocol = protocol;
+        f.store.submit_job(&submitted).unwrap();
+        let run = f.start(job, gpu, Utc::now());
+        f.store.record_host_peak(run.task, 3 * GIB).unwrap();
+        f.exit(&run, ExitReason::Exit { code: 0 });
+
+        let events = f.store.job_events(job).unwrap();
+        let ended = events.last().unwrap();
+        assert_eq!(ended.event, JobEventKind::JobSucceeded);
+        assert_eq!(ended.gpu_summaries.len(), 1, "{protocol}");
+        let sent = ended.gpu_summaries[0].host_memory;
+        assert_eq!(sent.is_some(), kept, "{protocol}: {sent:?}");
+        // the attempt keeps it either way, for `resource job show`
+        let stored = f.store.gpu_summary(run.task).unwrap().unwrap();
+        assert_eq!(
+            stored.host_memory,
+            Some(HostMemoryPeak::new(3 * GIB, None)),
+            "{protocol}"
+        );
+    }
+}

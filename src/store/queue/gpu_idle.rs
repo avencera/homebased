@@ -239,13 +239,24 @@ impl Store {
     /// `gpu_summaries` when it stores an event, so a retry after it upgrades
     /// would no longer match its stored copy. Such an origin gets neither
     pub(super) fn origin_reads_gpu_idle(&self, job: JobId) -> Result<bool, AppError> {
+        self.origin_reads(job, GPU_IDLE_PROTOCOL)
+    }
+
+    /// Whether `job`'s origin reads what cluster protocol `version` added: a
+    /// job submitted on this machine always does, another origin once it
+    /// submitted at that version or later
+    pub(super) fn origin_reads(
+        &self,
+        job: JobId,
+        version: ClusterProtocolVersion,
+    ) -> Result<bool, AppError> {
         let (machine, origin, protocol): (String, String, Option<u32>) = self.conn.query_row(
             "SELECT machine, origin_machine, origin_protocol FROM resource_jobs WHERE id = ?1",
             [job.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         Ok(machine == origin
-            || protocol.is_some_and(|version| ClusterProtocolVersion(version) >= GPU_IDLE_PROTOCOL))
+            || protocol.is_some_and(|submitted| ClusterProtocolVersion(submitted) >= version))
     }
 
     /// Whether a stored `JOB_GPU_IDLE` still describes the attempt's episode

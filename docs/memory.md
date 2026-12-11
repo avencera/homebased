@@ -74,8 +74,9 @@ waits:
   runs.
 - A task without `mem_peak` at the job's level or lower waits, since nothing
   says how much it will take. `task show` prints `waiting for GPU job <job>
-  (medium), which waits for host memory`, and `--json` gives `memory_wait`
-  with `reason` `gpu_job`, `job`, and `priority`. It starts once the job
+  (medium), which waits for host memory`, and `--json` gives `gpu_job_wait`
+  with the `job` and its `priority`, leaving `memory_wait` out, so machines on
+  the previous release still read the task list. It starts once the job
   starts, is cancelled, or no longer waits for memory.
 - CI jobs at the job's level or lower wait in the queue the same way.
 - A `high` task, or a `high` CI job, goes ahead of a `medium` job. Submit
@@ -170,8 +171,9 @@ after it starts.
 
 `task list`, `task show`, and `resource jobs` print why an item waits, such as
 `waiting for memory: peak 17.0G, 9.2G free under the 40.0G bar`; `--json`
-gives it as `memory_wait` on a task, with a `reason` of `room`,
-`unreadable`, or `gpu_job`, and under `memory_waits` by job id. When
+gives it as `memory_wait` on a task, with a `reason` of `room` or
+`unreadable` (or as `gpu_job_wait` for a task behind a GPU job), and under
+`memory_waits` by job id. When
 memory in use cannot be read, items with a peak wait and say why. Submit
 refuses a peak over the bar, a `mem_peak` on a machine whose daemon runs
 outside a cgroup v2 memory controller, and `mem_peak` together with

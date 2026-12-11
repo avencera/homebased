@@ -108,8 +108,10 @@ pub struct TaskSummary {
     /// Level a task is admitted at by the memory gate, before submit order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<crate::queue::Priority>,
-    /// Why a held task is not started yet, once nothing else holds it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Why a held task is not started yet, once nothing else holds it: as
+    /// `memory_wait` for a wait at the gate, or `gpu_job_wait` for a task
+    /// without a peak behind a GPU job; see [`crate::memory::TaskMemoryWaitWire`]
+    #[serde(flatten, with = "crate::memory::task_memory_wait_fields")]
     pub memory_wait: Option<TaskMemoryWait>,
 }
 

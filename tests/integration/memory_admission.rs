@@ -169,12 +169,13 @@ fn memory_admission_serves_in_order_and_holds_room_for_started_and_waiting_work(
     // needs by an amount nothing bounds, so it waits too, naming the job
     let plain = h.submit(&Harness::task_spec(&["true"]));
     eventually("the plain task never reported whom it yields to", || {
-        task(&h, &plain)["memory_wait"]["reason"] == "gpu_job"
+        task(&h, &plain)["gpu_job_wait"]["job"] == big.to_string()
     });
     let listed = task(&h, &plain);
     assert_eq!(listed["status"], "held", "{listed}");
-    assert_eq!(listed["memory_wait"]["job"], big.to_string(), "{listed}");
-    assert_eq!(listed["memory_wait"]["priority"], "medium", "{listed}");
+    assert_eq!(listed["gpu_job_wait"]["priority"], "medium", "{listed}");
+    // `memory_wait` keeps the shape peers on the previous release read
+    assert_eq!(listed["memory_wait"], Value::Null, "{listed}");
     // a higher level goes ahead of the job, with or without a peak
     let mut urgent = Harness::task_spec(&["true"]);
     urgent["priority"] = json!("high");
@@ -189,7 +190,7 @@ fn memory_admission_serves_in_order_and_holds_room_for_started_and_waiting_work(
     raised["priority"] = json!("low");
     let raised = h.submit(&raised);
     eventually("the low task never reported whom it yields to", || {
-        task(&h, &raised)["memory_wait"]["reason"] == "gpu_job"
+        task(&h, &raised)["gpu_job_wait"]["job"] == big.to_string()
     });
     cli(&h, &["task", "priority", &raised, "high"]);
     h.wait_status(&raised, "succeeded");

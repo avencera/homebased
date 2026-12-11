@@ -64,8 +64,9 @@ pub(super) enum StartupRecoveryAction {
 
 /// Decide how startup recovery owns one non-terminal row
 ///
-/// `released` marks a local task submitted with dependencies. Its origin, not
-/// a caller, retries its launch, so a queued row is launched rather than
+/// `released` marks a local task its origin released from a hold: on its
+/// dependencies, its peak, or a GPU job it yielded to. Its origin, not a
+/// caller, retries its launch, so a queued row is launched rather than
 /// observed into `lost`
 pub(super) fn startup_recovery_action(
     row: &TaskRow,

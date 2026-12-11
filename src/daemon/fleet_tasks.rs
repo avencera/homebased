@@ -307,4 +307,82 @@ mod tests {
 
         assert_eq!(serde_json::to_value(&list).unwrap(), body);
     }
+
+    /// A task's memory wait as a peer on the previous release reads it: that
+    /// release ignores fields it does not know, but `memory_wait` must parse
+    #[derive(serde::Deserialize)]
+    struct PreviousSummary {
+        #[serde(default)]
+        memory_wait: Option<PreviousMemoryWait>,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+    enum PreviousMemoryWait {
+        Room { peak: f64, free: u64, bar: u64 },
+        Unreadable { error: String },
+    }
+
+    #[test]
+    fn a_peer_on_the_previous_release_reads_a_task_list_with_any_memory_wait() {
+        use crate::memory::{GpuJobWait, MemPeak, MemoryWait, TaskMemoryWait};
+        use crate::queue::{JobId, Priority};
+
+        const GIB: u64 = 1 << 30;
+        let id = "01a0d100-0000-7000-8000-000000000004";
+        let at = "2026-12-10T20:00:00Z";
+        let job = JobId::new();
+        let waits = [
+            None,
+            Some(TaskMemoryWait::Gate(MemoryWait::Room {
+                peak: MemPeak::parse("12").unwrap(),
+                free: 3 * GIB,
+                bar: 40 * GIB,
+            })),
+            Some(TaskMemoryWait::Gate(MemoryWait::Unreadable {
+                error: "gone".into(),
+            })),
+            Some(TaskMemoryWait::GpuJob(GpuJobWait {
+                job,
+                priority: Priority::Medium,
+            })),
+        ];
+        for wait in waits {
+            let mut task = summary(id, at, "held", None);
+            task.memory_wait = wait.clone();
+            let body = serde_json::to_value(ClusterTaskList {
+                api_version: API_VERSION,
+                machine: machine(MAIN),
+                tasks: vec![task],
+            })
+            .unwrap();
+
+            // this release reads back the same wait
+            let read: ClusterTaskList = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(read.tasks[0].memory_wait, wait);
+            // the previous one reads a wait at the gate and skips a GPU job's
+            let previous: PreviousSummary =
+                serde_json::from_value(body["tasks"][0].clone()).unwrap();
+            let expected = match wait {
+                Some(TaskMemoryWait::Gate(MemoryWait::Room { free, bar, .. })) => {
+                    Some(PreviousMemoryWait::Room {
+                        peak: 12.0,
+                        free,
+                        bar,
+                    })
+                }
+                Some(TaskMemoryWait::Gate(MemoryWait::Unreadable { error })) => {
+                    Some(PreviousMemoryWait::Unreadable { error })
+                }
+                Some(TaskMemoryWait::GpuJob(_)) | None => None,
+            };
+            assert_eq!(previous.memory_wait, expected, "{body}");
+        }
+
+        // a task names one wait, never both
+        let mut both = serde_json::to_value(summary(id, at, "held", None)).unwrap();
+        both["memory_wait"] = json!({ "reason": "unreadable", "error": "gone" });
+        both["gpu_job_wait"] = json!({ "job": job, "priority": "medium" });
+        assert!(serde_json::from_value::<TaskSummary>(both).is_err());
+    }
 }
