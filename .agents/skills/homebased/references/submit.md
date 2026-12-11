@@ -111,7 +111,7 @@ Top-level fields (run `homebased task schema` for full JSON Schema; unknown/cros
 | `wait_for_machine` | no | `true` holds a remote task here until `machine` accepts it (requires `machine`) |
 | `coalesce` | no | With `wait_for_machine`: 1–64 chars `[A-Za-z0-9._:-]`; cancels older waiting tasks with the same key and machine |
 | `mem_peak` | no | Peak host memory in GiB (`> 0`, `<= 1024`), local Linux only, not with `machine` |
-| `priority` | no | `high`, `medium` (default), or `low` among tasks waiting for memory (requires `mem_peak`) |
+| `priority` | no | `high`, `medium` (default), or `low` at this machine's memory gate; not with `machine` |
 | `gpu` | no | `"hidden"` (default, sets `CUDA_VISIBLE_DEVICES=""`) or `"visible"` (unset) for `task`/`agent` |
 | `workload` | yes | Tagged by `type`: `agent`, `task`, or `container` |
 
@@ -184,13 +184,14 @@ Add `coalesce` when only the newest request matters: accepting a new task cancel
 
 Memory admission is opt-in: leave `mem_peak` off by default (builds, tests, CI watchers, waiting tasks) so they start immediately. Set `mem_peak` (or `--mem-peak`) on Linux only when an OOM kill would waste significant time (long ML/indexing runs or large jobs that must not overlap), instead of writing shell gates.
 
-- **Admission:** The daemon holds the task as `held` until current cgroup memory (daemon cgroup + sibling `run-*.scope`s, excluding reclaimable file cache but keeping shmem/unevictable) + promised unallocated room of started/ahead items + this peak fits under the bar (default `40 GiB`). Order: GPU queue jobs with `mem_peak` (serving order), then tasks by `priority` (`high` > `medium` > `low`) and submit order. Waiting items reserve their room so smaller items behind cannot jump ahead. A GPU job with `--hold-room` waiting on a busy GPU reserves the difference against tasks.
+- **Admission:** The daemon holds the task as `held` until current cgroup memory (daemon cgroup + sibling `run-*.scope`s, excluding reclaimable file cache but keeping shmem/unevictable) + promised unallocated room of started/ahead items + this peak fits under the bar (default `40 GiB`). Order: tasks by `priority` (`high` > `medium` > `low`) and submit order, with each GPU queue job (serving order) ahead of tasks at its level or lower, so a `high` task goes ahead of a `medium` job. Waiting items reserve their room so smaller items behind cannot jump ahead. A GPU job with `--hold-room` waiting on a busy GPU reserves the difference against tasks.
 - **Sizing:** Use a comparable completed run's high water (all children, largest phase) + ~10%. Never copy a self-imposed cap (a started task reserves its full peak until it ends). Without evidence, state your estimate and lower it once high water is clear:
   - `homebased --json task peak <id> <GiB>`: lowers peak in place on the submitting machine (task keeps running; peak only goes down; a task that then outgrows it is not stopped, so lower only when no later phase needs the room; answers `TASK_MEMORY_REVIEW` after 10m if remaining phases don't need the room).
   - `homebased --json task priority <id> high|medium|low`: changes level while still waiting for memory.
 - **Producer/consumer:** If a consumer needs its peak only after a producer writes output, avoid deadlock by running a no-peak gate task that waits for first output and chaining the consumer `--after` the gate. If producer + consumer peaks exceed the bar together, chain the consumer `--after` the producer.
 - **Limits:** Peaks over the bar or on non-cgroup-v2 daemons (macOS) fail with `invalid_spec`; `mem_peak` with `machine` fails with `usage`. `mem_peak` is part of request identity (retries send the original submitted peak even after `task peak`); `priority` is not. Tasks run with OOM score +300 above the daemon (`OOMPolicy=continue`), so tasks are killed before the daemon if the cgroup hits `MemoryMax`.
-- `task list` and `task show` display memory wait status and include `mem_peak`, `priority`, and `memory_wait` (`reason: "room"` with `peak`, `free`, `bar` in bytes, or `"unreadable"` with `error`) in `--json`.
+- **GPU jobs waiting for memory:** while a GPU job waits for memory on a free GPU, tasks and CI jobs at its level or lower without `mem_peak` stay `held` until it starts (never killed if already running), and tasks with a peak at those levels start only if they fit beside it. Submit urgent work with `--priority high`. A helper task that a running task submits and waits on in-process should be `--priority high` or chained with `--after`, or it can wait behind the GPU job.
+- `task list` and `task show` display memory wait status and include `mem_peak`, `priority`, and `memory_wait` (`reason: "room"` with `peak`, `free`, `bar` in bytes, or `"unreadable"` with `error`, `"gpu_job"` with `job` and `priority`) in `--json`; `priority` appears on every local task.
 
 ## 6. End the turn
 

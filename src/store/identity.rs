@@ -13,7 +13,7 @@ use crate::memory::MemPeak;
 use crate::queue::Priority;
 use crate::queue::delivery::JobRoute;
 use crate::submission::{
-    ExecutionRecord, ExecutorIdentity, HeldPhase, OriginRoute, PreAcceptanceRejection,
+    ExecutionRecord, ExecutorIdentity, GateHold, HeldPhase, OriginRoute, PreAcceptanceRejection,
     RejectionTombstone, ReleaseTerms, RequestId, SubmissionState,
 };
 
@@ -326,8 +326,8 @@ impl Store {
     /// The terms take part in the retry identity: the same request with a
     /// different `after` list or machine wait is a conflict. The priority does
     /// not, since `task priority` changes it while the route waits, so a retry
-    /// keeps the saved one. Only a route with dependencies or a machine wait
-    /// may start held
+    /// keeps the saved one. Only a route with dependencies, a machine wait,
+    /// or a peak may start held
     pub fn insert_origin_route_at(
         &mut self,
         route: &OriginRoute,
@@ -335,18 +335,23 @@ impl Store {
         priority: Priority,
     ) -> Result<OriginRoute, IdentityError> {
         Ok(self
-            .insert_origin_route_admitting(route, terms, priority, false)?
+            .insert_origin_route_admitting(route, terms, priority, GateHold::Terms, false)?
             .route)
     }
 
     /// Insert an origin route and, when `supersede_older` is set for an
     /// already-admitted held route, cancel older coalesced waiting routes for
+    ///
+    /// A route may also start held at the memory gate by `gate`, which, like
+    /// the priority, a retry does not compare. Only a route that runs on its
+    /// origin meets that gate
     /// the same key and execution machine atomically in the same transaction
     pub fn insert_origin_route_admitting(
         &mut self,
         route: &OriginRoute,
         terms: &ReleaseTerms,
         priority: Priority,
+        gate: GateHold,
         supersede_older: bool,
     ) -> Result<InsertedOriginRoute, IdentityError> {
         validate_route(route)?;
@@ -374,7 +379,14 @@ impl Store {
             });
         }
         if let SubmissionState::Held { phase } = &route.submission
-            && (!terms.may_hold() || !matches!(phase, HeldPhase::Waiting))
+            && (!(terms.may_hold() || gate == GateHold::YieldsToGpuJob)
+                || !matches!(phase, HeldPhase::Waiting))
+        {
+            return Err(IdentityError::Conflict);
+        }
+        if gate == GateHold::YieldsToGpuJob
+            && (route.origin_machine != route.execution_machine
+                || !matches!(route.submission, SubmissionState::Held { .. }))
         {
             return Err(IdentityError::Conflict);
         }
@@ -396,8 +408,8 @@ impl Store {
         tx.execute(
             "INSERT INTO origin_routes
                  (request_id,task_id,route_json,after_json,wait_for_machine,coalesce_key,
-                  mem_peak_mib,priority)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                  mem_peak_mib,priority,gate_hold)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 route.request.0.to_string(),
                 route.task.to_string(),
@@ -407,6 +419,7 @@ impl Store {
                 coalesce.map(CoalesceKey::as_str),
                 terms.mem_peak.map(MemPeak::stored),
                 priority.rank(),
+                gate.stored(),
             ],
         )
         .map_err(storage)?;

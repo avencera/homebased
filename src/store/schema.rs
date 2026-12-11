@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// Schema version this binary writes, stored in SQLite's `user_version`
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 33;
 
 /// One step that moves a database from version `N` to `N + 1`
 ///
@@ -19,7 +19,7 @@ pub const SCHEMA_VERSION: i64 = 31;
 type Migration = fn(&Connection) -> Result<(), rusqlite::Error>;
 
 /// Steps from version 1 up to [`SCHEMA_VERSION`]; add the next one at the end
-const MIGRATIONS: [Migration; 30] = [
+const MIGRATIONS: [Migration; 32] = [
     add_waiting_handoff,
     add_job_route_created_at,
     add_task_usage,
@@ -50,6 +50,8 @@ const MIGRATIONS: [Migration; 30] = [
     add_lowered_peaks,
     add_scheduled_messages,
     add_wakeup_indexes,
+    add_run_host_peaks,
+    add_gate_holds,
 ];
 
 /// Version 2: waiting reports, the continuation release rule, and run chains
@@ -344,6 +346,35 @@ fn add_wakeup_indexes(conn: &Connection) -> Result<(), rusqlite::Error> {
         ))?;
     }
     conn.execute_batch(&wakeup_indexes())
+}
+
+/// Version 32: the most host memory each GPU queue run's processes were
+/// seen to hold
+///
+/// Runs that ended before this version have none. Skipped when already there,
+/// as in a database a test built at the current schema and then marked older
+fn add_run_host_peaks(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if has_column(conn, "resource_run_history", "host_peak_bytes")? {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE resource_run_history ADD COLUMN {RUN_HOST_PEAK};"
+    ))
+}
+
+/// Version 33: routes held at the memory gate with no release terms of
+/// their own, behind a GPU job that waits for memory
+///
+/// Every route saved before this version needed its terms to be held, so all
+/// read as not. Skipped when already there, as in a database a test built at
+/// the current schema and then marked older
+fn add_gate_holds(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if has_column(conn, "origin_routes", "gate_hold")? {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE origin_routes ADD COLUMN {ROUTE_GATE_HOLD};"
+    ))
 }
 
 /// Whether `table` has a column named `column`
@@ -722,6 +753,11 @@ const ROUTE_LOWERED_PEAK: &str = "lowered_peak_mib INTEGER CHECK (lowered_peak_m
 /// version 22 read as medium
 const ROUTE_PRIORITY: &str = "priority INTEGER NOT NULL DEFAULT 1 CHECK (priority BETWEEN 0 AND 2)";
 
+/// Set for a local route without a peak that started held because a GPU job
+/// at its level or higher waited for memory; the release loop reads it with
+/// the routes its terms hold
+const ROUTE_GATE_HOLD: &str = "gate_hold INTEGER NOT NULL DEFAULT 0 CHECK (gate_hold IN (0, 1))";
+
 /// The `TASK_MEMORY_REVIEW` produced for a running task, as JSON with when it
 /// was produced; set once, so a task's owner is asked at most once, across
 /// restarts too
@@ -789,6 +825,11 @@ CREATE INDEX ci_job_timings_ended ON ci_job_timings (ended_at);
 /// commit, and the summary that commit computes once; the summary is never
 /// rewritten, since final job events carry it
 const RUN_GPU_SUMMARY: &str = "gpu_end_json TEXT,\n    gpu_summary_json TEXT";
+
+/// The highest bytes the memory actor saw the run's process tree hold; only
+/// ever raised
+const RUN_HOST_PEAK: &str =
+    "host_peak_bytes INTEGER CHECK (host_peak_bytes IS NULL OR host_peak_bytes >= 0)";
 
 /// Cluster protocol of the request that submitted the job; `NULL` for jobs
 /// accepted before version 11
@@ -1014,6 +1055,7 @@ fn schema() -> String {
         .replace("{ROUTE_COALESCE_KEY}", ROUTE_COALESCE_KEY)
         .replace("{ROUTE_MEM_PEAK}", ROUTE_MEM_PEAK)
         .replace("{ROUTE_PRIORITY}", ROUTE_PRIORITY)
+        .replace("{ROUTE_GATE_HOLD}", ROUTE_GATE_HOLD)
         .replace("{ROUTE_LOWERED_PEAK}", ROUTE_LOWERED_PEAK)
         .replace("{TASK_MEMORY_REVIEW}", TASK_MEMORY_REVIEW)
         .replace("{ROUTE_COALESCE_INDEX}", ROUTE_COALESCE_INDEX)
@@ -1025,6 +1067,7 @@ fn schema() -> String {
         .replace("{RESOURCE_GPU_UUID}", RESOURCE_GPU_UUID)
         .replace("{RUN_GPU_UUID}", RUN_GPU_UUID)
         .replace("{RUN_GPU_SUMMARY}", RUN_GPU_SUMMARY)
+        .replace("{RUN_HOST_PEAK}", RUN_HOST_PEAK)
         .replace("{DETECTED_GPUS_TABLE}", DETECTED_GPUS_TABLE)
         .replace("{JOB_ORIGIN_PROTOCOL}", JOB_ORIGIN_PROTOCOL)
         .replace("{OPERATION_KINDS}", OPERATION_KINDS)
@@ -1156,7 +1199,8 @@ CREATE TABLE origin_routes (
     {ROUTE_COALESCE_KEY},
     {ROUTE_MEM_PEAK},
     {ROUTE_PRIORITY},
-    {ROUTE_LOWERED_PEAK}
+    {ROUTE_LOWERED_PEAK},
+    {ROUTE_GATE_HOLD}
 );
 {ROUTE_COALESCE_INDEX}
 
@@ -1372,7 +1416,8 @@ CREATE TABLE resource_run_history (
     stop_cause TEXT,
     cleanup_json TEXT,
     {RUN_GPU_UUID},
-    {RUN_GPU_SUMMARY}
+    {RUN_GPU_SUMMARY},
+    {RUN_HOST_PEAK}
 );
 
 CREATE TABLE resource_job_routes (
@@ -1520,6 +1565,7 @@ CREATE TABLE resource_job_delivery (
             .replace(&format!(",\n    {}", super::ROUTE_MEM_PEAK), "")
             .replace(&format!(",\n    {}", super::ROUTE_LOWERED_PEAK), "")
             .replace(&format!(",\n    {}", super::ROUTE_PRIORITY), "")
+            .replace(&format!(",\n    {}", super::ROUTE_GATE_HOLD), "")
             .replace(&format!(",\n    {}", super::TASK_MEMORY_REVIEW), "")
             .replace(&format!(",\n    {}", super::REPORT_WAITING_ON), "")
             .replace(&format!(",\n    {}", super::REPORT_NOTES), "")
@@ -1533,6 +1579,7 @@ CREATE TABLE resource_job_delivery (
             .replace(&format!(",\n    {}", super::RESOURCE_LABEL), "")
             .replace(&format!(",\n    {}", super::RESOURCE_GPU_UUID), "")
             .replace(&format!(",\n    {}", super::RUN_GPU_SUMMARY), "")
+            .replace(&format!(",\n    {}", super::RUN_HOST_PEAK), "")
             .replace(&format!(",\n    {}", super::RUN_GPU_UUID), "")
             .replace(super::DETECTED_GPUS_TABLE, "")
             .replace(&format!(",\n    {}", super::JOB_ORIGIN_PROTOCOL), "")
@@ -2020,5 +2067,80 @@ CREATE TABLE resource_job_delivery (
         // a requester's record is the saved answer to a repeated cancel, so
         // nothing dates it for pruning
         assert!(!columns(&conn, "cancellation_requests").contains(&"settled_at".to_string()));
+    }
+
+    #[test]
+    fn version_32_adds_host_peaks_to_runs_and_keeps_earlier_runs() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             ALTER TABLE resource_run_history DROP COLUMN host_peak_bytes;
+             INSERT INTO resource_run_history (task_id, resource_id) VALUES ('t1', 'r1');",
+        )
+        .unwrap();
+        // the bare row has no task or resource behind it, so the migrated
+        // CHECK alone is what refuses a negative peak below
+        conn.pragma_update(None, "user_version", 31).unwrap();
+
+        migrate(&conn).unwrap();
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        let fresh = Connection::open_in_memory().unwrap();
+        migrate(&fresh).unwrap();
+        assert_eq!(
+            columns(&conn, "resource_run_history"),
+            columns(&fresh, "resource_run_history")
+        );
+        let peak: Option<i64> = conn
+            .query_row(
+                "SELECT host_peak_bytes FROM resource_run_history WHERE task_id = 't1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(peak, None);
+        assert!(
+            conn.execute(
+                "UPDATE resource_run_history SET host_peak_bytes = -1 WHERE task_id = 't1'",
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn version_33_adds_gate_holds_and_reads_earlier_routes_as_not_held_there() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE origin_routes DROP COLUMN gate_hold;
+             INSERT INTO origin_routes (request_id, task_id, route_json) VALUES ('q1', 't1', '{}');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 32).unwrap();
+
+        migrate(&conn).unwrap();
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        let fresh = Connection::open_in_memory().unwrap();
+        migrate(&fresh).unwrap();
+        assert_eq!(
+            columns(&conn, "origin_routes"),
+            columns(&fresh, "origin_routes")
+        );
+        let held: i64 = conn
+            .query_row(
+                "SELECT gate_hold FROM origin_routes WHERE task_id = 't1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 0);
+        assert!(
+            conn.execute(
+                "UPDATE origin_routes SET gate_hold = 2 WHERE task_id = 't1'",
+                []
+            )
+            .is_err()
+        );
     }
 }

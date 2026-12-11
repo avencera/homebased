@@ -1,8 +1,10 @@
 # Wait for host memory
 
-Waiting for memory is opt-in. Work without a peak starts at once, and on a
-machine that runs out of memory the kernel kills a task (see the end of this
-page), which costs that task's progress. Most work, such as builds, tests,
+Waiting for memory is opt-in. Work without a peak starts at once, unless a GPU
+job at its level or higher waits for memory on a free GPU (see [GPU jobs
+waiting for memory](#gpu-jobs-waiting-for-memory)), and on a machine that runs
+out of memory the kernel kills a task (see the end of this page), which costs
+that task's progress. Most work, such as builds, tests,
 watchers, and short commands, is cheap to rerun, so it takes that risk rather
 than wait.
 
@@ -23,8 +25,10 @@ cannot both start into the same room. Growth is read from each process's
 proportional share (`smaps_rollup`), read again when its resident count moves
 by 64 MiB or a sixteenth, whichever is larger, when its process tree forks or
 loses a process, and every 30 seconds; growth smaller than that counts at the
-next read, so the room a task leaves promised is never understated. Items wait in a fixed order: GPU queue jobs in
-serving order, then tasks by `priority`, and in submit order within a level. A
+next read, so the room a task leaves promised is never understated. Items wait in a fixed order: tasks by `priority`, in submit
+order within a level, and each GPU queue job, in serving order, ahead of the
+tasks at its own level or lower, so a `high` task goes ahead of a `medium` job
+that waits for memory and a `medium` or `low` task waits behind it. A
 waiting item keeps its room, so smaller work behind it cannot start ahead of it
 and keep it waiting. A job whose GPU is busy keeps no room until the GPU is
 free, unless it was submitted with `--hold-room` (`hold_room` in the spec):
@@ -38,19 +42,69 @@ cost of that room for as long as the predict runs. `resource jobs` prints
 the job, and `--json` gives it under `memory_holds` by job id, with `peak` in GiB
 and `held` in bytes. When the job ahead frees the whole peak, it prints `holds its 28.0G peak from tasks once the
 job ahead of it ends`. A job ahead of it without `mem_peak` frees an unknown amount,
-so the whole peak is held. Work without `mem_peak` starts as before and is
-counted only through memory in use.
+so the whole peak is held. Work without `mem_peak` is counted only through
+memory in use.
 
 A task's `priority` is `high`, `medium` (the default), or `low`, set with
-`task run --priority` or `priority` in the spec, and needs `mem_peak`. Change
-it while the task waits, on the machine that accepted the submit:
+`task run --priority` or `priority` in the spec. It orders tasks at this
+machine's memory gate, so submit refuses it together with `machine`. Change it
+while the task waits, on the machine that accepted the submit:
 
 ```sh
 homebased --json task priority <task-id> high
 ```
 
 A task that already started keeps the room it was granted; priority only
-orders tasks that still wait, and never puts a task ahead of a GPU job.
+orders tasks that still wait, and puts a task ahead only of GPU jobs at a
+lower level.
+
+## GPU jobs waiting for memory
+
+A GPU job whose GPU is free but whose peak does not fit waits for memory. Work
+that would spend the memory it waits for must not start ahead of it, or a
+stream of small tasks keeps a large job waiting for hours. So while such a job
+waits:
+
+- A task with `mem_peak` at the job's level or lower starts only if its peak
+  fits the room left after the job's peak. A smaller task that fits still
+  runs.
+- A task without `mem_peak` at the job's level or lower waits, since nothing
+  says how much it will take. `task show` prints `waiting for GPU job <job>
+  (medium), which waits for host memory`, and `--json` gives `memory_wait`
+  with `reason` `gpu_job`, `job`, and `priority`. It starts once the job
+  starts, is cancelled, or no longer waits for memory.
+- CI jobs at the job's level or lower wait in the queue the same way.
+- A `high` task, or a `high` CI job, goes ahead of a `medium` job. Submit
+  urgent work with `--priority high`.
+
+Nothing that already runs is stopped. Only tasks that run on this machine
+wait: a task submitted to another machine, and a parked worker's continuation,
+start as before. A task that submits a task without a peak and waits for it
+inside its own command can wait behind a GPU job for as long as the job waits;
+give such a helper `--priority high`, or chain it with `--after` instead.
+
+A job whose peak equals the whole bar starts only when nothing else holds
+memory. Size the peak from a comparable run (see below) and leave room for what
+the machine always holds, such as the daemon and the desktop.
+
+## Observed host memory peaks
+
+The daemon samples the process tree of each GPU job's run every 10 seconds and
+keeps the highest anonymous plus shmem memory it held, by proportional share,
+so `/dev/shm` pages the run maps count and pages its forked workers share
+count once. `resource job show` prints it under each run:
+
+```text
+  host memory peak 31.0G, 55% over its declared mem_peak 20.0G: raise mem_peak before the next run
+```
+
+`--json` gives it as `runs[].host_memory` with `observed_bytes`, `declared`
+(GiB), and `over_declared`, which is true when the observed peak is more than
+15% over `mem_peak`. The daemon logs a warning when a run passes that mark, and
+the job's final event carries the line in each `gpu_summaries[].brief`. A
+spike shorter than 10 seconds, and a tmpfs file no process maps, are not seen,
+so treat the number as a floor. A run without `mem_peak` gets the observed
+peak too, as the size to declare next time.
 
 ## Lower a peak
 
@@ -106,12 +160,14 @@ later phase needs the room, or lowers it with `task peak`, which keeps the task
 running. GPU queue job
 runs, and tasks submitted from another machine, are not reviewed.
 
-`task show` and `task list --json` give the `mem_peak` and `priority` of every
-task submitted with one, also after it starts.
+`task show` and `task list --json` give the `mem_peak` of every task submitted
+with one, and the `priority` of every task that runs on this machine, also
+after it starts.
 
 `task list`, `task show`, and `resource jobs` print why an item waits, such as
 `waiting for memory: peak 17.0G, 9.2G free under the 40.0G bar`; `--json`
-gives it as `memory_wait` on a task and under `memory_waits` by job id. When
+gives it as `memory_wait` on a task, with a `reason` of `room`,
+`unreadable`, or `gpu_job`, and under `memory_waits` by job id. When
 memory in use cannot be read, items with a peak wait and say why. Submit
 refuses a peak over the bar, a `mem_peak` on a machine whose daemon runs
 outside a cgroup v2 memory controller, and `mem_peak` together with

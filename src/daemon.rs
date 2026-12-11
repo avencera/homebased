@@ -366,6 +366,7 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     )
     .with_notifications(notifier.clone(), machine.name.to_string())
     .with_queue_thresholds(config.resource.notify_blocked_after)
+    .with_gpu_stall(config.resource.gpu_stall.clone())
     .with_ci(config.ci.clone())
     .with_commits(commit_origin(config.temporary.is_some())?)
     .with_memory(memory_limits.clone());

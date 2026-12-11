@@ -40,7 +40,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use super::AppState;
-use super::actors::memory::{Grant, MemoryMsg, TaskCandidate};
+use super::actors::memory::{Demand, Grant, MemoryMsg, TaskCandidate};
 use super::actors::store::StoreChanges;
 use super::actors::{StoreMsg, SupervisorMsg, call};
 use super::api::SubmitBody;
@@ -64,7 +64,8 @@ use crate::queue::{JobId, Priority};
 use crate::spec::{self, NormalizedSpec};
 use crate::store::HeldCancel;
 use crate::submission::{
-    CallbackContext, DependentRoute, HeldPhase, NewHeldRoute, OriginRoute, SubmissionState,
+    CallbackContext, DependentRoute, GateHold, HeldPhase, NewHeldRoute, OriginRoute,
+    SubmissionState,
 };
 
 /// How often the loop re-reads held routes while one waits on something
@@ -147,17 +148,31 @@ async fn admit_or_hold(
     if let Some(peak) = body.mem_peak {
         state.memory_limits.check_peak(peak)?;
     }
-    if !body.terms().may_hold() {
+    // a local task without a peak would spend memory a waiting GPU job at its
+    // level or higher needs, so it waits for the release loop to admit it
+    let yields =
+        body.spec.machine.is_none() && body.mem_peak.is_none() && body.machine_wait.is_none() && {
+            let priority = body.priority;
+            call(&state.memory, |reply| MemoryMsg::Yields { priority, reply })
+                .await?
+                .is_some()
+        };
+    if !body.terms().may_hold() && !yields {
         return launch(state, body).await;
     }
+    let gate = if yields {
+        GateHold::YieldsToGpuJob
+    } else {
+        GateHold::Terms
+    };
     if let Some(after) = &body.after
         && let Admission::Pending = admit(state, after).await?
     {
-        return hold(state, body, true).await;
+        return hold(state, body, gate, true).await;
     }
     // the release loop admits it in submit order, behind the work ahead of it
-    if body.mem_peak.is_some() {
-        return hold(state, body, true).await;
+    if body.mem_peak.is_some() || yields {
+        return hold(state, body, gate, true).await;
     }
     if body.machine_wait.is_none() {
         return launch(state, body).await;
@@ -174,7 +189,7 @@ async fn hold_and_send(
     state: &AppState,
     body: SubmitBody,
 ) -> Result<(TaskId, TaskStatus), AppError> {
-    let (task, _) = hold(state, body, false).await?;
+    let (task, _) = hold(state, body, GateHold::Terms, false).await?;
     let route = call(&state.store, |reply| StoreMsg::OriginRoute {
         id: task,
         reply,
@@ -596,6 +611,7 @@ async fn launch(state: &AppState, body: SubmitBody) -> Result<(TaskId, TaskStatu
 async fn hold(
     state: &AppState,
     body: SubmitBody,
+    gate: GateHold,
     admitted: bool,
 ) -> Result<(TaskId, TaskStatus), AppError> {
     let terms = body.terms();
@@ -629,8 +645,9 @@ async fn hold(
         spec,
     });
     let saved = if admitted {
-        origin_submit::insert_admitted_held_route(state, route, terms, priority).await?
+        origin_submit::insert_admitted_held_route(state, route, terms, priority, gate).await?
     } else {
+        // a route the origin has not admitted yet waits only on its terms
         origin_submit::insert_route(state, route, terms, priority).await?
     };
     let SubmissionState::Held { phase } = &saved.submission else {
@@ -713,8 +730,11 @@ async fn settle(state: &AppState, retries: &mut Backoffs<TaskId>) -> Result<Pace
             }
             match decide(known_states(state, after.as_ref()).await?, rule) {
                 HeldDecision::Wait => {}
-                HeldDecision::Release if let Some(peak) = mem_peak => {
-                    memory.push((route, peak, priority));
+                HeldDecision::Release
+                    if let Some(demand) =
+                        gate_demand(state, &route, rule, waits_for_machine, mem_peak) =>
+                {
+                    memory.push((route, demand, priority));
                 }
                 HeldDecision::Release => {
                     let outcome =
@@ -741,17 +761,43 @@ async fn settle(state: &AppState, retries: &mut Backoffs<TaskId>) -> Result<Pace
     }
 }
 
-/// Launch the ready tasks with a memory peak that fit, by priority and then
+/// What a ready held route asks of the memory gate, or `None` when it
+/// launches without asking
+///
+/// A route with a peak waits for room. A local route without one yields to a
+/// GPU job that waits for memory, so a stream of undeclared tasks cannot keep
+/// that job out. A remote route runs on another machine's memory, a route
+/// waiting for its machine is remote, and a parked worker's continuation
+/// resumes work its owner already started, so these launch as they are
+fn gate_demand(
+    state: &AppState,
+    route: &OriginRoute,
+    rule: ReleaseRule,
+    waits_for_machine: bool,
+    mem_peak: Option<MemPeak>,
+) -> Option<Demand> {
+    if let Some(peak) = mem_peak {
+        return Some(Demand::Peak(peak));
+    }
+    let local = state.machine.identity.machine;
+    let runs_here = route.origin_machine == local && route.execution_machine == local;
+    (runs_here && !waits_for_machine && rule == ReleaseRule::Succeeded)
+        .then_some(Demand::Undeclared)
+}
+
+/// Launch the ready tasks the memory gate admits, by priority and then
 /// submit order
 ///
-/// The memory actor grants each one that fits after the GPU queue's waiting
-/// jobs and the tasks ahead of it, and records why the rest wait. A task
-/// backing off after a failed launch keeps its place and its room
+/// The memory actor grants each one with a peak that fits after the GPU
+/// queue's waiting jobs and the tasks ahead of it, holds each one without a
+/// peak while a GPU job at its level or higher waits for memory, and records
+/// why the rest wait. A task backing off after a failed launch keeps its
+/// place, and a peak keeps its room
 async fn release_by_memory(
     state: &AppState,
     retries: &mut Backoffs<TaskId>,
     unreachable: &mut HashSet<MachineId>,
-    mut ready: Vec<(OriginRoute, MemPeak, Priority)>,
+    mut ready: Vec<(OriginRoute, Demand, Priority)>,
 ) -> Result<(), AppError> {
     // `task priority` and `task peak` can change a level or lower a peak while
     // this pass awaits dependency checks and remote launches, so read both
@@ -765,9 +811,9 @@ async fn release_by_memory(
                 .into_iter()
                 .map(|held| (held.route.task, (held.mem_peak, held.priority)))
                 .collect();
-        for (route, peak, priority) in &mut ready {
+        for (route, demand, priority) in &mut ready {
             if let Some((saved, level)) = current.get(&route.task) {
-                if let Some(saved) = saved {
+                if let (Demand::Peak(peak), Some(saved)) = (demand, saved) {
                     *peak = *saved;
                 }
                 *priority = *level;
@@ -778,9 +824,10 @@ async fn release_by_memory(
     ready.sort_by_key(|(_, _, priority)| Reverse(*priority));
     let candidates = ready
         .iter()
-        .map(|(route, peak, _)| TaskCandidate {
+        .map(|(route, demand, priority)| TaskCandidate {
             task: route.task,
-            peak: *peak,
+            demand: *demand,
+            priority: *priority,
             backing_off: retries.holds(route.task),
         })
         .collect();

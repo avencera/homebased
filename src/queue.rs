@@ -32,6 +32,7 @@ pub mod gpu_idle;
 pub mod lease_guard;
 pub mod schedule;
 pub mod spec;
+pub mod stall;
 
 pub use error::{MoveRefusal, PreemptRefusal, QueueCode, QueueError};
 

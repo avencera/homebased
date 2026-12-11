@@ -223,6 +223,9 @@ pub struct ResourceConfig {
     pub gpu_idle: crate::queue::gpu_idle::GpuIdleConfig,
     /// The lease guard, which releases a GPU whose run holds no CUDA context
     pub lease_guard: crate::queue::lease_guard::LeaseGuardConfig,
+    /// Messages to an orchestrator thread when a GPU sits without a run while
+    /// queued jobs could use it; off unless a thread is set
+    pub gpu_stall: Option<crate::queue::stall::GpuStallConfig>,
 }
 
 /// Whether this machine joins a fleet
@@ -1022,6 +1025,58 @@ struct RawResource {
     gpu_idle: RawGpuIdle,
     #[serde(default)]
     lease_guard: RawLeaseGuard,
+    #[serde(default)]
+    gpu_stall: RawGpuStall,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGpuStall {
+    #[serde(default)]
+    thread: Option<String>,
+    #[serde(default)]
+    machine: Option<String>,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    cooldown: Option<String>,
+}
+
+impl RawGpuStall {
+    /// Alerts are off without a thread, and a setting without one is a mistake
+    fn validate(self) -> Result<Option<crate::queue::stall::GpuStallConfig>, String> {
+        let Some(thread) = self.thread else {
+            if self.machine.is_some() || self.after.is_some() || self.cooldown.is_some() {
+                return Err(
+                    "resource.gpu_stall needs `thread`, the thread its alerts go to".into(),
+                );
+            }
+            return Ok(None);
+        };
+        let thread = thread.trim().to_owned();
+        if thread.is_empty() {
+            return Err("resource.gpu_stall.thread must not be empty".into());
+        }
+        let machine = self
+            .machine
+            .map(|machine| machine.trim().to_owned())
+            .filter(|machine| !machine.is_empty());
+        let duration = |name: &str, raw: Option<String>, default| {
+            raw.map_or(Ok(default), |raw| {
+                positive_duration(&format!("resource.gpu_stall.{name}"), &raw)
+            })
+        };
+        Ok(Some(crate::queue::stall::GpuStallConfig {
+            machine,
+            thread,
+            after: duration("after", self.after, crate::queue::stall::DEFAULT_AFTER)?,
+            cooldown: duration(
+                "cooldown",
+                self.cooldown,
+                crate::queue::stall::DEFAULT_COOLDOWN,
+            )?,
+        }))
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1171,6 +1226,7 @@ impl RawResource {
             notify_blocked_after: thresholds,
             gpu_idle: self.gpu_idle.validate()?,
             lease_guard: self.lease_guard.validate()?,
+            gpu_stall: self.gpu_stall.validate()?,
         })
     }
 }
@@ -1583,6 +1639,58 @@ mod tests {
             "[resource.notify_blocked_after]\nyeld = \"1m\"\n",
         ] {
             assert!(Config::parse(text).is_err());
+        }
+    }
+
+    #[test]
+    fn gpu_stall_alerts_are_off_by_default_and_need_a_thread() {
+        use std::time::Duration;
+
+        use crate::queue::stall::GpuStallConfig;
+
+        assert_eq!(Config::parse("").unwrap().resource.gpu_stall, None);
+        let defaults =
+            Config::parse("[resource.gpu_stall]\nthread = \" thread_a77b701a \"\n").unwrap();
+        assert_eq!(
+            defaults.resource.gpu_stall,
+            Some(GpuStallConfig {
+                machine: None,
+                thread: "thread_a77b701a".into(),
+                after: Duration::from_secs(5 * 60),
+                cooldown: Duration::from_secs(30 * 60),
+            })
+        );
+        let custom = Config::parse(
+            "[resource.gpu_stall]\nthread = \"thread_root\"\nmachine = \"forge\"\n\
+             after = \"2m\"\ncooldown = \"1h\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            custom.resource.gpu_stall,
+            Some(GpuStallConfig {
+                machine: Some("forge".into()),
+                thread: "thread_root".into(),
+                after: Duration::from_secs(2 * 60),
+                cooldown: Duration::from_secs(60 * 60),
+            })
+        );
+        for (text, message) in [
+            ("[resource.gpu_stall]\nafter = \"5m\"\n", "needs `thread`"),
+            (
+                "[resource.gpu_stall]\nthread = \"  \"\n",
+                "must not be empty",
+            ),
+            (
+                "[resource.gpu_stall]\nthread = \"t\"\nafter = \"0s\"\n",
+                "resource.gpu_stall.after",
+            ),
+            (
+                "[resource.gpu_stall]\nthread = \"t\"\nntfy = true\n",
+                "ntfy",
+            ),
+        ] {
+            let error = Config::parse(text).unwrap_err();
+            assert!(error.contains(message), "{text}: {error}");
         }
     }
 

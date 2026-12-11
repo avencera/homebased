@@ -386,6 +386,11 @@ pub struct JobRunView {
     // an older peer sends none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_summary: Option<GpuSummary>,
+    /// The most host memory the attempt's processes were seen to hold, beside
+    /// the job's declared peak; present once a sample saw them
+    // an older peer sends none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory: Option<crate::memory::HostMemoryPeak>,
 }
 
 impl Store {
@@ -589,6 +594,7 @@ impl Store {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let declared = self.job(job)?.and_then(|record| record.spec.mem_peak);
         rows.into_iter()
             .map(
                 |(task, run_number, step, resource, cause, cleanup, gpu_uuid)| {
@@ -615,6 +621,7 @@ impl Store {
                             .transpose()
                             .map_err(|message| QueueError::Corrupt { message })?,
                         gpu_summary: self.gpu_summary(task)?,
+                        host_memory: self.host_memory(task, declared)?,
                     })
                 },
             )

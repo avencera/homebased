@@ -45,8 +45,8 @@ use crate::store::{
     InsertedOriginRoute, LocalAdmission, Look, OwedTarget, Store, TaskPresentation, UnlaunchedTask,
 };
 use crate::submission::{
-    CallbackExecutable, DependentRoute, ExecutorIdentity, OriginRoute, RejectionTombstone,
-    ReleaseTerms, RequestId, SubmissionState,
+    CallbackExecutable, DependentRoute, ExecutorIdentity, GateHold, OriginRoute,
+    RejectionTombstone, ReleaseTerms, RequestId, SubmissionState,
 };
 
 fn identity_error(error: IdentityError) -> AppError {
@@ -339,6 +339,17 @@ pub(crate) enum StoreMsg {
     MemoryClaims {
         machine: MachineId,
         reply: RpcReplyPort<Result<Vec<crate::memory::Claim>, AppError>>,
+    },
+    /// GPU queue runs whose process trees the memory actor samples for their peak
+    SampledRuns {
+        machine: MachineId,
+        reply: RpcReplyPort<Result<Vec<crate::store::SampledRun>, AppError>>,
+    },
+    /// Raise a run's observed host memory peak
+    RecordHostPeak {
+        task: TaskId,
+        bytes: u64,
+        reply: RpcReplyPort<Result<(), AppError>>,
     },
     /// Typed queue store operation
     QueueResources {
@@ -635,6 +646,9 @@ pub(crate) enum StoreMsg {
         terms: ReleaseTerms,
         /// Level a route with a memory peak waits at; not part of its identity
         priority: crate::queue::Priority,
+        /// Whether it starts held at the memory gate beyond its terms; not
+        /// part of its identity
+        gate: GateHold,
         /// Cancel older coalesced waiting routes in the same transaction when
         /// the origin has already admitted a held route
         supersede_older: bool,
@@ -1155,6 +1169,7 @@ impl StoreMsg {
             Self::NextCiKill { reply, .. } => reply.is_closed(),
             Self::QueueSnapshot { reply, .. } => reply.is_closed(),
             Self::MemoryClaims { reply, .. } => reply.is_closed(),
+            Self::SampledRuns { reply, .. } => reply.is_closed(),
             Self::QueueResources { reply, .. } => reply.is_closed(),
             Self::QueueJob { reply, .. } => reply.is_closed(),
             Self::QueueJobEnv { reply, .. } => reply.is_closed(),
@@ -1320,6 +1335,7 @@ impl StoreMsg {
             | Self::QueueSignalStop { .. }
             | Self::RequestCancel { .. }
             | Self::ProduceAttentionEvent { .. }
+            | Self::RecordHostPeak { .. }
             | Self::ProduceMemoryReview { .. } => false,
         }
     }
@@ -1837,6 +1853,12 @@ impl StoreWorker {
             StoreMsg::MemoryClaims { machine, reply } => {
                 send_reply(reply, state.memory_claims(machine));
             }
+            StoreMsg::SampledRuns { machine, reply } => {
+                send_reply(reply, state.sampled_runs(machine));
+            }
+            StoreMsg::RecordHostPeak { task, bytes, reply } => {
+                send_reply(reply, state.record_host_peak(task, bytes));
+            }
             StoreMsg::QueueResources { machine, reply } => {
                 send_reply(reply, state.resources_on(machine))
             }
@@ -2071,12 +2093,13 @@ impl StoreWorker {
                 route,
                 terms,
                 priority,
+                gate,
                 supersede_older,
                 reply,
             } => send_reply(
                 reply,
                 state
-                    .insert_origin_route_admitting(&route, &terms, priority, supersede_older)
+                    .insert_origin_route_admitting(&route, &terms, priority, gate, supersede_older)
                     .map_err(identity_error),
             ),
             StoreMsg::RouteTerms { id, reply } => {

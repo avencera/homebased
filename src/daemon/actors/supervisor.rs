@@ -154,6 +154,7 @@ pub(crate) struct SupervisorArgs {
     commits: crate::queue::ci::CommitOrigin,
     memory: MemoryLimits,
     door: ThreadDoor,
+    gpu_stall: Option<crate::queue::stall::GpuStallConfig>,
 }
 
 impl SupervisorArgs {
@@ -176,6 +177,7 @@ impl SupervisorArgs {
             },
             memory: MemoryLimits::new(&crate::config::MemoryConfig::default()),
             door: ThreadDoor::Agents,
+            gpu_stall: None,
         }
     }
 
@@ -201,6 +203,15 @@ impl SupervisorArgs {
     /// Set where slot clones get the commits of CI jobs
     pub(crate) fn with_commits(mut self, commits: crate::queue::ci::CommitOrigin) -> Self {
         self.commits = commits;
+        self
+    }
+
+    /// Send GPU stall alerts to the thread `[resource.gpu_stall]` names
+    pub(crate) fn with_gpu_stall(
+        mut self,
+        gpu_stall: Option<crate::queue::stall::GpuStallConfig>,
+    ) -> Self {
+        self.gpu_stall = gpu_stall;
         self
     }
 
@@ -243,6 +254,7 @@ impl Actor for SupervisorActor {
             commits,
             memory,
             door,
+            gpu_stall,
         }: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         let (store, _store_handle) = StoreActor::spawn_linked(
@@ -272,7 +284,7 @@ impl Actor for SupervisorActor {
                 store: store.clone(),
                 home: home.clone(),
                 notifier,
-                machine_name,
+                machine_name: machine_name.clone(),
                 claude_sessions: std::env::home_dir().map(|home| home.join(".claude/sessions")),
                 waiters: waiters.clone(),
                 door,
@@ -317,6 +329,10 @@ impl Actor for SupervisorActor {
                 commits,
                 memory: state.memory.clone(),
                 clock: Clock::System,
+                stall: gpu_stall.map(|config| crate::daemon::actors::queue::StallAlerts {
+                    config,
+                    machine_name,
+                }),
             },
             myself.get_cell(),
         )

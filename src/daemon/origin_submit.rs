@@ -26,8 +26,8 @@ use crate::machine::{MachineId, MachineName};
 use crate::queue::Priority;
 use crate::spec::{self, NormalizedSpec};
 use crate::submission::{
-    CallbackContext, CallbackExecutable, ExecutorIdentity, HeldPhase, OriginRoute, ReleaseTerms,
-    SubmissionState,
+    CallbackContext, CallbackExecutable, ExecutorIdentity, GateHold, HeldPhase, OriginRoute,
+    ReleaseTerms, SubmissionState,
 };
 
 /// Submit a remote request once or resolve its saved outcome without resending
@@ -100,7 +100,7 @@ pub(super) async fn insert_route(
     terms: ReleaseTerms,
     priority: Priority,
 ) -> Result<OriginRoute, AppError> {
-    insert_route_with(state, route, terms, priority, false).await
+    insert_route_with(state, route, terms, priority, GateHold::Terms, false).await
 }
 
 /// Save an already-admitted held route and atomically cancel any older
@@ -110,8 +110,9 @@ pub(super) async fn insert_admitted_held_route(
     route: OriginRoute,
     terms: ReleaseTerms,
     priority: Priority,
+    gate: GateHold,
 ) -> Result<OriginRoute, AppError> {
-    insert_route_with(state, route, terms, priority, true).await
+    insert_route_with(state, route, terms, priority, gate, true).await
 }
 
 async fn insert_route_with(
@@ -119,6 +120,7 @@ async fn insert_route_with(
     route: OriginRoute,
     terms: ReleaseTerms,
     priority: Priority,
+    gate: GateHold,
     supersede_older: bool,
 ) -> Result<OriginRoute, AppError> {
     let request = route.request;
@@ -126,6 +128,7 @@ async fn insert_route_with(
         route: Box::new(route),
         terms,
         priority,
+        gate,
         supersede_older,
         reply,
     })

@@ -21,7 +21,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::domain::TaskId;
-use crate::queue::JobId;
+use crate::queue::{JobId, Priority};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -139,6 +139,108 @@ impl schemars::JsonSchema for MemPeak {
     }
 }
 
+/// How far, in percent, an observed peak may pass the declared one before it
+/// is flagged
+pub const OVER_DECLARED_PERCENT: u64 = 15;
+
+/// The most host memory a run's processes were seen to hold, beside the peak
+/// its job declared
+///
+/// Observed is the run's process tree, proportional anonymous plus shared
+/// memory pages, so `/dev/shm` pages the run maps count and pages its forked
+/// workers share count once. It is sampled, so a spike shorter than the
+/// sampling gap can be missed, and a tmpfs file no process maps is not seen
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "HostMemoryWire", into = "HostMemoryWire")]
+pub struct HostMemoryPeak {
+    observed: u64,
+    declared: Option<MemPeak>,
+}
+
+/// [`HostMemoryPeak`] as JSON carries it, with its verdict spelled out
+#[derive(Serialize, Deserialize)]
+struct HostMemoryWire {
+    observed_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared: Option<MemPeak>,
+    /// Derived, so a reader need not know the threshold; ignored on read
+    #[serde(default)]
+    over_declared: bool,
+}
+
+impl From<HostMemoryWire> for HostMemoryPeak {
+    fn from(wire: HostMemoryWire) -> Self {
+        Self::new(wire.observed_bytes, wire.declared)
+    }
+}
+
+impl From<HostMemoryPeak> for HostMemoryWire {
+    fn from(peak: HostMemoryPeak) -> Self {
+        Self {
+            observed_bytes: peak.observed,
+            declared: peak.declared,
+            over_declared: peak.over_declared(),
+        }
+    }
+}
+
+impl HostMemoryPeak {
+    /// The peak `observed` bytes against `declared`
+    #[must_use]
+    pub fn new(observed: u64, declared: Option<MemPeak>) -> Self {
+        Self { observed, declared }
+    }
+
+    /// Bytes observed at the highest sample
+    #[must_use]
+    pub fn observed(self) -> u64 {
+        self.observed
+    }
+
+    /// The job's declared peak, when it has one
+    #[must_use]
+    pub fn declared(self) -> Option<MemPeak> {
+        self.declared
+    }
+
+    /// Whether observed passed declared by more than [`OVER_DECLARED_PERCENT`]
+    #[must_use]
+    pub fn over_declared(self) -> bool {
+        self.declared.is_some_and(|declared| {
+            u128::from(self.observed) * 100
+                > u128::from(declared.bytes()) * u128::from(100 + OVER_DECLARED_PERCENT)
+        })
+    }
+
+    /// Whole percent observed is over declared, or `None` without a declared peak
+    #[must_use]
+    pub fn percent_over(self) -> Option<i64> {
+        let declared = i128::from(self.declared?.bytes());
+        let percent = (i128::from(self.observed) - declared) * 100 / declared;
+        i64::try_from(percent).ok()
+    }
+}
+
+impl fmt::Display for HostMemoryPeak {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let observed = Gib(self.observed);
+        match (self.declared, self.percent_over()) {
+            (Some(declared), Some(over)) if self.over_declared() => write!(
+                f,
+                "host memory peak {observed}, {over}% over its declared mem_peak {declared}: \
+                 raise mem_peak before the next run"
+            ),
+            (Some(declared), _) => {
+                write!(f, "host memory peak {observed} of its declared {declared}")
+            }
+            (None, _) => write!(
+                f,
+                "host memory peak {observed}, no mem_peak declared; about this plus 10% sizes one"
+            ),
+        }
+    }
+}
+
 /// A byte count shown in GiB with one decimal
 #[derive(Debug, Clone, Copy)]
 pub struct Gib(pub u64);
@@ -182,6 +284,69 @@ impl fmt::Display for MemoryWait {
             Self::Unreadable { error } => {
                 write!(f, "waiting for memory: memory use is unreadable: {error}")
             }
+        }
+    }
+}
+
+/// Why a held task has not started
+///
+/// A task with a declared peak waits for room as a GPU job does. A task
+/// without one takes no room, so it waits only while a GPU job at its level or
+/// higher has a free GPU and waits for host memory: the task would spend
+/// memory that job needs, and nothing says how much
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskMemoryWait {
+    /// Its peak does not fit the room left under the bar
+    Room {
+        /// Its peak
+        peak: MemPeak,
+        /// Bytes left for it under the bar, after the work ahead of it
+        free: u64,
+        /// The bar in bytes
+        bar: u64,
+    },
+    /// The memory in use could not be read
+    Unreadable {
+        /// What failed
+        error: String,
+    },
+    /// It has no peak and yields to a GPU job that waits for memory
+    GpuJob {
+        /// The highest-level GPU job that waits for memory
+        job: JobId,
+        /// That job's level, at or above the task's
+        priority: Priority,
+    },
+}
+
+impl From<MemoryWait> for TaskMemoryWait {
+    fn from(wait: MemoryWait) -> Self {
+        match wait {
+            MemoryWait::Room { peak, free, bar } => Self::Room { peak, free, bar },
+            MemoryWait::Unreadable { error } => Self::Unreadable { error },
+        }
+    }
+}
+
+impl fmt::Display for TaskMemoryWait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Room { peak, free, bar } => MemoryWait::Room {
+                peak: *peak,
+                free: *free,
+                bar: *bar,
+            }
+            .fmt(f),
+            Self::Unreadable { error } => MemoryWait::Unreadable {
+                error: error.clone(),
+            }
+            .fmt(f),
+            Self::GpuJob { job, priority } => write!(
+                f,
+                "waiting for GPU job {job} ({priority}), which waits for host memory; a task \
+                 without mem_peak at or below its level starts once it does"
+            ),
         }
     }
 }
@@ -508,10 +673,25 @@ impl<R: ProcRead> Residence<R> {
 
     /// Forget the trees and processes no claim in `claims` still has
     fn retain(&mut self, claims: &[Claim]) {
-        self.trees
-            .retain(|root, _| claims.iter().any(|claim| claim.root == Some(*root)));
+        self.retain_roots(|root| claims.iter().any(|claim| claim.root == Some(root)));
+    }
+
+    /// Forget the trees whose root `keep` refuses, and their processes
+    fn retain_roots(&mut self, keep: impl Fn(u32) -> bool) {
+        self.trees.retain(|root, _| keep(*root));
         let live: HashSet<u32> = self.trees.values().flatten().copied().collect();
         self.readings.retain(|pid, _| live.contains(pid));
+    }
+
+    /// Bytes each tree in `roots` holds now, in order, forgetting every
+    /// other tree
+    ///
+    /// A reused reading is never credited growth below its drift, so a
+    /// sample can read up to a sixteenth, or 64 MiB, under a tree that grew
+    /// within the last 30 seconds
+    pub fn sample(&mut self, roots: &[u32]) -> Vec<u64> {
+        self.retain_roots(|root| roots.contains(&root));
+        roots.iter().map(|root| self.tree(*root)).collect()
     }
 }
 
@@ -707,12 +887,50 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Claim, ClaimOwner, Gauge, MemPeak, MemoryWait, ProcRead, Residence, Room, cgroup_used, kib,
-        outstanding,
+        Claim, ClaimOwner, Gauge, HostMemoryPeak, MemPeak, MemoryWait, ProcRead, Residence, Room,
+        cgroup_used, kib, outstanding,
     };
 
     fn gib(value: f64) -> MemPeak {
         MemPeak::from_gib(value).unwrap()
+    }
+
+    #[test]
+    fn a_host_peak_warns_only_past_fifteen_percent_over_its_declared_peak() {
+        const GIB: u64 = 1 << 30;
+        let declared = Some(gib(20.0));
+        // 23 GiB is exactly 15% over: within the allowance
+        let at_limit = HostMemoryPeak::new(23 * GIB, declared);
+        assert!(!at_limit.over_declared());
+        assert_eq!(
+            at_limit.to_string(),
+            "host memory peak 23.0G of its declared 20.0G"
+        );
+        let over = HostMemoryPeak::new(23 * GIB + (1 << 20), declared);
+        assert!(over.over_declared());
+        assert_eq!(over.percent_over(), Some(15));
+        let far = HostMemoryPeak::new(31 * GIB, declared);
+        assert_eq!(
+            far.to_string(),
+            "host memory peak 31.0G, 55% over its declared mem_peak 20.0G: raise mem_peak \
+             before the next run"
+        );
+        let undeclared = HostMemoryPeak::new(31 * GIB, None);
+        assert!(!undeclared.over_declared());
+        assert_eq!(undeclared.percent_over(), None);
+
+        // json spells the verdict out, and reading ignores it
+        let json = serde_json::to_value(far).unwrap();
+        assert_eq!(json["observed_bytes"], 31 * GIB);
+        assert_eq!(json["over_declared"], true);
+        let mut tampered = json.clone();
+        tampered["over_declared"] = false.into();
+        let back: HostMemoryPeak = serde_json::from_value(tampered).unwrap();
+        assert_eq!(back, far);
+        assert!(back.over_declared());
+        let bare = serde_json::to_value(undeclared).unwrap();
+        assert!(bare.get("declared").is_none(), "{bare}");
+        assert_eq!(bare["over_declared"], false);
     }
 
     #[test]

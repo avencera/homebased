@@ -942,10 +942,10 @@ async fn execute_at(
     if listing {
         let jobs = call(&state.memory, |reply| MemoryMsg::JobWaits { reply }).await?;
         if !jobs.waits.is_empty() {
-            value["memory_waits"] = json!(jobs.waits);
+            value["memory_waits"] = json!(jobs.plain_waits());
         }
         if !jobs.holds.is_empty() {
-            value["memory_holds"] = json!(jobs.holds);
+            value["memory_holds"] = json!(jobs.plain_holds());
         }
     }
     Ok(value)

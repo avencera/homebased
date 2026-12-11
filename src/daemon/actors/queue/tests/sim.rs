@@ -471,6 +471,7 @@ impl Sim {
                 },
                 memory: memory.clone(),
                 clock: self.clock,
+                stall: None,
             },
         )
         .await

@@ -320,6 +320,10 @@ pub struct GpuSummary {
     /// Snoozes, off switches, and clears in force during the attempt
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snoozes: Vec<GpuIdleControlRecord>,
+    /// The most host memory the attempt's processes were seen to hold,
+    /// beside the job's declared peak, as of the attempt's end
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory: Option<crate::memory::HostMemoryPeak>,
 }
 
 /// A whole-attempt read taken from Netdata when the attempt ended
@@ -488,6 +492,8 @@ pub struct SummaryInput<'a> {
     pub end_reading: Option<&'a EndReading>,
     /// Every control of the job, oldest first
     pub controls: &'a [GpuIdleControlRecord],
+    /// The attempt's host memory peak, once the memory actor saw its processes
+    pub host_memory: Option<crate::memory::HostMemoryPeak>,
 }
 
 impl GpuSummary {
@@ -587,12 +593,25 @@ impl GpuSummary {
             }),
             idle_alerts: input.watch.map_or(0, |watch| watch.alerts),
             snoozes: controls_during(input),
+            host_memory: input.host_memory,
         }
     }
 
-    /// One line for callbacks and `resource job show`
+    /// One line for callbacks and `resource job show`, ending with the
+    /// attempt's host memory peak once one was seen
     #[must_use]
     pub fn brief(&self) -> String {
+        let line = self.gpu_brief();
+        match self.host_memory {
+            Some(host) if host.over_declared() => format!("{line}; WARNING {host}"),
+            Some(host) => format!("{line}; {host}"),
+            None => line,
+        }
+    }
+
+    /// The GPU part of [`Self::brief`] alone
+    #[must_use]
+    pub fn gpu_brief(&self) -> String {
         let mut line = format!("run {} step {}: ", self.run_number, self.step);
         if self.status == SummaryStatus::Unavailable {
             let reason = self.reason.as_deref().unwrap_or("no samples");
@@ -770,6 +789,7 @@ mod tests {
             watch: Some(&watch),
             end_reading: None,
             controls: &controls,
+            host_memory: None,
         });
         assert_eq!(summary.status, SummaryStatus::Ok);
         let util = summary.util_avg.unwrap();
@@ -814,6 +834,7 @@ mod tests {
                 watch: None,
                 end_reading: None,
                 controls: &[],
+                host_memory: None,
             }
         });
         assert_eq!(empty.status, SummaryStatus::Unavailable);
@@ -840,6 +861,7 @@ mod tests {
             watch: Some(&watch),
             end_reading: Some(&end_reading),
             controls: &[],
+            host_memory: None,
         });
         let peak = summary.mem_peak_mib.unwrap();
         assert_eq!((peak.value, peak.covered_secs), (3072, 50));
@@ -954,6 +976,7 @@ mod tests {
             watch: None,
             end_reading: Some(&reading),
             controls: &[],
+            host_memory: None,
         });
         let util = summary.util_avg.unwrap();
         assert_eq!((util.value, util.coverage_pct), (50, 100));

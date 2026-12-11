@@ -1,0 +1,328 @@
+//! GPU stall alerts: a GPU with no run while queued jobs could use it
+//!
+//! The queue actor observes each GPU on every pass. A GPU that stays without
+//! a run while a queued job may use it, for `after`, sends one message to the
+//! configured orchestrator thread through homebased's direct messages, never
+//! a push notification, and then at most one per `cooldown` while it stays
+//! stalled. A stall that clears and comes back within the cooldown sends
+//! nothing new. Nothing here performs I/O
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+
+use super::schedule::Snapshot;
+use super::{JobId, Priority, ResourceId, ResourceName};
+use crate::memory::{MemPeak, MemoryWait};
+
+/// Default for how long a GPU may stall before the first alert
+pub const DEFAULT_AFTER: Duration = Duration::from_secs(5 * 60);
+/// Default for the least time between two alerts about one GPU
+pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+/// Where and when stall alerts go, from `[resource.gpu_stall]`
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GpuStallConfig {
+    /// Fleet machine of the thread; this machine when `None`
+    pub machine: Option<String>,
+    /// Any thread reference `homebased message send --thread` takes
+    pub thread: String,
+    /// How long a GPU stalls before the first alert
+    pub after: Duration,
+    /// Least time between two alerts about one GPU
+    pub cooldown: Duration,
+}
+
+/// One GPU's stall as of the last pass
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Episode {
+    /// It runs something, or nothing queued may use it
+    #[default]
+    Clear,
+    /// No run while a queued job may use it, since this time
+    Stalled {
+        /// When the pass first saw it stalled
+        since: DateTime<Utc>,
+    },
+}
+
+/// Stall tracking of one GPU across passes
+///
+/// The episode and the last alert are separate facts: the cooldown spans
+/// episodes, so a GPU that flaps between a failing run and a stall alerts at
+/// most once per cooldown
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StallWatch {
+    episode: Episode,
+    last_alert: Option<DateTime<Utc>>,
+}
+
+/// An alert that falls due now
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StallDue {
+    /// How long the GPU has been stalled
+    pub stalled_for: Duration,
+}
+
+impl StallWatch {
+    /// Record one pass's view of the GPU and say whether an alert is due
+    ///
+    /// The caller sends the alert it is given; a failed send is not retried
+    /// before the cooldown, so a broken target cannot flood the log
+    pub fn observe(
+        &mut self,
+        stalled: bool,
+        now: DateTime<Utc>,
+        config: &GpuStallConfig,
+    ) -> Option<StallDue> {
+        let since = match (stalled, self.episode) {
+            (false, _) => {
+                self.episode = Episode::Clear;
+                return None;
+            }
+            (true, Episode::Clear) => {
+                self.episode = Episode::Stalled { since: now };
+                now
+            }
+            (true, Episode::Stalled { since }) => since,
+        };
+        let stalled_for = (now - since).to_std().unwrap_or(Duration::ZERO);
+        let cooled = self.last_alert.is_none_or(|last| {
+            (now - last)
+                .to_std()
+                .is_ok_and(|elapsed| elapsed >= config.cooldown)
+        });
+        if stalled_for < config.after || !cooled {
+            return None;
+        }
+        self.last_alert = Some(now);
+        Some(StallDue { stalled_for })
+    }
+}
+
+/// A GPU with no run and the queued jobs that may use it, in serving order
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleGpu {
+    /// The GPU's resource
+    pub resource: ResourceId,
+    /// Its name
+    pub name: ResourceName,
+    /// Queued jobs that may use it, first in line first; empty when nothing waits
+    pub waiting: Vec<JobId>,
+}
+
+impl IdleGpu {
+    /// Whether this GPU counts as stalled: no run, and work waits for it
+    #[must_use]
+    pub fn stalled(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+}
+
+/// Every GPU of `snapshot` without a run, with the queued jobs that may use it
+///
+/// A run in any phase, cleanup and `Attention` included, holds its GPU, so
+/// those are not idle; the blocked-head notice covers them
+#[must_use]
+pub fn idle_gpus(snapshot: &Snapshot) -> Vec<IdleGpu> {
+    snapshot
+        .resources
+        .iter()
+        .filter(|resource| resource.run.is_none())
+        .map(|resource| IdleGpu {
+            resource: resource.id,
+            name: resource.name.clone(),
+            waiting: snapshot
+                .queue
+                .iter()
+                .filter(|job| job.state == super::schedule::QueuedState::Queued)
+                .filter(|job| job.target.allows(resource.id))
+                .map(|job| job.id)
+                .collect(),
+        })
+        .collect()
+}
+
+/// What an alert says about the first job in line for a stalled GPU
+#[derive(Debug, Clone, Copy)]
+pub struct StalledHead<'a> {
+    /// The job
+    pub job: JobId,
+    /// Its name
+    pub name: &'a str,
+    /// Its level
+    pub priority: Priority,
+    /// Its declared peak, when it has one
+    pub mem_peak: Option<MemPeak>,
+    /// Why the memory gate keeps it waiting, when it does
+    pub memory_wait: Option<&'a MemoryWait>,
+}
+
+/// Longest job name an alert quotes
+const NAME_LIMIT: usize = 160;
+
+/// The alert text for `gpu` on `machine`, which has stalled for `due`
+#[must_use]
+pub fn alert_body(
+    machine: &str,
+    gpu: &IdleGpu,
+    due: StallDue,
+    head: &StalledHead<'_>,
+    cooldown: Duration,
+) -> String {
+    let minutes = |duration: Duration| format!("{}m", duration.as_secs().div_ceil(60));
+    let waiting = gpu.waiting.len();
+    let jobs = if waiting == 1 { "job" } else { "jobs" };
+    let mut name: String = head.name.chars().take(NAME_LIMIT).collect();
+    if name.len() < head.name.len() {
+        name.push('…');
+    }
+    let peak = head
+        .mem_peak
+        .map_or_else(String::new, |peak| format!(", mem_peak {peak}"));
+    let why = head.memory_wait.map_or_else(
+        || {
+            "the memory gate is not holding it; look for a failing launch, a cleanup, or \
+             a target that never frees"
+                .to_owned()
+        },
+        |wait| {
+            let mut why = wait.to_string();
+            if let (MemoryWait::Room { bar, .. }, Some(peak)) = (wait, head.mem_peak)
+                && peak.bytes() >= *bar
+            {
+                why.push_str(
+                    "; its peak is the whole bar, so it starts only when nothing else uses \
+                     memory: lower mem_peak or raise the bar",
+                );
+            }
+            why
+        },
+    );
+    format!(
+        "GPU stall on {machine}: {gpu_name} has had no run for {stalled} while {waiting} \
+         queued {jobs} could use it.\n\
+         First in line: job {job} \"{name}\" ({priority}{peak}).\n\
+         Why: {why}.\n\
+         Check: homebased resource job show {job} --machine {machine}; homebased queue \
+         --machine {machine}.\n\
+         Sent to this thread by [resource.gpu_stall], at most every {cooldown} while the GPU \
+         stays stalled.",
+        gpu_name = gpu.name,
+        stalled = minutes(due.stalled_for),
+        job = head.job,
+        priority = head.priority,
+        cooldown = minutes(cooldown),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use chrono::{DateTime, TimeZone, Utc};
+
+    use super::{GpuStallConfig, IdleGpu, StallDue, StallWatch, StalledHead, alert_body};
+    use crate::memory::{MemPeak, MemoryWait};
+    use crate::queue::{JobId, Priority, ResourceId};
+
+    #[test]
+    fn the_alert_names_the_gpu_the_head_job_and_why_it_waits() {
+        let job = JobId::new();
+        let gpu = IdleGpu {
+            resource: ResourceId::new(),
+            name: "gpu0".parse().unwrap(),
+            waiting: vec![job, JobId::new(), JobId::new()],
+        };
+        let wait = MemoryWait::Room {
+            peak: MemPeak::parse("40").unwrap(),
+            free: 33 << 30,
+            bar: 40 << 30,
+        };
+        let body = alert_body(
+            "forge",
+            &gpu,
+            StallDue {
+                stalled_for: Duration::from_secs(7 * 60),
+            },
+            &StalledHead {
+                job,
+                name: "qwen4 audit",
+                priority: Priority::Medium,
+                mem_peak: MemPeak::parse("40").ok(),
+                memory_wait: Some(&wait),
+            },
+            Duration::from_secs(30 * 60),
+        );
+        assert!(
+            body.starts_with(
+                "GPU stall on forge: gpu0 has had no run for 7m while 3 queued jobs could use it."
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "First in line: job {job} \"qwen4 audit\" (medium, mem_peak 40.0G)."
+            )),
+            "{body}"
+        );
+        assert!(
+            body.contains("waiting for memory: peak 40.0G, 33.0G free under the 40.0G bar"),
+            "{body}"
+        );
+        assert!(body.contains("its peak is the whole bar"), "{body}");
+        assert!(body.contains("at most every 30m"), "{body}");
+        assert!(body.len() < crate::message::MESSAGE_BODY_MAX_BYTES);
+    }
+
+    fn config() -> GpuStallConfig {
+        GpuStallConfig {
+            machine: None,
+            thread: "thread_root".into(),
+            after: Duration::from_secs(5 * 60),
+            cooldown: Duration::from_secs(30 * 60),
+        }
+    }
+
+    fn at(minutes: i64) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 10, 18, 48, 0).unwrap() + chrono::Duration::minutes(minutes)
+    }
+
+    fn due(minutes: u64) -> Option<StallDue> {
+        Some(StallDue {
+            stalled_for: Duration::from_secs(minutes * 60),
+        })
+    }
+
+    #[test]
+    fn a_stall_alerts_after_its_threshold_then_once_per_cooldown() {
+        let config = config();
+        let mut watch = StallWatch::default();
+        assert_eq!(watch.observe(true, at(0), &config), None);
+        assert_eq!(watch.observe(true, at(4), &config), None);
+        assert_eq!(watch.observe(true, at(5), &config), due(5));
+        // still stalled: quiet until the cooldown passes
+        assert_eq!(watch.observe(true, at(20), &config), None);
+        assert_eq!(watch.observe(true, at(34), &config), None);
+        assert_eq!(watch.observe(true, at(35), &config), due(35));
+    }
+
+    #[test]
+    fn a_cleared_stall_starts_over_but_the_cooldown_spans_episodes() {
+        let config = config();
+        let mut watch = StallWatch::default();
+        watch.observe(true, at(0), &config);
+        assert_eq!(watch.observe(true, at(6), &config), due(6));
+        // a run started, failed, and the GPU stalled again
+        assert_eq!(watch.observe(false, at(7), &config), None);
+        assert_eq!(watch.observe(true, at(8), &config), None);
+        // past `after` again, but inside the cooldown of the first alert
+        assert_eq!(watch.observe(true, at(20), &config), None);
+        assert_eq!(watch.observe(true, at(36), &config), due(28));
+        // a GPU that never stalls never alerts
+        let mut busy = StallWatch::default();
+        for minute in 0..120 {
+            assert_eq!(busy.observe(false, at(minute), &config), None);
+        }
+    }
+}

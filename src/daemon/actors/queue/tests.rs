@@ -1520,9 +1520,10 @@ async fn schedule_ci_offloads_gauge_read_and_launches_admitted_job() {
         },
         memory: memory.clone(),
         clock: Clock::System,
+        stall: None,
     };
 
-    let pace = schedule_ci(&args).await.unwrap();
+    let pace = schedule_ci(&args, None).await.unwrap();
     assert_eq!(pace, Pace::Poll);
     assert_eq!(processes.launched.lock().unwrap().len(), 1);
 
@@ -1685,6 +1686,7 @@ async fn reconcile_batches_observations_across_executing_runs() {
             },
             memory: memory.clone(),
             clock: Clock::System,
+            stall: None,
         },
     )
     .await

@@ -7,8 +7,21 @@ use super::identity::stored_mem_peak;
 use crate::domain::TaskId;
 use crate::error::AppError;
 use crate::machine::MachineId;
-use crate::memory::{Claim, ClaimOwner, MemPeak};
-use crate::queue::RunPhase;
+use crate::memory::{Claim, ClaimOwner, HostMemoryPeak, MemPeak};
+use crate::queue::{JobId, RunPhase};
+
+/// A GPU queue run whose process tree the memory actor samples for its peak
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampledRun {
+    /// The run's task
+    pub task: TaskId,
+    /// Its job
+    pub job: JobId,
+    /// Its child process
+    pub root: u32,
+    /// The peak its job declared, when it has one
+    pub declared: Option<MemPeak>,
+}
 
 /// What lowering a task's peak did
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +154,77 @@ impl Store {
             )?;
         }
         Ok(PeakChange::Lowered)
+    }
+
+    /// Every GPU queue run on `machine` whose child runs now, for host
+    /// memory peak sampling; CI slots are left out
+    pub fn sampled_runs(&self, machine: MachineId) -> Result<Vec<SampledRun>, AppError> {
+        let mut runs = Vec::new();
+        for record in self.resources_on(machine)? {
+            if record.resource.slot.is_some() {
+                continue;
+            }
+            let Some(run) = record.run else {
+                continue;
+            };
+            if !matches!(
+                run.phase,
+                RunPhase::Executing { .. } | RunPhase::Stopping { .. }
+            ) {
+                continue;
+            }
+            let Some(root) = self.child_pid(run.task)? else {
+                continue;
+            };
+            runs.push(SampledRun {
+                task: run.task,
+                job: run.job,
+                root,
+                declared: self.job(run.job)?.and_then(|job| job.spec.mem_peak),
+            });
+        }
+        Ok(runs)
+    }
+
+    /// Raise a run's observed host memory peak to `bytes`; a lower reading
+    /// keeps the saved one
+    pub fn record_host_peak(&self, task: TaskId, bytes: u64) -> Result<(), AppError> {
+        let bytes = i64::try_from(bytes).map_err(|_| AppError::Internal {
+            message: format!("a host memory peak of {bytes} bytes is out of range"),
+        })?;
+        self.conn.execute(
+            "UPDATE resource_run_history SET host_peak_bytes = ?2
+             WHERE task_id = ?1 AND (host_peak_bytes IS NULL OR host_peak_bytes < ?2)",
+            params![task.to_string(), bytes],
+        )?;
+        Ok(())
+    }
+
+    /// A run's observed host memory peak beside its job's declared one, once
+    /// a sample saw its processes
+    pub fn host_memory(
+        &self,
+        task: TaskId,
+        declared: Option<MemPeak>,
+    ) -> Result<Option<HostMemoryPeak>, AppError> {
+        let observed: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT host_peak_bytes FROM resource_run_history WHERE task_id = ?1",
+                [task.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        observed
+            .map(|bytes| {
+                u64::try_from(bytes)
+                    .map(|bytes| HostMemoryPeak::new(bytes, declared))
+                    .map_err(|_| AppError::Internal {
+                        message: format!("run {task} has a negative host memory peak"),
+                    })
+            })
+            .transpose()
     }
 
     fn child_pid(&self, task: TaskId) -> Result<Option<u32>, AppError> {

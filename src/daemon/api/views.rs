@@ -12,7 +12,7 @@ use crate::domain::{
     TaskId, TaskName, TaskReport, TaskRow, TaskStatus, ThreadId, Workload,
 };
 use crate::machine::MachineId;
-use crate::memory::{MemPeak, MemoryWait};
+use crate::memory::{MemPeak, TaskMemoryWait};
 use crate::store::{TaskPresentation, UnlaunchedTask};
 use crate::submission::{HeldPhase, SubmissionState};
 use crate::waiting::ChainView;
@@ -105,12 +105,12 @@ pub struct TaskSummary {
     /// holds the part of it not yet allocated against the memory bar until it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_peak: Option<MemPeak>,
-    /// Level a task with a peak is admitted at, before submit order.
+    /// Level a task is admitted at by the memory gate, before submit order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<crate::queue::Priority>,
-    /// Why a held task with a peak is not started yet, once nothing else holds it.
+    /// Why a held task is not started yet, once nothing else holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_wait: Option<MemoryWait>,
+    pub memory_wait: Option<TaskMemoryWait>,
 }
 
 /// One entry of a task's or a held job's `after` list.
@@ -280,7 +280,10 @@ impl TaskSummary {
             after: task.held.after.as_ref().map(|_| after),
             chain: task.chain.clone(),
             mem_peak: task.held.mem_peak,
-            priority: task.held.mem_peak.map(|_| task.held.priority),
+            // a local task meets this machine's memory gate with or without a peak
+            priority: (task.held.mem_peak.is_some()
+                || route.origin_machine == route.execution_machine)
+                .then_some(task.held.priority),
             memory_wait: None,
         })
     }

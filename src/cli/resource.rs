@@ -842,7 +842,12 @@ fn print_job(ctx: &Ctx, value: Value) -> Result<(), AppError> {
             run.run_number, run.step, run.task, run.status
         );
         if let Some(summary) = &run.gpu_summary {
-            println!("  gpu: {}", summary.brief());
+            println!("  gpu: {}", summary.gpu_brief());
+        }
+        match run.host_memory {
+            Some(host) if host.over_declared() => println!("  WARNING {host}"),
+            Some(host) => println!("  {host}"),
+            None => {}
         }
     }
     for trip in &detail.lease_idle {

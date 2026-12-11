@@ -197,9 +197,11 @@ struct SubmitSpecWire {
     /// for no memory check
     #[serde(default)]
     mem_peak: Option<MemPeak>,
-    /// Level among tasks waiting for memory: `high`, `medium` (default) or
-    /// `low`. Higher levels are admitted first, then submit order. Needs
-    /// `mem_peak`; `homebased task priority` changes it while the task waits
+    /// Level at this machine's memory gate: `high`, `medium` (default) or
+    /// `low`. Higher levels are admitted first, then submit order. Without
+    /// `mem_peak` the task is held only while a GPU job at its level or
+    /// higher waits for memory on a free GPU. Only for a task that runs on
+    /// this machine; `homebased task priority` changes it while the task waits
     #[serde(default)]
     priority: Option<Priority>,
     /// Workload variant. Parsed from `Value` after the envelope so nested
@@ -422,7 +424,7 @@ pub struct SubmitSpec {
     ///
     /// Origin-only, like `after`: it travels beside the normalized spec
     pub mem_peak: Option<MemPeak>,
-    /// Level among tasks waiting for memory, when the spec named one
+    /// Level at this machine's memory gate, when the spec named one
     ///
     /// Origin-only, like `mem_peak`
     pub priority: Option<Priority>,
@@ -768,11 +770,13 @@ fn validate_spec(wire: SubmitSpecWire, _raw: &Value) -> Result<SubmitSpec, AppEr
     let machine_wait =
         parse_machine_wait(wire.wait_for_machine, wire.coalesce, wire.machine.is_some())?;
     // the daemon refuses it too, for a client that skips this parser
-    if wire.priority.is_some() && wire.mem_peak.is_none() {
+    if wire.priority.is_some() && wire.machine.is_some() {
         return Err(AppError::InvalidSpec {
             pointer: "/priority".into(),
             value: json!(wire.priority),
-            message: "priority orders tasks waiting for memory, so it needs mem_peak".into(),
+            message: "priority orders tasks at this machine's memory gate, so it needs a task \
+                      that runs here"
+                .into(),
         });
     }
     Ok(SubmitSpec {

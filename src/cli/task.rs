@@ -21,7 +21,7 @@ use crate::envrc::EnvrcPolicy;
 use crate::error::AppError;
 use crate::machine::MachineId;
 use crate::machine_wait::MachineWait;
-use crate::memory::{MemPeak, MemoryWait};
+use crate::memory::{MemPeak, TaskMemoryWait};
 use crate::queue::Priority;
 use crate::spec::{self, GpuAccess};
 use crate::store::Store;
@@ -92,9 +92,11 @@ pub enum TaskCommand {
         /// A started task keeps this room until it ends
         #[arg(long, value_name = "GIB")]
         mem_peak: Option<MemPeak>,
-        /// Level among tasks waiting for memory: high, medium (default) or low.
-        /// Higher levels are admitted first, then submit order
-        #[arg(long, value_name = "LEVEL", requires = "mem_peak")]
+        /// Level at this machine's memory gate: high, medium (default) or low.
+        /// Higher levels are admitted first, then submit order. A task
+        /// without `--mem-peak` is held only while a GPU job at its level or
+        /// higher waits for memory on a free GPU
+        #[arg(long, value_name = "LEVEL", conflicts_with = "machine")]
         priority: Option<Priority>,
         /// Run without the working directory's `.envrc`. By default the command
         /// gets the environment of the `.envrc` that direnv already allows there
@@ -190,7 +192,7 @@ pub enum TaskCommand {
         /// Full task UUID.
         id: TaskId,
     },
-    /// Change the level of a task that waits for memory.
+    /// Change the level of a held task at this machine's memory gate.
     ///
     /// Higher levels are admitted first, then submit order. Run it on the
     /// machine that accepted the submit, while the task is still held
@@ -1087,6 +1089,8 @@ fn print_dependencies(value: &Value) {
             Some(priority) => println!("  mem peak {peak}, priority {priority}"),
             None => println!("  mem peak {peak}"),
         }
+    } else if let Some(priority) = value.get("priority").and_then(Value::as_str) {
+        println!("  priority {priority}");
     }
     if let Some(wait) = memory_wait_line(value) {
         println!("  {wait}");
@@ -1101,7 +1105,7 @@ fn print_dependencies(value: &Value) {
 
 /// Why a held task waits for memory, for people
 fn memory_wait_line(task: &Value) -> Option<String> {
-    let wait: MemoryWait = serde_json::from_value(task.get("memory_wait")?.clone()).ok()?;
+    let wait: TaskMemoryWait = serde_json::from_value(task.get("memory_wait")?.clone()).ok()?;
     Some(wait.to_string())
 }
 

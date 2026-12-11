@@ -13,22 +13,30 @@ use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::task::AbortHandle;
 
 use crate::clock::Clock;
-use crate::daemon::actors::memory::{Grant, JobMemory, MemoryMsg};
+use crate::daemon::actors::memory::{AtLevel, Grant, JobMemory, MemoryMsg};
 use crate::daemon::actors::store::CHANGE_FALLBACK;
 use crate::daemon::actors::{StoreMsg, call};
 use crate::daemon::ci_gauge::{checkout_root, read_gauge};
-use crate::domain::{ProcessStatus, TaskId, TaskWorkload, Workload};
+use crate::domain::{
+    API_VERSION, ActiveTurn, ProcessStatus, TaskId, TaskWorkload, ThreadId, Workload,
+};
 use crate::envrc::EnvrcPolicy;
 use crate::error::AppError;
 use crate::home::Home;
 use crate::invocation::CommandLine;
 use crate::invocation::{resolve_docker_binary, resolve_executable};
 use crate::machine::MachineId;
-use crate::memory::MemPeak;
+use crate::memory::{MemPeak, TaskMemoryWait};
+use crate::message::schedule::ScheduleMessageRequest;
+use crate::message::{MessageId, MessageSendRequest, MessageSourceSelector, MessageTarget};
 use crate::queue::ci::{Admission, CiConfig};
 use crate::queue::schedule::{NoticeThresholds, QueuedState, decide};
+use crate::queue::stall::{
+    GpuStallConfig, IdleGpu, StallDue, StallWatch, StalledHead, alert_body, idle_gpus,
+};
 use crate::queue::{
-    ActiveRun, CleanupFailure, JobId, QueueError, ResourceId, RunPhase, StepWorkload, StopCause,
+    ActiveRun, CleanupFailure, JobId, Priority, QueueError, ResourceId, RunPhase, StepWorkload,
+    StopCause,
 };
 use crate::store::queue::JobRecord;
 use crate::store::queue::ci::CheckoutRun;
@@ -147,9 +155,24 @@ pub(crate) struct QueueArgs<P> {
     pub memory: ActorRef<MemoryMsg>,
     /// The daemon's clock; only simulation tests pass another
     pub clock: Clock,
+    /// Where GPU stall alerts go; `None` sends none
+    pub stall: Option<StallAlerts>,
 }
 
-/// Only timers and cleanup handles are transient; all domain state is in the store
+/// GPU stall alert settings and the machine name the alert text uses
+#[derive(Debug, Clone)]
+pub(crate) struct StallAlerts {
+    /// `[resource.gpu_stall]`
+    pub config: GpuStallConfig,
+    /// This machine's Fleet name, for people reading the alert
+    pub machine_name: String,
+}
+
+/// Only timers, cleanup handles, and stall tracking are transient; all
+/// domain state is in the store
+///
+/// A restart forgets stall tracking, so a stall that outlives the restart
+/// alerts again once `after` passes, whatever the cooldown
 pub(crate) struct QueueState<P> {
     args: QueueArgs<P>,
     /// Shared with the store's [`QueueWake`]
@@ -157,6 +180,7 @@ pub(crate) struct QueueState<P> {
     timer: AbortHandle,
     notice: Option<AbortHandle>,
     cleanups: HashMap<TaskId, AbortHandle>,
+    stalls: HashMap<ResourceId, StallWatch>,
 }
 
 impl<P> Drop for QueueState<P> {
@@ -197,6 +221,7 @@ impl<P: RunProcesses> Actor for QueueActor<P> {
             timer,
             notice: None,
             cleanups: HashMap::new(),
+            stalls: HashMap::new(),
         })
     }
 
@@ -294,10 +319,13 @@ async fn reconcile<P: RunProcesses>(
     let mut memory_waits = decisions.memory_waits.clone();
     // a job refused below keeps its place, so jobs behind it in this pass
     // cannot start into its room
+    // GPUs that got a run this pass, which are no longer stalled
+    let mut started = Vec::new();
     let mut held_back = 0;
     for launch in &decisions.launches {
         let Some(&peak) = peaks.get(&launch.job) else {
             launch_job(args, launch.job, launch.resource).await?;
+            started.push(launch.resource);
             continue;
         };
         // a task may have taken room since the read, so the grant checks again
@@ -318,13 +346,66 @@ async fn reconcile<P: RunProcesses>(
             grant: Grant::Job(launch.job),
         })?;
         launched?;
+        started.push(launch.resource);
     }
-    args.memory.cast(MemoryMsg::JobsWaiting {
-        jobs: JobMemory {
-            waits: memory_waits,
-            holds: decisions.memory_holds.clone(),
-        },
-    })?;
+    let levels: HashMap<JobId, Priority> = snapshot
+        .queue
+        .iter()
+        .map(|job| (job.id, job.priority))
+        .collect();
+    let at_level = |job: &JobId| levels.get(job).copied().unwrap_or_default();
+    let jobs = JobMemory {
+        waits: memory_waits
+            .into_iter()
+            .map(|(job, value)| {
+                let priority = at_level(&job);
+                (job, AtLevel { priority, value })
+            })
+            .collect(),
+        holds: decisions
+            .memory_holds
+            .iter()
+            .map(|(job, value)| {
+                let priority = at_level(job);
+                (
+                    *job,
+                    AtLevel {
+                        priority,
+                        value: value.clone(),
+                    },
+                )
+            })
+            .collect(),
+    };
+    // CI runs are tasks too: one at or below a GPU job that waits for memory
+    // waits with the undeclared tasks, decided in this same pass
+    let ci_yields_to = jobs.yields_to(Priority::Low).and_then(|wait| match wait {
+        TaskMemoryWait::GpuJob { priority, .. } => Some(priority),
+        _ => None,
+    });
+    if let Some(alerts) = &args.stall {
+        let now = args.clock.now();
+        let idle = idle_gpus(&snapshot);
+        state
+            .stalls
+            .retain(|id, _| snapshot.resources.iter().any(|gpu| gpu.id == *id));
+        for resource in &snapshot.resources {
+            let gpu = idle
+                .iter()
+                .find(|gpu| gpu.resource == resource.id)
+                .filter(|gpu| gpu.stalled() && !started.contains(&gpu.resource));
+            let watch = state.stalls.entry(resource.id).or_default();
+            let Some(due) = watch.observe(gpu.is_some(), now, &alerts.config) else {
+                continue;
+            };
+            if let Some(gpu) = gpu
+                && let Err(error) = send_stall_alert(args, alerts, gpu, due, &jobs).await
+            {
+                tracing::warn!(gpu = %gpu.name, "GPU stall alert: {error}");
+            }
+        }
+    }
+    args.memory.cast(MemoryMsg::JobsWaiting { jobs })?;
     if let Some(stop) = decisions.preemption {
         let committed = call(&args.store, |reply| StoreMsg::QueueStop {
             stop,
@@ -383,13 +464,91 @@ async fn reconcile<P: RunProcesses>(
 
     // ci runs last and only logs, so a CI fault never skips GPU preemption
     // or blocked-job notices
-    match schedule_ci(&state.args).await {
+    match schedule_ci(&state.args, ci_yields_to).await {
         Ok(ci) => Ok(pace.min(ci)),
         Err(error) => {
             tracing::warn!("ci schedule: {error}");
             Ok(Pace::Poll)
         }
     }
+}
+
+/// Queue one stall alert for `gpu` to the configured thread
+///
+/// The alert goes through the scheduled message store, due now, so delivery
+/// retries and survives a daemon restart like any `message send --in`. Its
+/// source is the daemon itself, a thread id no session holds, since the
+/// target is usually the very thread that submitted the job
+async fn send_stall_alert<P>(
+    args: &QueueArgs<P>,
+    alerts: &StallAlerts,
+    gpu: &IdleGpu,
+    due: StallDue,
+    jobs: &JobMemory,
+) -> Result<(), AppError> {
+    let Some(&first) = gpu.waiting.first() else {
+        return Ok(());
+    };
+    let record = call(&args.store, |reply| StoreMsg::QueueJob { id: first, reply })
+        .await?
+        .ok_or_else(|| AppError::Internal {
+            message: format!("queued job {first} has no record"),
+        })?;
+    let name = record.spec.name.to_string();
+    let head = StalledHead {
+        job: first,
+        name: &name,
+        priority: record.priority,
+        mem_peak: record.spec.mem_peak,
+        memory_wait: jobs.waits.get(&first).map(|wait| &wait.value),
+    };
+    let body = alert_body(
+        &alerts.machine_name,
+        gpu,
+        due,
+        &head,
+        alerts.config.cooldown,
+    );
+    let message_id = MessageId::new();
+    let request = ScheduleMessageRequest {
+        api_version: API_VERSION,
+        deliver_at: args.clock.now(),
+        request: MessageSendRequest {
+            api_version: API_VERSION,
+            message_id,
+            target: MessageTarget::Reference {
+                machine: alerts
+                    .config
+                    .machine
+                    .clone()
+                    .unwrap_or_else(|| alerts.machine_name.clone()),
+                reference: alerts.config.thread.clone(),
+                carried_by: None,
+            },
+            source: MessageSourceSelector::Thread {
+                thread: ThreadId(args.machine.as_uuid()),
+            },
+            body,
+            reply_to: None,
+            conversation_id: message_id.as_uuid(),
+            active_turn: ActiveTurn::Queue,
+        },
+    };
+    request.validate()?;
+    call(&args.store, |reply| StoreMsg::ScheduleMessage {
+        request,
+        now: args.clock.now(),
+        reply,
+    })
+    .await?;
+    tracing::info!(
+        gpu = %gpu.name,
+        job = %first,
+        stalled_secs = due.stalled_for.as_secs(),
+        "GPU stall alert queued for {}",
+        alerts.config.thread
+    );
+    Ok(())
 }
 
 /// Kill CI runs past their limit, then start CI jobs on free slots while the
@@ -400,9 +559,16 @@ async fn reconcile<P: RunProcesses>(
 /// retired slots still finish their runs. CI jobs only `wait`, so `decide`
 /// never asks to preempt one, and CI jobs have no blocked notices
 ///
+/// A CI run is a task without a declared peak, so while a GPU job at its
+/// level or higher waits for memory on a free GPU (`yields_to`), it waits
+/// as such tasks do; runs already started are left alone
+///
 /// Returns [`Pace::Poll`] while a queued CI job has a free slot, since the
 /// admission gauge reads the disk, and otherwise the next `kill_after`
-async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<Pace, AppError> {
+async fn schedule_ci<P: RunProcesses>(
+    args: &QueueArgs<P>,
+    yields_to: Option<Priority>,
+) -> Result<Pace, AppError> {
     let expired = call(&args.store, |reply| StoreMsg::CiExpire {
         machine: args.machine,
         now: args.clock.now(),
@@ -458,7 +624,23 @@ async fn schedule_ci<P: RunProcesses>(args: &QueueArgs<P>) -> Result<Pace, AppEr
     }
     for pool in pools {
         let room = pool.room();
+        let level = |job: JobId| {
+            pool.snapshot
+                .queue
+                .iter()
+                .find(|view| view.id == job)
+                .map_or(Priority::default(), |view| view.priority)
+        };
         for launch in decide(&pool.snapshot).launches.into_iter().take(room) {
+            if let Some(gpu_level) = yields_to
+                && level(launch.job) <= gpu_level
+            {
+                tracing::debug!(
+                    job = %launch.job,
+                    "CI job waits for a {gpu_level} GPU job that waits for memory"
+                );
+                continue;
+            }
             launch_job(args, launch.job, launch.resource).await?;
         }
     }

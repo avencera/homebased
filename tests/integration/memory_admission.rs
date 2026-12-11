@@ -165,18 +165,34 @@ fn memory_admission_serves_in_order_and_holds_room_for_started_and_waiting_work(
         "{human}"
     );
 
-    // work without a peak is not gated
+    // work without a peak at the job's level would spend memory the job
+    // needs by an amount nothing bounds, so it waits too, naming the job
     let plain = h.submit(&Harness::task_spec(&["true"]));
-    h.wait_status(&plain, "succeeded");
+    eventually("the plain task never reported whom it yields to", || {
+        task(&h, &plain)["memory_wait"]["reason"] == "gpu_job"
+    });
+    let listed = task(&h, &plain);
+    assert_eq!(listed["status"], "held", "{listed}");
+    assert_eq!(listed["memory_wait"]["job"], big.to_string(), "{listed}");
+    assert_eq!(listed["memory_wait"]["priority"], "medium", "{listed}");
+    // a higher level goes ahead of the job, with or without a peak
+    let mut urgent = Harness::task_spec(&["true"]);
+    urgent["priority"] = json!("high");
+    let urgent = h.submit(&urgent);
+    h.wait_status(&urgent, "succeeded");
+    std::thread::sleep(Duration::from_secs(2));
     assert_eq!(task(&h, &small)["status"], "held");
+    assert_eq!(task(&h, &plain)["status"], "held");
 
-    // once memory frees, both start, in order, each within the room the other left
+    // once memory frees, the job starts first, then the tasks it held back,
+    // each within the room the other left
     cgroup.set_used(0);
     fs::remove_dir_all(&scope).unwrap();
     eventually("the big job never started", || {
         job_state(&h, big) == "active"
     });
     h.wait_status(&small, "running");
+    h.wait_status(&plain, "succeeded");
     assert_eq!(job_memory_wait(&h, big), Value::Null);
 
     // started work still claims the peak it has not reached yet
@@ -526,7 +542,7 @@ fn held_tasks_are_admitted_by_priority_then_submit_order() {
         .unwrap();
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("no longer waits for memory"), "{stderr}");
+    assert!(stderr.contains("is no longer held"), "{stderr}");
 
     cgroup.set_used(8 * GIB);
     h.wait_status(&first, "running");
@@ -542,10 +558,11 @@ fn held_tasks_are_admitted_by_priority_then_submit_order() {
 }
 
 #[test]
-fn a_priority_without_a_memory_peak_is_refused() {
+fn a_priority_for_a_task_on_another_machine_is_refused() {
     let h = Harness::new();
     let mut spec = Harness::task_spec(&["true"]);
     spec["priority"] = json!("high");
+    spec["machine"] = json!("elsewhere");
     let path = h.home.join("priority.json");
     fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
     let refused = h
@@ -556,7 +573,7 @@ fn a_priority_without_a_memory_peak_is_refused() {
         .unwrap();
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("needs mem_peak"), "{stderr}");
+    assert!(stderr.contains("needs a task that runs here"), "{stderr}");
 }
 
 #[cfg(target_os = "linux")]

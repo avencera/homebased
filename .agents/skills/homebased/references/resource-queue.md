@@ -98,7 +98,7 @@ Omit `machine` for local, or set a Fleet name/UUID; paths and executables must e
 | `workload` or `steps` | Exactly one: single workload or 1–32 ordered `task`/`container` steps |
 | `gpu_idle` | Optional: `"off"`, or `{"after": "10m", "util_below": 5}` (positive duration, 1–100%). Omit for machine defaults |
 | `after` | Optional: 1–16 task or job UUIDs submitted here (merged with `--after`; never run task UUIDs) |
-| `mem_peak` | Optional: peak host memory in GiB (Linux queue machines only; same as `--mem-peak`; refused if over bar or for CI jobs) |
+| `mem_peak` | Optional: peak host memory in GiB (Linux queue machines only; same as `--mem-peak`; refused if over bar or for CI jobs). Size it from the last run's observed host memory peak (`resource job show`) + ~10%, and keep it well under the bar: a peak equal to the whole bar starts only when nothing else holds memory. While the job waits for memory on a free GPU, peak-less tasks and CI jobs at its level or lower wait too |
 | `hold_room` | Optional (default `false`, requires `mem_peak`, same as `--hold-room`): while next in line for a busy GPU, reserves the delta above the running job's `mem_peak` from CPU tasks (full peak once that run ends). Shown as `memory_holds` in `resource jobs` |
 
 Task steps are argv arrays (no shell; use `sh -c` explicitly). Container fields match [submit.md](submit.md). Specs using newer fields (`hold`, `gpu_idle`, `mem_peak`, `hold_room`) fail with `cluster_protocol_incompatible` on outdated queue machines.
@@ -153,6 +153,11 @@ Then run `resource job cancel <job>`. Checkpoints in `<home>/jobs/<job>/state/` 
 - Large `first_busy_after_secs` -> slow startup (data loading/tokenizing); move prep to a CPU task.
 - `mem_peak_mib` vs `mem_total_mib` -> headroom for larger batch size, or cause of OOM.
 - Check each metric's `coverage_pct` (treat low coverage as partial) and `status: "unavailable"` (`reason`). Numbers are device-level.
+- `brief` ends with the run's observed host memory peak (`runs[].host_memory` in `resource job show --json`: `observed_bytes`, `declared`, `over_declared`); `WARNING ... raise mem_peak` means it passed `mem_peak` by more than 15%, so raise `mem_peak` before resubmitting. It is sampled every 10s, so treat it as a floor.
+
+### Act on a GPU stall message
+
+With `[resource.gpu_stall]` set in the queue machine's config (`thread`, optional `machine`, `after` default `5m`, `cooldown` default `30m`), the daemon messages that thread (a direct message, never a push notification) when a GPU has had no run for `after` while queued jobs could use it, then at most once per `cooldown`. The message names the GPU, the first job in line, and why it waits. For `waiting for memory`, check `homebased queue` and `homebased ls` on that machine for what holds the memory; lower an oversized `mem_peak` by cancelling and resubmitting the job (a peak equal to the bar rarely starts), or move it with `resource job move`. Do not cancel other people's running work to make room without asking. Reply to the user or your parent only if you cannot resolve it.
 
 ## Run GPU work on a Mac
 

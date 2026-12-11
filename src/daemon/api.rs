@@ -301,12 +301,15 @@ where
             envelope.coalesce,
             spec.machine.is_some(),
         )?;
-        // priority orders only memory admission, so without a peak it would do nothing
-        if envelope.priority.is_some() && envelope.mem_peak.is_none() {
+        // priority orders only this machine's memory admission, which a task
+        // that runs on another machine never meets
+        if envelope.priority.is_some() && spec.machine.is_some() {
             return Err(AppError::InvalidSpec {
                 pointer: "/priority".into(),
                 value: serde_json::json!(envelope.priority),
-                message: "priority orders tasks waiting for memory, so it needs mem_peak".into(),
+                message: "priority orders tasks at this machine's memory gate, so it needs a \
+                          task that runs here"
+                    .into(),
             });
         }
         // a caller without its own request UUID gets a fresh one, so every task has a retry identity
@@ -619,14 +622,11 @@ pub(super) async fn local_task_summaries(
     Ok(tasks)
 }
 
-/// Why a held task with a peak waits for memory, from the last release pass
+/// Why a held task waits at the memory gate, from the last release pass
 pub(crate) async fn memory_wait(
     state: &AppState,
     summary: &TaskSummary,
-) -> Result<Option<crate::memory::MemoryWait>, AppError> {
-    if summary.mem_peak.is_none() {
-        return Ok(None);
-    }
+) -> Result<Option<crate::memory::TaskMemoryWait>, AppError> {
     let task = summary.id;
     call(&state.memory, |reply| MemoryMsg::TaskWait { task, reply }).await
 }
@@ -958,13 +958,13 @@ async fn set_priority(
     match change {
         PriorityChange::Changed => Ok(Json(json!({ "id": id, "priority": priority }))),
         PriorityChange::NoRoute => Err(AppError::RouteNotFound { task: id }),
-        PriorityChange::NoPeak => Err(AppError::Usage {
+        PriorityChange::Remote => Err(AppError::Usage {
             message: format!(
-                "task {id} was submitted without mem_peak, so it never waits for memory"
+                "task {id} runs on another machine, so it never meets this machine's memory gate"
             ),
         }),
         PriorityChange::NotWaiting => Err(AppError::Usage {
-            message: format!("task {id} no longer waits for memory, so its priority cannot change"),
+            message: format!("task {id} is no longer held, so its priority cannot change"),
         }),
     }
 }

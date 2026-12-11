@@ -209,6 +209,29 @@ impl ReleaseTerms {
     }
 }
 
+/// Why a route may start held at this machine's memory gate beyond its
+/// release terms
+///
+/// The daemon decides it at submit, not the caller, so like the priority it
+/// is no part of the retry identity: a retry keeps the saved route
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GateHold {
+    /// Only its release terms can hold it
+    #[default]
+    Terms,
+    /// It runs here without a peak while a GPU job at its level or higher
+    /// waits for memory, so it waits at the gate until nothing it yields to
+    /// still waits
+    YieldsToGpuJob,
+}
+
+impl GateHold {
+    /// Stored form in `origin_routes.gate_hold`
+    pub(crate) fn stored(self) -> bool {
+        matches!(self, Self::YieldsToGpuJob)
+    }
+}
+
 /// One origin route that was held, or may be, with the dependencies it was submitted with
 ///
 /// The store saves the dependencies beside the route, like its spec, so they

@@ -46,7 +46,7 @@ pub use dependency::{HeldCancel, PriorityChange, UnlaunchedTask};
 pub(crate) use events::EventRetentionBatch;
 pub use identity::{IdentityError, InsertedOriginRoute, OwedTarget};
 pub use lifecycle::CancelResult;
-pub use memory::PeakChange;
+pub use memory::{PeakChange, SampledRun};
 pub use pool::{PoolInsert, StoredActivity};
 pub use presentation::{TaskMemory, TaskOwners, TaskPresentation};
 pub(crate) use retention::{

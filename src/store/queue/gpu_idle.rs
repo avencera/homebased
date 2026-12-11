@@ -453,6 +453,8 @@ impl Store {
         let gpu_uuid = self.run_gpu_uuid(run.task)?;
         let watch = self.gpu_idle_watch(run.task)?;
         let controls = self.gpu_idle_controls(run.job)?;
+        let declared = self.job(run.job)?.and_then(|job| job.spec.mem_peak);
+        let host_memory = self.host_memory(run.task, declared)?;
         let summary = GpuSummary::build(&SummaryInput {
             attempt: run.task,
             run_number: run.run_number.get(),
@@ -463,6 +465,7 @@ impl Store {
             watch: watch.as_ref(),
             end_reading: end_reading.as_ref(),
             controls: &controls,
+            host_memory,
         });
         self.conn.execute(
             "UPDATE resource_run_history SET gpu_summary_json = ?2 WHERE task_id = ?1",

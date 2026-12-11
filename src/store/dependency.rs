@@ -447,7 +447,8 @@ pub(super) fn dependent_routes_sql(filter: &str) -> String {
         "SELECT task_id,route_json,after_json,after_rule,wait_for_machine,
                 COALESCE(lowered_peak_mib, mem_peak_mib),priority
          FROM origin_routes
-         WHERE (after_json IS NOT NULL OR wait_for_machine = 1 OR mem_peak_mib IS NOT NULL)
+         WHERE (after_json IS NOT NULL OR wait_for_machine = 1 OR mem_peak_mib IS NOT NULL
+                OR gate_hold = 1)
            AND json_valid(route_json) AND {filter}
          ORDER BY task_id"
     )
@@ -471,8 +472,8 @@ pub enum PriorityChange {
     Changed,
     /// This machine accepted no submit for the task
     NoRoute,
-    /// The task was submitted without a peak, so it never waits for memory
-    NoPeak,
+    /// The task runs on another machine, so it never meets this machine's memory gate
+    Remote,
     /// The task already left the wait: released, launched, or ended
     NotWaiting,
 }
@@ -492,10 +493,10 @@ impl Store {
         self.dependent_routes(super::schema::HELD_ROUTE)
     }
 
-    /// Set the level a task waiting for memory is admitted at
+    /// Set the level a held task is admitted at by this machine's memory gate
     ///
-    /// Only a route still held and waiting, with a peak, changes; otherwise
-    /// the result says why it did not
+    /// Only a route still held and waiting that runs on this machine changes;
+    /// otherwise the result says why it did not
     pub fn set_held_priority(
         &self,
         task: TaskId,
@@ -503,7 +504,9 @@ impl Store {
     ) -> Result<PriorityChange, AppError> {
         let changed = self.conn.execute(
             "UPDATE origin_routes SET priority = ?2
-             WHERE task_id = ?1 AND mem_peak_mib IS NOT NULL
+             WHERE task_id = ?1
+               AND json_extract(route_json, '$.origin_machine')
+                   = json_extract(route_json, '$.execution_machine')
                AND json_extract(route_json, '$.submission.type') = 'held'
                AND json_extract(route_json, '$.submission.phase.type') = 'waiting'",
             params![task.to_string(), priority.rank()],
@@ -512,18 +515,20 @@ impl Store {
             return Ok(PriorityChange::Changed);
         }
 
-        let peak: Option<Option<i64>> = self
+        let local: Option<bool> = self
             .conn
             .query_row(
-                "SELECT mem_peak_mib FROM origin_routes WHERE task_id = ?1",
+                "SELECT json_extract(route_json, '$.origin_machine')
+                     = json_extract(route_json, '$.execution_machine')
+                 FROM origin_routes WHERE task_id = ?1",
                 [task.to_string()],
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(match peak {
+        Ok(match local {
             None => PriorityChange::NoRoute,
-            Some(None) => PriorityChange::NoPeak,
-            Some(Some(_)) => PriorityChange::NotWaiting,
+            Some(false) => PriorityChange::Remote,
+            Some(true) => PriorityChange::NotWaiting,
         })
     }
 
@@ -589,7 +594,8 @@ impl Store {
         })
     }
 
-    /// Routes that may be held: those with dependencies, and those that wait for their machine
+    /// Routes that may be held: those with dependencies, a machine wait, a
+    /// peak, or a hold at the memory gate
     fn dependent_routes(&self, filter: &str) -> Result<Vec<DependentRoute>, AppError> {
         let mut statement = self.conn.prepare(&dependent_routes_sql(filter))?;
         let rows = statement
@@ -899,7 +905,7 @@ mod tests {
     use crate::queue::Priority;
     use crate::store::Store;
     use crate::submission::{
-        CallbackContext, HeldPhase, NewHeldRoute, OriginRoute, ReleaseTerms, RequestId,
+        CallbackContext, GateHold, HeldPhase, NewHeldRoute, OriginRoute, ReleaseTerms, RequestId,
         SubmissionState,
     };
 
@@ -1333,7 +1339,13 @@ mod tests {
         let mut newer_terms = machine_terms(Some("fleet-update"));
         newer_terms.after = Some(Dependencies::new(vec![older.task.into()]).unwrap());
         let inserted = store
-            .insert_origin_route_admitting(&newer, &newer_terms, Priority::default(), true)
+            .insert_origin_route_admitting(
+                &newer,
+                &newer_terms,
+                Priority::default(),
+                GateHold::Terms,
+                true,
+            )
             .unwrap();
         assert_eq!(inserted.superseded, vec![older.task]);
 
