@@ -114,7 +114,7 @@ answered by the relay's front end, so a relay that answers it but cannot
 relay is caught by the 90-second guard below instead.
 
 This needs the borrowed-QAD field from homebased's iroh fork
-(`avencera/iroh`, on iroh 1.5). Stock iroh runs QAD against only the first
+(`avencera/iroh`, on iroh 1.7). Stock iroh runs QAD against only the first
 five relays in URL order, and the map has exactly five, n0's four and the
 private one.
 
