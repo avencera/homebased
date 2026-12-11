@@ -341,11 +341,12 @@ impl Store {
 
     /// Insert an origin route and, when `supersede_older` is set for an
     /// already-admitted held route, cancel older coalesced waiting routes for
+    /// the same key and execution machine atomically in the same transaction
     ///
     /// A route may also start held at the memory gate by `gate`, which, like
-    /// the priority, a retry does not compare. Only a route that runs on its
-    /// origin meets that gate
-    /// the same key and execution machine atomically in the same transaction
+    /// the priority, a retry does not compare. Only a held route that runs on
+    /// its origin without a peak can yield to a GPU job, since a peak waits
+    /// for room on its own
     pub fn insert_origin_route_admitting(
         &mut self,
         route: &OriginRoute,
@@ -386,6 +387,7 @@ impl Store {
         }
         if gate == GateHold::YieldsToGpuJob
             && (route.origin_machine != route.execution_machine
+                || terms.mem_peak.is_some()
                 || !matches!(route.submission, SubmissionState::Held { .. }))
         {
             return Err(IdentityError::Conflict);

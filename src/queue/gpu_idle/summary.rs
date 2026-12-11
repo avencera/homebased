@@ -865,6 +865,38 @@ mod tests {
         });
         let peak = summary.mem_peak_mib.unwrap();
         assert_eq!((peak.value, peak.covered_secs), (3072, 50));
+
+        // the brief ends with the run's host memory peak, flagged once it is
+        // more than 15% over the declared one
+        let declared = Some(crate::memory::MemPeak::parse("20").unwrap());
+        for (observed_gib, expected) in [
+            (18_u64, "; host memory peak 18.0G of its declared 20.0G"),
+            (
+                31,
+                "; WARNING host memory peak 31.0G, 55% over its declared mem_peak 20.0G: \
+                 raise mem_peak before the next run",
+            ),
+        ] {
+            let summary = GpuSummary::build(&SummaryInput {
+                attempt: TaskId::new(),
+                run_number: 2,
+                step: 0,
+                gpu_uuid: Some(&uuid),
+                started_at: Some(start),
+                ended_at: start + chrono::Duration::seconds(50),
+                watch: Some(&watch),
+                end_reading: None,
+                controls: &[],
+                host_memory: Some(crate::memory::HostMemoryPeak::new(
+                    observed_gib << 30,
+                    declared,
+                )),
+            });
+            assert_eq!(
+                summary.brief(),
+                format!("{}{expected}", summary.gpu_brief())
+            );
+        }
     }
 
     /// A Netdata agent that answers every data query with one row per 5

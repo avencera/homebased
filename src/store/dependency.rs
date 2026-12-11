@@ -441,15 +441,20 @@ fn unrecorded_outcome(route: &OriginRoute) -> Option<DependencyOutcome> {
 /// Held routes whose task never launched: held, cancelled, or refused
 const UNLAUNCHED: &str = "json_extract(route_json, '$.submission.type') IN ('held', 'rejected')";
 
+/// A route that may start held: with dependencies, a machine wait, a peak,
+/// or a hold at the memory gate behind a GPU job
+///
+/// Unqualified, so it reads `origin_routes` columns in a join with `tasks`
+const HOLDABLE_ROUTE: &str = "(after_json IS NOT NULL OR wait_for_machine = 1
+     OR mem_peak_mib IS NOT NULL OR gate_hold = 1)";
+
 /// The holdable routes that also match `filter`, in submit order
 pub(super) fn dependent_routes_sql(filter: &str) -> String {
     format!(
         "SELECT task_id,route_json,after_json,after_rule,wait_for_machine,
                 COALESCE(lowered_peak_mib, mem_peak_mib),priority
          FROM origin_routes
-         WHERE (after_json IS NOT NULL OR wait_for_machine = 1 OR mem_peak_mib IS NOT NULL
-                OR gate_hold = 1)
-           AND json_valid(route_json) AND {filter}
+         WHERE {HOLDABLE_ROUTE} AND json_valid(route_json) AND {filter}
          ORDER BY task_id"
     )
 }
@@ -532,20 +537,20 @@ impl Store {
         })
     }
 
-    /// Local tasks submitted with dependencies whose committed rows still wait for a worker
+    /// Local tasks released from a hold whose committed rows still wait for a worker
     ///
     /// A released task has no caller to retry its launch, so its origin
     /// resumes it, as a submit retry resumes an ordinary one. A row stays
     /// queued until its worker claims it, so a task here never ran
     pub fn unstarted_dependent_tasks(&self) -> Result<Vec<TaskId>, AppError> {
-        let mut statement = self.conn.prepare(
+        let mut statement = self.conn.prepare(&format!(
             "SELECT r.task_id FROM origin_routes r JOIN tasks t ON t.id = r.task_id
-             WHERE r.after_json IS NOT NULL AND t.status = 'queued' AND json_valid(r.route_json)
+             WHERE {HOLDABLE_ROUTE} AND t.status = 'queued' AND json_valid(r.route_json)
                AND json_extract(r.route_json, '$.submission.type') = 'accepted'
                AND json_extract(r.route_json, '$.origin_machine')
                    = json_extract(r.route_json, '$.execution_machine')
              ORDER BY r.task_id",
-        )?;
+        ))?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -959,6 +964,54 @@ mod tests {
             }
             other => panic!("expected a terminal callback, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_route_yields_to_a_gpu_job_only_when_it_runs_here_without_a_peak() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        let machine = MachineId::new();
+        let local = || {
+            let mut route = held_route(machine);
+            route.origin_machine = machine;
+            route.spec.machine = None;
+            route
+        };
+        let none = ReleaseTerms::default();
+        let peak = ReleaseTerms {
+            mem_peak: Some(crate::memory::MemPeak::parse("1").unwrap()),
+            ..ReleaseTerms::default()
+        };
+        let mut insert = |route: &OriginRoute, terms: &ReleaseTerms, gate| {
+            store.insert_origin_route_admitting(route, terms, Priority::Low, gate, false)
+        };
+        // nothing else holds a route without terms
+        assert!(insert(&local(), &none, GateHold::Terms).is_err());
+        // a remote route never meets this machine's gate
+        assert!(insert(&held_route(machine), &none, GateHold::YieldsToGpuJob).is_err());
+        // a peak waits for room on its own
+        assert!(insert(&local(), &peak, GateHold::YieldsToGpuJob).is_err());
+
+        let route = local();
+        insert(&route, &none, GateHold::YieldsToGpuJob).unwrap();
+        // the release loop reads it with the routes its terms hold
+        let held = store.held_routes().unwrap();
+        let tasks: Vec<TaskId> = held.iter().map(|held| held.route.task).collect();
+        assert_eq!(tasks, [route.task]);
+        assert_eq!((held[0].mem_peak, held[0].priority), (None, Priority::Low));
+
+        // a retry returns the saved route, whatever the gate would decide now
+        let retried = store
+            .insert_origin_route_at(&route, &none, Priority::High)
+            .unwrap();
+        assert_eq!(retried.task, route.task);
+        assert_eq!(store.held_routes().unwrap()[0].priority, Priority::Low);
+        // its level changes while it waits
+        assert_eq!(
+            store.set_held_priority(route.task, Priority::High).unwrap(),
+            super::PriorityChange::Changed
+        );
+        assert_eq!(store.held_routes().unwrap()[0].priority, Priority::High);
     }
 
     #[test]

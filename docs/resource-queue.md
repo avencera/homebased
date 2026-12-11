@@ -211,7 +211,8 @@ cooldown = "30m"      # least time between two alerts about one GPU
 ```
 
 Without `thread` there are no stall alerts, and a section that sets other keys
-without it fails to load. An alert is a direct message to that thread, queued
+without it fails to load, as does a blank `thread`, one over 4096 bytes, or a
+`machine` that is neither a machine name nor a machine UUID. An alert is a direct message to that thread, queued
 behind its running turn like `homebased message send`, never a push
 notification. It names the GPU, how long it stalled, how many jobs wait for it,
 and the first in line with its level, `mem_peak`, and why it waits, such as

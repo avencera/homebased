@@ -26,12 +26,14 @@ pub struct TaskOwners {
     pub execution_machine: MachineId,
 }
 
-/// The memory a task declared at submit, which it holds against the memory
-/// bar from its release until it ends
+/// How a task meets this machine's memory gate: any task that runs on its
+/// origin, or one that declared a peak
+///
+/// A peak is held against the memory bar from release until the task ends
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskMemory {
-    /// Its declared peak
-    pub peak: MemPeak,
+    /// Its declared peak, if it gave one
+    pub peak: Option<MemPeak>,
     /// Its level among tasks waiting for memory
     pub priority: Priority,
 }
@@ -330,9 +332,11 @@ fn presentation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskPresen
     };
     let peak = super::identity::stored_mem_peak(mem_peak_mib)
         .map_err(|error| conversion_error(4, error))?;
-    // a route without a peak still has a priority, which then orders nothing
-    let memory = match (peak, priority_rank) {
-        (Some(peak), Some(rank)) => Some(TaskMemory {
+    // a remote route without a peak never meets this machine's gate, so its
+    // saved priority orders nothing
+    let runs_here = owners.is_some_and(|owners| owners.origin_machine == owners.execution_machine);
+    let memory = match priority_rank {
+        Some(rank) if peak.is_some() || runs_here => Some(TaskMemory {
             peak,
             priority: super::identity::stored_priority(rank)
                 .map_err(|error| conversion_error(5, error))?,

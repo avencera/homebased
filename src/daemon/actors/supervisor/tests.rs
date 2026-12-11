@@ -98,6 +98,7 @@ async fn direct_launch_still_starts_its_command() {
         admission: crate::store::LocalAdmission::Submitted {
             request: RequestId::new(),
             after: None,
+            priority: crate::queue::Priority::default(),
         },
         reply,
     })
@@ -152,6 +153,7 @@ async fn resume_local_starts_a_committed_row_whose_launch_stopped() {
         admission: crate::store::LocalAdmission::Submitted {
             request: RequestId::new(),
             after: None,
+            priority: crate::queue::Priority::default(),
         },
         codex: CallbackExecutable::available("/bin/echo".into()),
         reply,
@@ -224,6 +226,7 @@ async fn direct_launch_keeps_an_unresolved_callback_codex_unavailable() {
         admission: crate::store::LocalAdmission::Submitted {
             request: RequestId::new(),
             after: None,
+            priority: crate::queue::Priority::default(),
         },
         reply,
     })
@@ -312,8 +315,21 @@ fn shell_task(script: &str) -> (TaskRow, NormalizedSpec) {
     (row, spec)
 }
 
-/// Save the waiting held route a local submit with `after` saves for this task
-fn save_held_local_route(home: &Home, row: &TaskRow, spec: &NormalizedSpec) -> RequestId {
+/// What a local submit held its route on
+#[derive(Debug, Clone, Copy)]
+enum HeldOn {
+    After,
+    Peak,
+    GpuJob,
+}
+
+/// Save the waiting held route a local submit held on `held` saves for this task
+fn save_held_local_route(
+    home: &Home,
+    row: &TaskRow,
+    spec: &NormalizedSpec,
+    held: HeldOn,
+) -> RequestId {
     let machine = load_or_create_machine_id(home).unwrap();
     let request = RequestId::new();
     let route = OriginRoute::new_held(crate::submission::NewHeldRoute {
@@ -328,16 +344,24 @@ fn save_held_local_route(home: &Home, row: &TaskRow, spec: &NormalizedSpec) -> R
         },
         spec: spec.clone(),
     });
-    let after = crate::dependency::Dependencies::of_tasks(&[TaskId::new()]).unwrap();
+    let mut terms = crate::submission::ReleaseTerms::default();
+    let mut gate = crate::submission::GateHold::Terms;
+    match held {
+        HeldOn::After => {
+            terms.after =
+                Some(crate::dependency::Dependencies::of_tasks(&[TaskId::new()]).unwrap());
+        }
+        HeldOn::Peak => terms.mem_peak = Some(crate::memory::MemPeak::parse("1").unwrap()),
+        HeldOn::GpuJob => gate = crate::submission::GateHold::YieldsToGpuJob,
+    }
     Store::open(&home.db_path())
         .unwrap()
-        .insert_origin_route_with(
+        .insert_origin_route_admitting(
             &route,
-            &crate::submission::ReleaseTerms {
-                after: Some(after.clone()),
-                machine_wait: None,
-                mem_peak: None,
-            },
+            &terms,
+            crate::queue::Priority::default(),
+            gate,
+            false,
         )
         .unwrap();
     request
@@ -362,12 +386,20 @@ async fn release_launch(
 async fn startup_launches_a_released_task_whose_worker_never_started() {
     let _guard = SUPERVISOR_TEST_LOCK.lock().await;
     configure_task_runner();
+    // a peak or a hold behind a GPU job releases a task with no `after`, and
+    // a restart must launch it rather than call it lost
+    for held in [HeldOn::After, HeldOn::Peak, HeldOn::GpuJob] {
+        relaunches_after_restart(held).await;
+    }
+}
+
+async fn relaunches_after_restart(held: HeldOn) {
     let directory = tempdir().unwrap();
     let home = Home::resolve(Some(directory.path().to_path_buf())).unwrap();
     home.ensure().unwrap();
     let (row, spec) = shell_task("echo released");
     let id = row.id;
-    let request = save_held_local_route(&home, &row, &spec);
+    let request = save_held_local_route(&home, &row, &spec, held);
     // the release committed its row, then the daemon stopped before the worker started
     home.prepare_task(id).unwrap();
     Store::open(&home.db_path())
@@ -400,7 +432,7 @@ async fn startup_launches_a_released_task_whose_worker_never_started() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.status(), ProcessStatus::Succeeded);
+    assert_eq!(row.status(), ProcessStatus::Succeeded, "{held:?}");
 
     drop(runner_lock);
     stop_supervisor(supervisor, handle).await;
@@ -419,7 +451,7 @@ async fn a_resent_release_leaves_the_running_task_and_its_files_alone() {
         gate.display()
     ));
     let id = row.id;
-    let request = save_held_local_route(&home, &row, &spec);
+    let request = save_held_local_route(&home, &row, &spec, HeldOn::After);
     let (supervisor, handle) = SupervisorActor::spawn(
         None,
         SupervisorActor,
@@ -447,6 +479,7 @@ async fn a_resent_release_leaves_the_running_task_and_its_files_alone() {
         admission: crate::store::LocalAdmission::Submitted {
             request: RequestId::new(),
             after: None,
+            priority: crate::queue::Priority::default(),
         },
         reply,
     })

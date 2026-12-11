@@ -28,7 +28,11 @@ loses a process, and every 30 seconds; growth smaller than that counts at the
 next read, so the room a task leaves promised is never understated. Items wait in a fixed order: tasks by `priority`, in submit
 order within a level, and each GPU queue job, in serving order, ahead of the
 tasks at its own level or lower, so a `high` task goes ahead of a `medium` job
-that waits for memory and a `medium` or `low` task waits behind it. A
+that waits for memory and a `medium` or `low` task waits behind it. The order
+runs one way only: a task waiting for room holds nothing back from GPU jobs.
+A job starts once its peak fits beside the memory in use, the claims of
+started work, and the room the jobs ahead of it hold, so a `medium` job that
+fits starts even while a `high` task waits for more room than is free. Otherwise a
 waiting item keeps its room, so smaller work behind it cannot start ahead of it
 and keep it waiting. A job whose GPU is busy keeps no room until the GPU is
 free, unless it was submitted with `--hold-room` (`hold_room` in the spec):
@@ -95,7 +99,7 @@ so `/dev/shm` pages the run maps count and pages its forked workers share
 count once. `resource job show` prints it under each run:
 
 ```text
-  host memory peak 31.0G, 55% over its declared mem_peak 20.0G: raise mem_peak before the next run
+  WARNING host memory peak 31.0G, 55% over its declared mem_peak 20.0G: raise mem_peak before the next run
 ```
 
 `--json` gives it as `runs[].host_memory` with `observed_bytes`, `declared`

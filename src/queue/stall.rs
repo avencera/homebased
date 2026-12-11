@@ -7,26 +7,107 @@
 //! stalled. A stall that clears and comes back within the cooldown sends
 //! nothing new. Nothing here performs I/O
 
+use std::fmt;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use serde::{Serialize, Serializer};
 
 use super::schedule::Snapshot;
 use super::{JobId, Priority, ResourceId, ResourceName};
+use crate::machine::{MachineId, MachineName};
 use crate::memory::{MemPeak, MemoryWait};
+use crate::message::MESSAGE_REFERENCE_MAX_BYTES;
 
 /// Default for how long a GPU may stall before the first alert
 pub const DEFAULT_AFTER: Duration = Duration::from_secs(5 * 60);
 /// Default for the least time between two alerts about one GPU
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
+/// The Fleet machine a stall alert goes to, as `message send --machine`
+/// takes it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertMachine {
+    /// A stable machine UUID
+    Id(MachineId),
+    /// A machine name
+    Name(MachineName),
+}
+
+impl AlertMachine {
+    /// Parse a machine UUID, or else a machine name
+    ///
+    /// # Errors
+    ///
+    /// Returns why `raw` is no machine name, such as being blank
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if let Ok(id) = raw.parse::<MachineId>() {
+            return Ok(Self::Id(id));
+        }
+        MachineName::parse(raw)
+            .map(Self::Name)
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl fmt::Display for AlertMachine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(id) => id.fmt(f),
+            Self::Name(name) => name.fmt(f),
+        }
+    }
+}
+
+impl Serialize for AlertMachine {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// The thread a stall alert goes to, as `message send --thread` takes it:
+/// trimmed, not blank, and no longer than a message reference may be
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct AlertThread(String);
+
+impl AlertThread {
+    /// Parse a thread reference
+    ///
+    /// # Errors
+    ///
+    /// Returns why `raw` cannot name a thread
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let reference = raw.trim();
+        if reference.is_empty() {
+            return Err("must not be empty".into());
+        }
+        if reference.len() > MESSAGE_REFERENCE_MAX_BYTES {
+            return Err(format!("is over {MESSAGE_REFERENCE_MAX_BYTES} bytes"));
+        }
+        Ok(Self(reference.to_owned()))
+    }
+
+    /// The reference, trimmed
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AlertThread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Where and when stall alerts go, from `[resource.gpu_stall]`
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GpuStallConfig {
     /// Fleet machine of the thread; this machine when `None`
-    pub machine: Option<String>,
-    /// Any thread reference `homebased message send --thread` takes
-    pub thread: String,
+    pub machine: Option<AlertMachine>,
+    /// The thread its alerts go to
+    pub thread: AlertThread,
     /// How long a GPU stalls before the first alert
     pub after: Duration,
     /// Least time between two alerts about one GPU
@@ -222,7 +303,9 @@ mod tests {
 
     use chrono::{DateTime, TimeZone, Utc};
 
-    use super::{GpuStallConfig, IdleGpu, StallDue, StallWatch, StalledHead, alert_body};
+    use super::{
+        AlertThread, GpuStallConfig, IdleGpu, StallDue, StallWatch, StalledHead, alert_body,
+    };
     use crate::memory::{MemPeak, MemoryWait};
     use crate::queue::{JobId, Priority, ResourceId};
 
@@ -278,7 +361,7 @@ mod tests {
     fn config() -> GpuStallConfig {
         GpuStallConfig {
             machine: None,
-            thread: "thread_root".into(),
+            thread: AlertThread::parse("thread_root").unwrap(),
             after: Duration::from_secs(5 * 60),
             cooldown: Duration::from_secs(30 * 60),
         }

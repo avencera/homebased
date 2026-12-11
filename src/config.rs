@@ -19,6 +19,7 @@ use crate::fleet::address::{DashboardUrl, MachineAddress};
 use crate::machine::{MachineName, host_machine_name};
 use crate::notify::{Notify, NtfyConfig, NtfyTopic};
 use crate::power::{SleepPolicy, WaitingTasks};
+use crate::queue::stall::{AlertMachine, AlertThread};
 use crate::service::standing::{StandingName, StandingSpec};
 
 /// Environment variable that selects the config file
@@ -1053,14 +1054,15 @@ impl RawGpuStall {
             }
             return Ok(None);
         };
-        let thread = thread.trim().to_owned();
-        if thread.is_empty() {
-            return Err("resource.gpu_stall.thread must not be empty".into());
-        }
+        let thread = AlertThread::parse(&thread)
+            .map_err(|error| format!("resource.gpu_stall.thread {error}"))?;
         let machine = self
             .machine
-            .map(|machine| machine.trim().to_owned())
-            .filter(|machine| !machine.is_empty());
+            .map(|machine| {
+                AlertMachine::parse(machine.trim())
+                    .map_err(|error| format!("resource.gpu_stall.machine: {error}"))
+            })
+            .transpose()?;
         let duration = |name: &str, raw: Option<String>, default| {
             raw.map_or(Ok(default), |raw| {
                 positive_duration(&format!("resource.gpu_stall.{name}"), &raw)
@@ -1646,7 +1648,7 @@ mod tests {
     fn gpu_stall_alerts_are_off_by_default_and_need_a_thread() {
         use std::time::Duration;
 
-        use crate::queue::stall::GpuStallConfig;
+        use crate::queue::stall::{AlertMachine, AlertThread, GpuStallConfig};
 
         assert_eq!(Config::parse("").unwrap().resource.gpu_stall, None);
         let defaults =
@@ -1655,7 +1657,7 @@ mod tests {
             defaults.resource.gpu_stall,
             Some(GpuStallConfig {
                 machine: None,
-                thread: "thread_a77b701a".into(),
+                thread: AlertThread::parse("thread_a77b701a").unwrap(),
                 after: Duration::from_secs(5 * 60),
                 cooldown: Duration::from_secs(30 * 60),
             })
@@ -1668,8 +1670,8 @@ mod tests {
         assert_eq!(
             custom.resource.gpu_stall,
             Some(GpuStallConfig {
-                machine: Some("forge".into()),
-                thread: "thread_root".into(),
+                machine: Some(AlertMachine::parse("forge").unwrap()),
+                thread: AlertThread::parse("thread_root").unwrap(),
                 after: Duration::from_secs(2 * 60),
                 cooldown: Duration::from_secs(60 * 60),
             })
@@ -1688,10 +1690,36 @@ mod tests {
                 "[resource.gpu_stall]\nthread = \"t\"\nntfy = true\n",
                 "ntfy",
             ),
+            (
+                "[resource.gpu_stall]\nthread = \"t\"\nmachine = \"  \"\n",
+                "resource.gpu_stall.machine: machine name must not be empty",
+            ),
+            (
+                "[resource.gpu_stall]\nthread = \"t\"\nmachine = \"Forge Box\"\n",
+                "resource.gpu_stall.machine",
+            ),
         ] {
             let error = Config::parse(text).unwrap_err();
             assert!(error.contains(message), "{text}: {error}");
         }
+        let long = format!(
+            "[resource.gpu_stall]\nthread = \"{}\"\n",
+            "t".repeat(crate::message::MESSAGE_REFERENCE_MAX_BYTES + 1)
+        );
+        let error = Config::parse(&long).unwrap_err();
+        assert!(
+            error.contains("resource.gpu_stall.thread is over 4096 bytes"),
+            "{error}"
+        );
+        // a machine UUID names the machine as well as its name does
+        let by_id = Config::parse(
+            "[resource.gpu_stall]\nthread = \"t\"\nmachine = \"01a24852-decd-721b-931f-461ec6441c15\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            by_id.resource.gpu_stall.unwrap().machine,
+            Some(AlertMachine::Id(_))
+        ));
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::domain::{ProcessStatus, TaskId, TaskRow};
 use crate::error::AppError;
 use crate::events::EventPayload;
 use crate::machine::MachineId;
+use crate::queue::Priority;
 use crate::spec::NormalizedSpec;
 use crate::submission::{
     CallbackContext, CallbackExecutable, ExecutionRecord, ExecutorIdentity, HeldPhase, OriginRoute,
@@ -27,6 +28,9 @@ pub enum LocalAdmission {
         request: RequestId,
         /// Dependencies that had all succeeded when the request was admitted
         after: Option<Dependencies>,
+        /// Level it meets this machine's memory gate at, which `task show`
+        /// reports while it runs
+        priority: Priority,
     },
     /// A held route whose dependencies succeeded: accept the route saved at submit
     Released {
@@ -94,6 +98,7 @@ fn insert_local_task_records_on(
     machine: MachineId,
     request: RequestId,
     callback: &CallbackContext,
+    priority: Priority,
 ) -> Result<(), AppError> {
     validate_local_task_acceptance(row, spec, callback)?;
     insert_accepted_task_on(conn, row)?;
@@ -112,11 +117,12 @@ fn insert_local_task_records_on(
         last_settled_seq: 0,
     };
     conn.execute(
-        "INSERT INTO origin_routes (request_id,task_id,route_json) VALUES (?1,?2,?3)",
+        "INSERT INTO origin_routes (request_id,task_id,route_json,priority) VALUES (?1,?2,?3,?4)",
         params![
             request.0.to_string(),
             row.id.to_string(),
-            serde_json::to_string(&route)?
+            serde_json::to_string(&route)?,
+            priority.rank(),
         ],
     )?;
     accept_execution_on(conn, row, spec, machine, machine)?;
@@ -186,6 +192,7 @@ impl Store {
         let admission = LocalAdmission::Submitted {
             request,
             after: None,
+            priority: Priority::default(),
         };
         self.admit_local_task(row, spec, machine, &admission, codex)
     }
@@ -204,7 +211,11 @@ impl Store {
         codex: CallbackExecutable,
     ) -> Result<(), AppError> {
         match admission {
-            LocalAdmission::Submitted { request, after } => {
+            LocalAdmission::Submitted {
+                request,
+                after,
+                priority,
+            } => {
                 let callback = CallbackContext {
                     env: row.env.clone(),
                     cwd: row.cwd.clone(),
@@ -212,7 +223,7 @@ impl Store {
                 };
                 self.immediate(|| {
                     insert_local_task_records_on(
-                        &self.conn, row, spec, machine, *request, &callback,
+                        &self.conn, row, spec, machine, *request, &callback, *priority,
                     )?;
                     if let Some(after) = after {
                         self.conn.execute(

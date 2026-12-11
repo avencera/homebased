@@ -180,6 +180,21 @@ fn memory_admission_serves_in_order_and_holds_room_for_started_and_waiting_work(
     urgent["priority"] = json!("high");
     let urgent = h.submit(&urgent);
     h.wait_status(&urgent, "succeeded");
+    // it keeps its level after it starts, though it gave no peak
+    assert_eq!(task(&h, &urgent)["priority"], "high");
+    assert_eq!(h.show(&urgent)["priority"], "high");
+    assert_eq!(h.show(&urgent)["mem_peak"], Value::Null);
+    // raising a held task past the job releases it, and it runs at that level
+    let mut raised = Harness::task_spec(&["true"]);
+    raised["priority"] = json!("low");
+    let raised = h.submit(&raised);
+    eventually("the low task never reported whom it yields to", || {
+        task(&h, &raised)["memory_wait"]["reason"] == "gpu_job"
+    });
+    cli(&h, &["task", "priority", &raised, "high"]);
+    h.wait_status(&raised, "succeeded");
+    assert_eq!(task(&h, &raised)["priority"], "high");
+    assert_eq!(h.show(&raised)["priority"], "high");
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(task(&h, &small)["status"], "held");
     assert_eq!(task(&h, &plain)["status"], "held");

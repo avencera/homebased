@@ -1394,7 +1394,7 @@ fn an_idle_queue_sleeps_until_its_next_deadline_and_a_waiting_one_polls() {
 }
 
 #[tokio::test]
-async fn schedule_ci_offloads_gauge_read_and_launches_admitted_job() {
+async fn schedule_ci_offloads_gauge_read_and_launches_only_above_a_gpu_job_waiting_for_memory() {
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
 
@@ -1407,10 +1407,10 @@ async fn schedule_ci_offloads_gauge_read_and_launches_admitted_job() {
     use crate::daemon::actors::memory::{MemoryActor, MemoryArgs, MemoryLimits};
     use crate::error::AppError;
     use crate::fleet::protocol::ClusterProtocolVersion;
-    use crate::queue::CleanupFailure;
     use crate::queue::checkpoint::Checkpoint;
     use crate::queue::ci::{CiConfig, CommitFrom, CommitOrigin, JobClass, LoadLimit, SlotCapacity};
     use crate::queue::schedule::NoticeThresholds;
+    use crate::queue::{CleanupFailure, Priority};
     use crate::store::CancelResult;
 
     #[derive(Default)]
@@ -1523,7 +1523,13 @@ async fn schedule_ci_offloads_gauge_read_and_launches_admitted_job() {
         stall: None,
     };
 
-    let pace = schedule_ci(&args, None).await.unwrap();
+    // a medium or high GPU job waiting for memory keeps this medium CI job out
+    for gpu_level in [Priority::Medium, Priority::High] {
+        schedule_ci(&args, Some(gpu_level)).await.unwrap();
+        assert!(processes.launched.lock().unwrap().is_empty(), "{gpu_level}");
+    }
+    // a low one does not, since the CI job is above its level
+    let pace = schedule_ci(&args, Some(Priority::Low)).await.unwrap();
     assert_eq!(pace, Pace::Poll);
     assert_eq!(processes.launched.lock().unwrap().len(), 1);
 
@@ -1714,4 +1720,154 @@ async fn reconcile_batches_observations_across_executing_runs() {
     let _ = memory_handle.await;
     store.stop(None);
     let _ = store_handle.await;
+}
+
+#[tokio::test]
+async fn a_stall_alert_is_queued_as_a_message_to_the_configured_thread() {
+    use std::sync::Arc;
+
+    use ractor::Actor;
+
+    use super::{QueueArgs, StallAlerts, send_stall_alert};
+    use crate::clock::Clock;
+    use crate::config::MemoryConfig;
+    use crate::daemon::actors::StoreActor;
+    use crate::daemon::actors::memory::{
+        AtLevel, JobMemory, MemoryActor, MemoryArgs, MemoryLimits,
+    };
+    use crate::fleet::protocol::ClusterProtocolVersion;
+    use crate::memory::{MemPeak, MemoryWait};
+    use crate::message::MessageTarget;
+    use crate::queue::Priority;
+    use crate::queue::ci::{CiConfig, CommitFrom, CommitOrigin};
+    use crate::queue::schedule::NoticeThresholds;
+    use crate::queue::stall::{AlertMachine, AlertThread, GpuStallConfig, IdleGpu, StallDue};
+
+    const GIB: u64 = 1 << 30;
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+    home.ensure().unwrap();
+    let machine = MachineId::new();
+    let job = JobId::new();
+    let spec = JobSpec::parse_value(&json!({
+        "api_version": 1,
+        "thread": uuid::Uuid::now_v7(),
+        "name": "trace",
+        "cwd": dir.path(),
+        "priority": "medium",
+        "mem_peak": 40,
+        "preempt": { "mode": "wait" },
+        "steps": [{ "type": "task", "command": ["true"] }]
+    }))
+    .unwrap();
+    Store::open(&home.db_path())
+        .unwrap()
+        .submit_job(&NewJob {
+            id: job,
+            machine,
+            origin: machine,
+            spec,
+            env: TaskEnv {
+                path: "/bin:/usr/bin".into(),
+                home: dir.path().display().to_string(),
+            },
+            origin_protocol: ClusterProtocolVersion(1),
+            submitted_at: Some(Utc::now()),
+            placement: None,
+        })
+        .unwrap();
+
+    let (store, store_handle) = Actor::spawn(None, StoreActor, home.db_path().into())
+        .await
+        .unwrap();
+    let (memory, memory_handle) = Actor::spawn(
+        None,
+        MemoryActor,
+        MemoryArgs {
+            limits: MemoryLimits::new(&MemoryConfig::default()),
+            store: store.clone(),
+            machine,
+        },
+    )
+    .await
+    .unwrap();
+    let args = QueueArgs {
+        home: home.clone(),
+        machine,
+        store: store.clone(),
+        processes: Arc::new(()),
+        thresholds: NoticeThresholds::default(),
+        ci: CiConfig::default(),
+        commits: CommitOrigin {
+            from: CommitFrom::Remote,
+            program: PathBuf::from("/bin/true"),
+        },
+        memory: memory.clone(),
+        clock: Clock::System,
+        stall: None,
+    };
+    let alerts = StallAlerts {
+        config: GpuStallConfig {
+            machine: Some(AlertMachine::parse("root-box").unwrap()),
+            thread: AlertThread::parse("thread_root").unwrap(),
+            after: Duration::from_secs(5 * 60),
+            cooldown: Duration::from_secs(30 * 60),
+        },
+        machine_name: "forge".into(),
+    };
+    let gpu = IdleGpu {
+        resource: ResourceId::new(),
+        name: "gpu0".parse().unwrap(),
+        waiting: vec![job],
+    };
+    let mut jobs = JobMemory::default();
+    jobs.waits.insert(
+        job,
+        AtLevel {
+            priority: Priority::Medium,
+            value: MemoryWait::Room {
+                peak: MemPeak::parse("40").unwrap(),
+                free: 33 * GIB,
+                bar: 40 * GIB,
+            },
+        },
+    );
+    let due = StallDue {
+        stalled_for: Duration::from_secs(6 * 60),
+    };
+    send_stall_alert(&args, &alerts, &gpu, due, &jobs)
+        .await
+        .unwrap();
+
+    memory.stop(None);
+    memory_handle.await.unwrap();
+    store.stop(None);
+    store_handle.await.unwrap();
+
+    // one message, due now, to the configured thread on the configured machine
+    let queued = Store::open(&home.db_path())
+        .unwrap()
+        .scheduled_messages(false)
+        .unwrap();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    let message = &queued[0];
+    assert!(message.deliver_at <= Utc::now());
+    match &message.request.target {
+        MessageTarget::Reference {
+            machine,
+            reference,
+            carried_by,
+        } => assert_eq!(
+            (machine.as_str(), reference.as_str(), carried_by),
+            ("root-box", "thread_root", &None)
+        ),
+        other => panic!("expected a thread reference, got {other:?}"),
+    }
+    let body = &message.request.body;
+    assert!(
+        body.starts_with("GPU stall on forge: gpu0 has had no run for 6m"),
+        "{body}"
+    );
+    assert!(body.contains(&format!("job {job} \"trace\"")), "{body}");
+    assert!(body.contains("its peak is the whole bar"), "{body}");
 }

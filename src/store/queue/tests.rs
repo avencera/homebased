@@ -13,6 +13,7 @@ use crate::domain::{
 };
 use crate::error::AppError;
 use crate::machine::MachineId;
+use crate::memory::{HostMemoryPeak, MemPeak};
 use crate::queue::gpu::DetectedResource;
 use crate::queue::schedule::{NoticeThresholds, QueuedState, decide};
 use crate::queue::spec::JobSpec;
@@ -2794,4 +2795,49 @@ fn an_idle_ci_expiry_pass_reads_without_waiting_for_the_write_lock() {
     );
     assert_eq!(fixture.store.total_changes(), changes);
     writer.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn a_running_gpu_run_is_sampled_and_keeps_the_highest_host_memory_seen() {
+    const GIB: u64 = 1 << 30;
+    let f = Fixture::new();
+    let job = f.submit(Priority::Low);
+    let run = f.start(job, "gpu0", Utc::now());
+
+    // a run whose child has not spawned has nothing to sample
+    assert!(f.store.sampled_runs(f.machine).unwrap().is_empty());
+    assert_eq!(f.store.host_memory(run.task, None).unwrap(), None);
+    f.store
+        .conn
+        .execute(
+            "UPDATE tasks SET child_pid = 4242, child_start_time = 1 WHERE id = ?1",
+            [run.task.to_string()],
+        )
+        .unwrap();
+    let sampled = f.store.sampled_runs(f.machine).unwrap();
+    assert_eq!(sampled.len(), 1);
+    assert_eq!(
+        (sampled[0].task, sampled[0].job, sampled[0].root),
+        (run.task, job, 4242)
+    );
+
+    // a lower reading never lowers the peak; a higher one raises it
+    let peak = MemPeak::parse("4").unwrap();
+    f.store.record_host_peak(run.task, 3 * GIB).unwrap();
+    f.store.record_host_peak(run.task, 2 * GIB).unwrap();
+    assert_eq!(
+        f.store.host_memory(run.task, Some(peak)).unwrap(),
+        Some(HostMemoryPeak::new(3 * GIB, Some(peak)))
+    );
+    f.store.record_host_peak(run.task, 5 * GIB).unwrap();
+    let seen = f.store.host_memory(run.task, Some(peak)).unwrap().unwrap();
+    assert_eq!(seen, HostMemoryPeak::new(5 * GIB, Some(peak)));
+    assert!(seen.over_declared());
+
+    // an ended run keeps its peak for `resource job show`
+    f.exit(&run, ExitReason::Exit { code: 0 });
+    assert_eq!(
+        f.store.host_memory(run.task, None).unwrap(),
+        Some(HostMemoryPeak::new(5 * GIB, None))
+    );
 }

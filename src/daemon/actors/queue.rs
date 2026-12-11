@@ -520,9 +520,9 @@ async fn send_stall_alert<P>(
                 machine: alerts
                     .config
                     .machine
-                    .clone()
-                    .unwrap_or_else(|| alerts.machine_name.clone()),
-                reference: alerts.config.thread.clone(),
+                    .as_ref()
+                    .map_or_else(|| alerts.machine_name.clone(), ToString::to_string),
+                reference: alerts.config.thread.as_str().to_owned(),
                 carried_by: None,
             },
             source: MessageSourceSelector::Thread {

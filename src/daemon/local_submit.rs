@@ -39,6 +39,7 @@ pub(super) async fn submit(
     let admission = LocalAdmission::Submitted {
         request,
         after: terms.after.clone(),
+        priority: body.priority,
     };
     let launched = launch_row(state, id, &spec, body.env, admission).await;
     match launched {

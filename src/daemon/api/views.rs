@@ -217,7 +217,7 @@ impl TaskSummary {
             updated_at: row.updated_at,
             after: None,
             chain: presentation.and_then(|presentation| presentation.chain.clone()),
-            mem_peak: memory.map(|memory| memory.peak),
+            mem_peak: memory.and_then(|memory| memory.peak),
             priority: memory.map(|memory| memory.priority),
             memory_wait: None,
         }
