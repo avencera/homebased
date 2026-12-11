@@ -15,6 +15,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
 use iroh::{EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayUrl, TransportAddr};
@@ -248,6 +249,15 @@ impl PrivateRelay {
             .collect();
         map.insert(self.url.clone(), self.relay_config().into());
         map
+    }
+
+    /// n0's production relays with their own QAD, the relays an endpoint
+    /// that dropped this one goes back to: without this relay's borrowed
+    /// QAD, n0's must run it or the endpoint stops learning its public
+    /// address
+    #[must_use]
+    pub(crate) fn fallback_relays() -> Vec<Arc<RelayConfig>> {
+        iroh::defaults::prod::default_relay_map().relays()
     }
 
     /// `text` with every copy of the token replaced, for error text that
@@ -516,6 +526,16 @@ mod tests {
             let entry = map.get(&n0_url).unwrap();
             assert_eq!(entry.quic, None, "{n0_url}");
             assert_eq!(entry.auth_token, None, "{n0_url}");
+        }
+
+        // once the private relay is dropped, n0's relays run QAD again
+        let fallback = PrivateRelay::fallback_relays();
+        assert_eq!(fallback.len(), n0.len());
+        for entry in &fallback {
+            assert!(map.contains(&entry.url), "{}", entry.url);
+            assert!(entry.quic.is_some(), "{}", entry.url);
+            assert!(!entry.borrows_qad(), "{}", entry.url);
+            assert_eq!(entry.auth_token, None, "{}", entry.url);
         }
 
         let relays = LinkRelays::N0(Some(private.clone()));

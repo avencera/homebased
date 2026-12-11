@@ -478,6 +478,11 @@ impl FleetLink {
                 {
                     let error = failing.take().map(|(_, error)| error).unwrap_or_default();
                     endpoint.remove_relay(url).await;
+                    // n0's entries ran no QAD beside the borrowing one, so
+                    // give them theirs back to keep finding the public address
+                    for relay in PrivateRelay::fallback_relays() {
+                        endpoint.insert_relay(relay.url.clone(), relay).await;
+                    }
                     warn!(
                         relay = %url,
                         %error,

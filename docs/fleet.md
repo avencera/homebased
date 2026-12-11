@@ -158,7 +158,8 @@ machines; see [temporary machines](temporary-machines.md#private-relay).
 If the private relay stays this endpoint's home relay with a failed connection
 for 90 seconds, because it refuses the token or answers `/ping` but cannot
 relay, the endpoint drops it
-and uses n0's relays until the daemon restarts. `fleet machines` then shows
+and uses n0's relays, with their own QAD back on so it keeps learning its
+public address, until the daemon restarts. `fleet machines` then shows
 `private_relay.dropped` with the time and the connection's last error, and
 the daemon logs a warning.
 
