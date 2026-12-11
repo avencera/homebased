@@ -143,6 +143,36 @@ pub struct Lease {
     /// When every resource was confirmed absent
     #[serde(default)]
     pub gone_at: Option<DateTime<Utc>>,
+    /// Where AWS placed its Spot instance and what it costs; absent on other
+    /// providers and from a cloudlease that predates Spot cost
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<AwsSpot>,
+}
+
+/// An AWS Spot lease's placement and actual cost, as cloudlease reports it
+///
+/// Amounts are cloudlease's decimal US dollar strings, such as `"1.269600"`,
+/// kept as sent so they print exactly as cloudlease bills them
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsSpot {
+    /// EC2 instance type AWS launched, such as `g6e.xlarge`
+    pub instance_type: String,
+    /// Availability zone it runs in, such as `us-east-1f`
+    pub availability_zone: String,
+    /// Latest Spot clearing price per hour; absent when AWS price history
+    /// was unavailable
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_price_per_hour_usd: Option<String>,
+    /// Per-hour cost on top of the Spot price, such as its root volume
+    pub overhead_per_hour_usd: String,
+    /// Actual cost so far, or in total once `finalized`; absent when AWS
+    /// price history was unavailable
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_cost_usd: Option<String>,
+    /// Whether `actual_cost_usd` is the lease's final cost, priced after the
+    /// instance was confirmed gone
+    #[serde(default)]
+    pub finalized: bool,
 }
 
 impl Lease {
@@ -175,6 +205,18 @@ pub struct Run {
     /// Every lease of the run
     #[serde(default)]
     pub machines: Vec<Lease>,
+    /// What the run spent at its classes' ceiling prices, the rate its
+    /// spend cap counts; absent from a cloudlease that predates it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accrued_usd: Option<String>,
+    /// What the run actually cost; absent when any billed lease has no
+    /// actual cost, so it is never a partial sum
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_cost_usd: Option<String>,
+    /// Whether `actual_cost_usd` is final; absent when the run has no
+    /// actual cost to report
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_cost_final: Option<bool>,
 }
 
 /// Answer to a renew
@@ -577,7 +619,7 @@ fn decode_response<T: DeserializeOwned>(
 mod tests {
     use std::time::Duration;
 
-    use super::LeaseCredential;
+    use super::{AwsSpot, LeaseCredential, Run};
 
     fn lease(ttl: u64) -> LeaseCredential {
         serde_json::from_value(serde_json::json!({
@@ -588,6 +630,114 @@ mod tests {
             "heartbeat_ttl_secs": ttl,
         }))
         .unwrap()
+    }
+
+    fn run_json(extra: serde_json::Value, lease_extra: serde_json::Value) -> serde_json::Value {
+        let mut lease = serde_json::json!({
+            "lease_id": "lease-1",
+            "run_id": "run-1",
+            "request_id": "01938f2e-0000-7000-8000-000000000001",
+            "hostname": "afv-00000001",
+            "state": "released",
+            "created_at": "2026-12-11T04:00:00Z",
+            "hard_deadline_at": "2026-12-11T10:00:00Z",
+            "heartbeat_deadline_at": "2026-12-11T04:03:00Z",
+            "release": {"reason": "idle", "by": "machine", "at": "2026-12-11T05:00:00Z"},
+            "gone_at": "2026-12-11T05:00:30Z",
+        });
+        let mut run = serde_json::json!({
+            "run_id": "run-1",
+            "name": "afv",
+            "class": "aws-g6e",
+            "max_machines": 4,
+            "deadline_at": "2026-12-11T10:00:00Z",
+            "state": "released",
+            "created_at": "2026-12-11T04:00:00Z",
+        });
+        for (key, value) in lease_extra.as_object().into_iter().flatten() {
+            lease[key] = value.clone();
+        }
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            run[key] = value.clone();
+        }
+        run["machines"] = serde_json::json!([lease]);
+        run
+    }
+
+    #[test]
+    fn a_run_from_a_cloudlease_without_spend_reads_with_none() {
+        let run: Run =
+            serde_json::from_value(run_json(serde_json::json!({}), serde_json::json!({}))).unwrap();
+        assert_eq!(run.accrued_usd, None);
+        assert_eq!(run.actual_cost_usd, None);
+        assert_eq!(run.actual_cost_final, None);
+        assert_eq!(run.machines[0].spot, None);
+        // and writes none back, so a stored copy stays as it was
+        let back = serde_json::to_value(&run).unwrap();
+        assert!(back.get("accrued_usd").is_none());
+        assert!(back["machines"][0].get("spot").is_none());
+    }
+
+    #[test]
+    fn a_run_reads_live_and_final_aws_spot_cost() {
+        let live: Run = serde_json::from_value(run_json(
+            serde_json::json!({"accrued_usd": "1.250000", "actual_cost_usd": "0.401200", "actual_cost_final": false}),
+            serde_json::json!({"spot": {
+                "instance_type": "g6e.xlarge",
+                "availability_zone": "us-east-1f",
+                "spot_price_per_hour_usd": "1.269600",
+                "overhead_per_hour_usd": "0.010000",
+                "actual_cost_usd": "0.401200",
+            }}),
+        ))
+        .unwrap();
+        assert_eq!(live.accrued_usd.as_deref(), Some("1.250000"));
+        assert_eq!(live.actual_cost_final, Some(false));
+        let spot = live.machines[0].spot.as_ref().unwrap();
+        assert_eq!(
+            spot,
+            &AwsSpot {
+                instance_type: "g6e.xlarge".into(),
+                availability_zone: "us-east-1f".into(),
+                spot_price_per_hour_usd: Some("1.269600".into()),
+                overhead_per_hour_usd: "0.010000".into(),
+                actual_cost_usd: Some("0.401200".into()),
+                finalized: false,
+            }
+        );
+
+        let finalized: Run = serde_json::from_value(run_json(
+            serde_json::json!({"accrued_usd": "1.250000", "actual_cost_usd": "0.412000", "actual_cost_final": true}),
+            serde_json::json!({"spot": {
+                "instance_type": "g6e.xlarge",
+                "availability_zone": "us-east-1f",
+                "spot_price_per_hour_usd": "1.269600",
+                "overhead_per_hour_usd": "0.010000",
+                "actual_cost_usd": "0.412000",
+                "finalized": true,
+            }}),
+        ))
+        .unwrap();
+        assert_eq!(finalized.actual_cost_final, Some(true));
+        let spot = finalized.machines[0].spot.as_ref().unwrap();
+        assert!(spot.finalized);
+        assert_eq!(spot.actual_cost_usd.as_deref(), Some("0.412000"));
+
+        // AWS price history unavailable: placement only, no actual cost
+        let unpriced: Run = serde_json::from_value(run_json(
+            serde_json::json!({"accrued_usd": "1.250000"}),
+            serde_json::json!({"spot": {
+                "instance_type": "g6e.xlarge",
+                "availability_zone": "us-east-1f",
+                "overhead_per_hour_usd": "0.010000",
+                "finalized": false,
+            }}),
+        ))
+        .unwrap();
+        assert_eq!(unpriced.actual_cost_usd, None);
+        let spot = unpriced.machines[0].spot.as_ref().unwrap();
+        assert_eq!(spot.spot_price_per_hour_usd, None);
+        assert_eq!(spot.actual_cost_usd, None);
     }
 
     #[test]

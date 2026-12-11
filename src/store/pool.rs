@@ -3,12 +3,15 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
+use uuid::Uuid;
 
 use super::{fmt_time, parse_time};
 use crate::domain::TaskId;
 use crate::error::AppError;
 use crate::pool::boot::BootPayload;
-use crate::pool::{MachineState, Pool, PoolEnd, PoolMachine, PoolName, PoolState, SlotId};
+use crate::pool::{
+    MachineState, Pool, PoolCost, PoolEnd, PoolMachine, PoolName, PoolState, SlotId,
+};
 use crate::store::Store;
 
 /// What runs or waits on a temporary machine, before output times are read
@@ -154,6 +157,34 @@ impl Store {
                 ],
             )?;
             Ok(())
+        })
+    }
+
+    /// Set the run spend of the pool named `name` whose run create was
+    /// `run_request`; false, saving nothing, when no such pool is stored,
+    /// as when a new pool of the same name replaced a released one
+    pub fn set_pool_cost(
+        &self,
+        name: &PoolName,
+        run_request: Uuid,
+        cost: &PoolCost,
+    ) -> Result<bool, AppError> {
+        self.immediate(|| {
+            let Some(mut pool) = self.pool(name)? else {
+                return Ok(false);
+            };
+            if pool.run_request != run_request {
+                return Ok(false);
+            }
+            if pool.cost.as_ref() == Some(cost) {
+                return Ok(true);
+            }
+            pool.cost = Some(cost.clone());
+            self.conn.execute(
+                "UPDATE pools SET pool_json = ?2 WHERE name = ?1",
+                params![pool.name.to_string(), serde_json::to_string(&pool)?],
+            )?;
+            Ok(true)
         })
     }
 

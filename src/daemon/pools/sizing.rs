@@ -250,6 +250,7 @@ mod tests {
             created_at: deadline_at - chrono::Duration::hours(6),
             last_error: None,
             create_failures: None,
+            cost: None,
         }
     }
 

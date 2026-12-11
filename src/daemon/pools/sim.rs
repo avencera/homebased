@@ -65,11 +65,11 @@ use crate::home::Home;
 use crate::machine::{LocalIdentity, MachineId, MachineName};
 use crate::pool::boot::{BootPayload, CONFIG_FILE, MachineInstall};
 use crate::pool::cloudlease::{
-    CloudleaseError, Lease, LeaseRelease, LeaseState, ReleaseBy, Run, RunState,
+    AwsSpot, CloudleaseError, Lease, LeaseRelease, LeaseState, ReleaseBy, Run, RunState,
 };
 use crate::pool::{
-    JoinRequest, JoinToken, LeaseId, MAX_CREATE_FAILURES, MachineState, Pool, PoolEnd, PoolName,
-    PoolSettings, PoolState, ReleaseReason, RunId, SlotId,
+    JoinRequest, JoinToken, LeaseId, MAX_CREATE_FAILURES, MachineState, Pool, PoolEnd, PoolMachine,
+    PoolName, PoolSettings, PoolState, PoolView, ReleaseReason, RunId, SlotId,
 };
 use crate::power::Presence;
 use crate::queue::JobId;
@@ -226,6 +226,28 @@ struct Cloud {
     failure_seen_at: Option<DateTime<Utc>>,
     violations: Vec<String>,
     trace: Vec<String>,
+    /// How cloudlease prices the run's leases as AWS Spot; `None` for a
+    /// provider, or a cloudlease, that reports no spend
+    spot: Option<SpotPricing>,
+}
+
+/// How the simulated cloudlease prices AWS Spot leases
+#[derive(Debug, Clone, Copy)]
+struct SpotPricing {
+    /// Whether AWS price history answers; without it no lease has an actual cost
+    priced: bool,
+    /// How long after a lease is gone cloudlease finalizes its cost
+    finalize_after: chrono::TimeDelta,
+}
+
+const MICROS_PER_HOUR: i64 = 3600;
+const CEILING_MICROS: i64 = 1_000_000;
+const SPOT_MICROS: i64 = 400_000;
+const OVERHEAD_MICROS: i64 = 10_000;
+
+/// cloudlease's decimal dollar text of `micros` millionths of a dollar
+fn usd(micros: i64) -> String {
+    format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
 
 type Shared = Arc<Mutex<Cloud>>;
@@ -344,8 +366,62 @@ impl Cloud {
             .count()
     }
 
+    /// Seconds a lease is billed for so far
+    fn billed_secs(&self, lease: &Lease) -> i64 {
+        (lease.gone_at.unwrap_or_else(|| self.now()) - lease.created_at)
+            .num_seconds()
+            .max(0)
+    }
+
+    /// Lease `index` as cloudlease reports it, with its Spot details
+    fn lease_view(&self, index: usize) -> Lease {
+        let mut lease = self.leases[index].lease.clone();
+        let Some(pricing) = self.spot else {
+            return lease;
+        };
+        let secs = self.billed_secs(&lease);
+        let finalized = pricing.priced
+            && lease
+                .gone_at
+                .is_some_and(|gone| self.now() >= gone + pricing.finalize_after);
+        lease.spot = Some(AwsSpot {
+            instance_type: "g6e.xlarge".into(),
+            availability_zone: "us-east-1f".into(),
+            spot_price_per_hour_usd: pricing.priced.then(|| usd(SPOT_MICROS)),
+            overhead_per_hour_usd: usd(OVERHEAD_MICROS),
+            actual_cost_usd: pricing
+                .priced
+                .then(|| usd((SPOT_MICROS + OVERHEAD_MICROS) * secs / MICROS_PER_HOUR)),
+            finalized,
+        });
+        lease
+    }
+
     fn run_view(&self, run: &SimRun) -> Run {
+        let machines: Vec<Lease> = (0..self.leases.len())
+            .map(|index| self.lease_view(index))
+            .collect();
+        let (accrued_usd, actual_cost_usd, actual_cost_final) = match self.spot {
+            None => (None, None, None),
+            Some(pricing) => {
+                let secs: i64 = machines.iter().map(|lease| self.billed_secs(lease)).sum();
+                let accrued = usd(CEILING_MICROS * secs / MICROS_PER_HOUR);
+                let actual = pricing
+                    .priced
+                    .then(|| usd((SPOT_MICROS + OVERHEAD_MICROS) * secs / MICROS_PER_HOUR));
+                let last = pricing.priced.then(|| {
+                    run.state == RunState::Released
+                        && machines
+                            .iter()
+                            .all(|lease| lease.spot.as_ref().is_some_and(|spot| spot.finalized))
+                });
+                (Some(accrued), actual, last)
+            }
+        };
         Run {
+            accrued_usd,
+            actual_cost_usd,
+            actual_cost_final,
             run_id: run.id.clone(),
             name: POOL.into(),
             class: "do-c16"
@@ -355,11 +431,7 @@ impl Cloud {
             deadline_at: run.deadline,
             state: run.state,
             created_at: run.created_at,
-            machines: self
-                .leases
-                .iter()
-                .map(|lease| lease.lease.clone())
-                .collect(),
+            machines,
         }
     }
 
@@ -478,6 +550,7 @@ impl Cloud {
                 heartbeat_deadline_at: now + grace,
                 release: None,
                 gone_at: None,
+                spot: None,
             },
             boot: boot.clone(),
             token,
@@ -669,7 +742,7 @@ impl Cloudlease for SimCloud {
             .call(
                 |cloud| {
                     let index = cloud.create_machine(run, slot, name, boot)?;
-                    Ok((index, cloud.leases[index].lease.clone()))
+                    Ok((index, cloud.lease_view(index)))
                 },
                 |cloud, (index, lease)| {
                     if lease.state != LeaseState::Provisioning {
@@ -889,6 +962,7 @@ impl Harness {
             failure_seen_at: None,
             violations: Vec::new(),
             trace: Vec::new(),
+            spot: None,
         }));
         let coordinator = spawn_coordinator(&state, &cloud);
         Ok(Self {
@@ -1356,6 +1430,8 @@ fn a_released_pool_keeps_its_run_until_cloudlease_takes_the_release() {
             "the pool never released: {:?}",
             harness.pool()?.state
         );
+        // a cloudlease that reports no spend leaves the pool without a cost
+        assert_eq!(harness.pool()?.cost, None);
         harness.stop().await;
         Ok(())
     })
@@ -1599,6 +1675,154 @@ fn a_machine_that_never_joins_frees_its_slot_when_its_boot_grace_ends() {
             ),
             "{machine:?}"
         );
+        harness.stop().await;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Run a pool with one AWS Spot machine priced as `pricing` until the
+/// machine joined, check its live cost, then release the pool and drive
+/// `settle` past the drain
+async fn spot_pool(
+    pricing: SpotPricing,
+    settle: Duration,
+    dir: &std::path::Path,
+) -> Result<(Harness, Pool, Vec<PoolMachine>), String> {
+    let mut harness = scenario(Weather::CALM, 1, dir).await?;
+    lock(&harness.cloud).spot = Some(pricing);
+    assert!(harness.add_job().await?);
+    let joined = harness
+        .drive(Duration::from_secs(10 * 60), |harness| {
+            let machines = harness.store.pool_machines(&pool_name()).map_err(text)?;
+            Ok(machines
+                .iter()
+                .any(|machine| matches!(machine.state, MachineState::Joined { .. })))
+        })
+        .await?;
+    harness.verdict()?;
+    assert!(joined, "no machine joined");
+    // a pass after the join reads the run with the machine running
+    harness
+        .drive(Duration::from_secs(60), |_| Ok(false))
+        .await?;
+    let live = harness.pool()?;
+    let cost = live.cost.as_ref().ok_or("no live cost")?;
+    assert_ne!(cost.accrued_usd, "0.000000", "{cost:?}");
+    assert_eq!(cost.actual_cost_usd.is_some(), pricing.priced, "{cost:?}");
+    assert_eq!(cost.actual_cost_final, pricing.priced.then_some(false));
+    let machines = harness.store.pool_machines(&pool_name()).map_err(text)?;
+    let joined = machines
+        .iter()
+        .find(|machine| matches!(machine.state, MachineState::Joined { .. }))
+        .ok_or("the joined machine is gone")?;
+    let spot = joined.spot.as_ref().ok_or("no live spot details")?;
+    assert_eq!(spot.instance_type, "g6e.xlarge");
+    assert_eq!(spot.availability_zone, "us-east-1f");
+    assert_eq!(spot.actual_cost_usd.is_some(), pricing.priced, "{spot:?}");
+    assert!(!spot.finalized, "{spot:?}");
+
+    harness.release_pool().await?;
+    let drained = harness
+        .drive(Duration::from_secs(5 * 60), Harness::drained)
+        .await?;
+    harness.verdict()?;
+    assert!(
+        drained,
+        "the pool never released: {:?}",
+        harness.pool()?.state
+    );
+    harness.drive(settle, |_| Ok(false)).await?;
+    let pool = harness.pool()?;
+    let machines = harness.store.pool_machines(&pool_name()).map_err(text)?;
+    Ok((harness, pool, machines))
+}
+
+#[test]
+fn a_released_pool_keeps_the_final_aws_spot_cost_priced_after_its_release() {
+    let dir = tempfile::tempdir().unwrap();
+    simulate(async {
+        let pricing = SpotPricing {
+            priced: true,
+            finalize_after: chrono::TimeDelta::minutes(3),
+        };
+        let (harness, pool, machines) =
+            spot_pool(pricing, Duration::from_secs(5 * 60), dir.path()).await?;
+        assert!(matches!(pool.state, PoolState::Released { .. }));
+        // cloudlease finalized each lease's cost minutes after the pool
+        // released, and every machine record took its lease's
+        let (leases, run) = {
+            let cloud = lock(&harness.cloud);
+            let run = cloud.run.as_ref().map(|run| cloud.run_view(run));
+            let leases: Vec<Lease> = (0..cloud.leases.len())
+                .map(|index| cloud.lease_view(index))
+                .collect();
+            (leases, run.ok_or("no run")?)
+        };
+        assert_eq!(leases.len(), machines.len());
+        for machine in &machines {
+            let lease = leases
+                .iter()
+                .find(|lease| lease.request_id == machine.slot.as_uuid())
+                .ok_or("a machine has no lease")?;
+            assert!(matches!(machine.state, MachineState::Released { .. }));
+            let spot = lease.spot.as_ref().ok_or("cloudlease has no spot")?;
+            assert!(spot.finalized);
+            assert_eq!(machine.spot.as_ref(), Some(spot));
+        }
+        let cost = pool.cost.as_ref().ok_or("no cost")?;
+        assert_eq!(cost.actual_cost_final, Some(true));
+        assert_eq!(cost.actual_cost_usd, run.actual_cost_usd);
+        assert_eq!(Some(&cost.accrued_usd), run.accrued_usd.as_ref());
+
+        // `pool show` gives both, with the ceiling spend beside the actual
+        let view = serde_json::to_value(PoolView {
+            pool: pool.clone(),
+            machines: machines.clone(),
+        })
+        .map_err(text)?;
+        assert_eq!(view["cost"]["actual_cost_final"], true);
+        assert_eq!(view["cost"]["accrued_usd"], cost.accrued_usd.as_str());
+        assert_eq!(
+            view["machines"][0]["spot"]["availability_zone"],
+            "us-east-1f"
+        );
+        assert_eq!(view["machines"][0]["spot"]["finalized"], true);
+        harness.stop().await;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_pool_releases_without_an_actual_cost_when_aws_prices_are_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    simulate(async {
+        let pricing = SpotPricing {
+            priced: false,
+            finalize_after: chrono::TimeDelta::minutes(3),
+        };
+        let (harness, pool, machines) =
+            spot_pool(pricing, Duration::from_secs(60), dir.path()).await?;
+        assert!(matches!(pool.state, PoolState::Released { .. }));
+        let cost = pool.cost.as_ref().ok_or("no cost")?;
+        assert_eq!(cost.actual_cost_usd, None);
+        assert_eq!(cost.actual_cost_final, None);
+        for machine in &machines {
+            let spot = machine.spot.as_ref().ok_or("no spot details")?;
+            assert_eq!(spot.actual_cost_usd, None);
+            assert_eq!(spot.spot_price_per_hour_usd, None);
+            assert!(!spot.finalized);
+            assert!(matches!(machine.state, MachineState::Released { .. }));
+        }
+
+        // the settle window is bounded: an hour later nothing reads the run
+        // for this pool's cost any more
+        let later = pool.cost_settling(
+            &machines,
+            harness.state.clock.now() + chrono::TimeDelta::hours(2),
+        );
+        assert!(!later);
         harness.stop().await;
         Ok(())
     })

@@ -745,6 +745,14 @@ pub(crate) enum StoreMsg {
         pool: Box<crate::pool::Pool>,
         reply: RpcReplyPort<Result<(), AppError>>,
     },
+    /// Set a released pool's run spend; false when the stored pool is a
+    /// newer one of the same name
+    SetPoolCost {
+        pool: crate::pool::PoolName,
+        run_request: uuid::Uuid,
+        cost: crate::pool::PoolCost,
+        reply: RpcReplyPort<Result<bool, AppError>>,
+    },
     /// Read every machine of a pool
     PoolMachines {
         pool: crate::pool::PoolName,
@@ -1300,6 +1308,7 @@ impl StoreMsg {
             | Self::SettleWatchEvent { .. }
             | Self::InsertPool { .. }
             | Self::UpdatePool { .. }
+            | Self::SetPoolCost { .. }
             | Self::InsertPoolMachine { .. }
             | Self::ReleasePool { .. }
             | Self::UpdatePoolMachine { .. }
@@ -2179,6 +2188,12 @@ impl StoreWorker {
             StoreMsg::Pool { name, reply } => send_reply(reply, state.pool(&name)),
             StoreMsg::Pools { reply } => send_reply(reply, state.pools()),
             StoreMsg::UpdatePool { pool, reply } => send_reply(reply, state.update_pool(&pool)),
+            StoreMsg::SetPoolCost {
+                pool,
+                run_request,
+                cost,
+                reply,
+            } => send_reply(reply, state.set_pool_cost(&pool, run_request, &cost)),
             StoreMsg::PoolMachines { pool, reply } => {
                 send_reply(reply, state.pool_machines(&pool));
             }

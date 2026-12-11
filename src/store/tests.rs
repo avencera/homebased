@@ -1222,6 +1222,7 @@ fn a_pool_release_keeps_its_run_and_survives_a_stale_save() {
         created_at: now,
         last_error: None,
         create_failures: None,
+        cost: None,
     };
     store.insert_pool(&open).unwrap();
 
@@ -1302,6 +1303,7 @@ fn an_unchanged_pool_machine_save_writes_nothing_and_keeps_its_boot() {
         created_at: now,
         last_error: None,
         create_failures: None,
+        cost: None,
     };
     store.insert_pool(&pool).unwrap();
     let slot = SlotId::new();
@@ -1312,6 +1314,7 @@ fn an_unchanged_pool_machine_save_writes_nothing_and_keeps_its_boot() {
         join_token: JoinToken::new("t".into()).hash(),
         requested_at: now,
         state: MachineState::Requested,
+        spot: None,
     };
     let boot = BootPayload {
         files: Vec::new(),
@@ -1622,4 +1625,144 @@ fn exit_json_ignores_unknown_fields_for_forward_compatibility() {
     assert!(!path.with_extension("json.tmp").exists());
     let reread = read_exit_json(&path).unwrap().unwrap();
     assert_eq!(reread.reason, ExitReason::Exit { code: 7 });
+}
+
+#[test]
+fn pool_spend_and_spot_details_persist_and_older_records_read_without_them() {
+    use crate::pool::boot::BootPayload;
+    use crate::pool::{
+        AwsSpot, JoinToken, MachineState, Pool, PoolCost, PoolEnd, PoolMachine, PoolSettings,
+        PoolState, SlotId,
+    };
+    use crate::queue::ci::SlotCapacity;
+
+    let directory = tempdir().unwrap();
+    let store = Store::open(&directory.path().join("state.sqlite")).unwrap();
+    let now = chrono::Utc::now();
+    let pool = Pool {
+        name: "afv".parse().unwrap(),
+        settings: PoolSettings {
+            machine_class: "aws-g6e".parse().unwrap(),
+            max_machines: 4,
+            deadline_at: now + chrono::Duration::hours(1),
+            slots: SlotCapacity::default(),
+            idle_limit: Duration::from_secs(600),
+            stall_after: Duration::from_secs(1800),
+            min_free_disk_gib: 1,
+            env_file: None,
+            spend_cap_cents: None,
+            job_retries: crate::pool::DEFAULT_JOB_RETRIES,
+            setup: None,
+        },
+        run_request: uuid::Uuid::now_v7(),
+        run: Some(crate::pool::RunId::new("run-1")),
+        state: PoolState::Open,
+        created_at: now,
+        last_error: None,
+        cost: None,
+        create_failures: None,
+    };
+    store.insert_pool(&pool).unwrap();
+    let slot = SlotId::new();
+    let machine = PoolMachine {
+        slot,
+        pool: pool.name.clone(),
+        name: pool.name.machine_name(slot),
+        join_token: JoinToken::new("t".into()).hash(),
+        requested_at: now,
+        state: MachineState::Requested,
+        spot: None,
+    };
+    let boot = BootPayload {
+        files: Vec::new(),
+        run: vec![vec!["true".into()]],
+    };
+    store.insert_pool_machine(&machine, &boot).unwrap();
+
+    // records saved before spend existed hold no such keys and read as none
+    let (pool_json, machine_json): (String, String) = store
+        .conn
+        .query_row(
+            "SELECT p.pool_json, m.machine_json FROM pools p
+             JOIN pool_machines m ON m.pool = p.name WHERE p.name = 'afv'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(!pool_json.contains("\"cost\""), "{pool_json}");
+    assert!(!machine_json.contains("\"spot\""), "{machine_json}");
+    assert_eq!(store.pool(&pool.name).unwrap().unwrap().cost, None);
+    assert_eq!(store.pool_machine(slot).unwrap().unwrap().spot, None);
+
+    let cost = PoolCost {
+        accrued_usd: "2.500000".into(),
+        actual_cost_usd: Some("0.812345".into()),
+        actual_cost_final: Some(false),
+    };
+    let priced = Pool {
+        cost: Some(cost.clone()),
+        ..pool.clone()
+    };
+    store.update_pool(&priced).unwrap();
+    assert_eq!(store.pool(&pool.name).unwrap().unwrap().cost, Some(cost));
+    let spot = AwsSpot {
+        instance_type: "g6e.xlarge".into(),
+        availability_zone: "us-east-1f".into(),
+        spot_price_per_hour_usd: Some("0.802300".into()),
+        overhead_per_hour_usd: "0.010000".into(),
+        actual_cost_usd: Some("0.812345".into()),
+        finalized: true,
+    };
+    let spotted = PoolMachine {
+        spot: Some(spot.clone()),
+        ..machine
+    };
+    store.update_pool_machine(&spotted).unwrap();
+    assert_eq!(store.pool_machine(slot).unwrap().unwrap().spot, Some(spot));
+
+    // a released pool's final cost lands on that pool only
+    let final_cost = PoolCost {
+        accrued_usd: "2.600000".into(),
+        actual_cost_usd: Some("0.900000".into()),
+        actual_cost_final: Some(true),
+    };
+    let released = Pool {
+        state: PoolState::Released {
+            end: PoolEnd::Requested,
+            at: now,
+        },
+        ..priced
+    };
+    store.update_pool(&released).unwrap();
+    assert!(
+        store
+            .set_pool_cost(&pool.name, pool.run_request, &final_cost)
+            .unwrap()
+    );
+    assert_eq!(
+        store.pool(&pool.name).unwrap().unwrap().cost,
+        Some(final_cost.clone())
+    );
+    let changes = store.total_changes();
+    assert!(
+        store
+            .set_pool_cost(&pool.name, pool.run_request, &final_cost)
+            .unwrap()
+    );
+    assert_eq!(store.total_changes(), changes);
+
+    // a new pool of the same name replaced it, so the old run's cost is dropped
+    let newer = Pool {
+        run_request: uuid::Uuid::now_v7(),
+        run: None,
+        cost: None,
+        ..pool.clone()
+    };
+    store.insert_pool(&newer).unwrap();
+    assert!(
+        !store
+            .set_pool_cost(&pool.name, pool.run_request, &final_cost)
+            .unwrap()
+    );
+    assert_eq!(store.pool(&pool.name).unwrap().unwrap().cost, None);
 }

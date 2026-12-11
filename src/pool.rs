@@ -30,6 +30,7 @@ use crate::error::AppError;
 use crate::fleet::address::MachineAddress;
 use crate::machine::{MachineId, MachineName};
 use crate::queue::ci::{JobClass, SlotCapacity};
+pub use cloudlease::AwsSpot;
 pub use error::{PoolCode, PoolError};
 
 /// Most machines one pool may have at once
@@ -548,9 +549,73 @@ pub struct Pool {
     /// create it took
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_failures: Option<CreateFailures>,
+    /// What its run spent, as cloudlease last reported; absent before the
+    /// run was read and with a cloudlease that predates run spend
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<PoolCost>,
+}
+
+/// How long after its release a pool keeps reading its run until the run's
+/// actual cost is final, since cloudlease prices AWS Spot leases only once
+/// they are gone and may retry while AWS price history lags
+pub const COST_SETTLE_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// What a pool's run spent, in cloudlease's decimal US dollar strings
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolCost {
+    /// Spend at the class's ceiling price, the rate the spend cap counts
+    pub accrued_usd: String,
+    /// Actual cost, such as AWS Spot's clearing price plus overhead; absent
+    /// when any billed lease has none, so it is never a partial sum
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_cost_usd: Option<String>,
+    /// Whether `actual_cost_usd` is final
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_cost_final: Option<bool>,
+}
+
+impl PoolCost {
+    /// The run's spend; `None` from a cloudlease that reports none
+    #[must_use]
+    pub fn of_run(run: &cloudlease::Run) -> Option<Self> {
+        Some(Self {
+            accrued_usd: run.accrued_usd.clone()?,
+            actual_cost_usd: run.actual_cost_usd.clone(),
+            actual_cost_final: run.actual_cost_final,
+        })
+    }
+
+    /// Whether cloudlease may still change the actual cost: only a cost it
+    /// marked not final yet
+    #[must_use]
+    pub fn settling(&self) -> bool {
+        self.actual_cost_final == Some(false)
+    }
 }
 
 impl Pool {
+    /// Whether a released pool should still read its run for a final cost
+    /// at `now`: its cost is settling, or a machine's AWS Spot cost is, and
+    /// the release was at most [`COST_SETTLE_WINDOW`] ago
+    #[must_use]
+    pub fn cost_settling(&self, machines: &[PoolMachine], now: DateTime<Utc>) -> bool {
+        let PoolState::Released { at, .. } = &self.state else {
+            return false;
+        };
+        if self.run.is_none() {
+            return false;
+        }
+        let settling = self.cost.as_ref().is_some_and(PoolCost::settling)
+            || machines
+                .iter()
+                .any(|machine| machine.spot.as_ref().is_some_and(|spot| !spot.finalized));
+        let within = chrono::Duration::from_std(COST_SETTLE_WINDOW)
+            .ok()
+            .and_then(|window| at.checked_add_signed(window))
+            .is_some_and(|until| now <= until);
+        settling && within
+    }
+
     /// Count a machine the provider could not create; the pool stops at
     /// [`MAX_CREATE_FAILURES`] in a row
     pub fn create_failed(&mut self, at: DateTime<Utc>) {
@@ -864,6 +929,20 @@ pub struct PoolMachine {
     /// Where it is in its life
     #[serde(flatten)]
     pub state: MachineState,
+    /// Its AWS Spot placement and actual cost, as cloudlease last reported;
+    /// absent on other providers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<AwsSpot>,
+}
+
+impl PoolMachine {
+    /// Take the Spot details `lease` reports, keeping the last known ones
+    /// when it reports none, so an older answer never erases them
+    pub fn sync_spot(&mut self, lease: &cloudlease::Lease) {
+        if let Some(spot) = &lease.spot {
+            self.spot = Some(spot.clone());
+        }
+    }
 }
 
 /// Which jobs a pool's machines can still run to their kill limit, as of one
@@ -1318,6 +1397,7 @@ mod tests {
             created_at: deadline_at - chrono::Duration::hours(6),
             last_error: None,
             create_failures: None,
+            cost: None,
         }
     }
 
@@ -1337,6 +1417,7 @@ mod tests {
                     boot_deadline_at: created_at + chrono::Duration::minutes(grace),
                 },
             },
+            spot: None,
         }
     }
 

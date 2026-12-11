@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::AppState;
 use super::actors::{StoreMsg, call};
@@ -39,8 +39,8 @@ use crate::pool::{
     DEFAULT_IDLE_LIMIT, DEFAULT_JOB_RETRIES, DEFAULT_MIN_FREE_DISK_GIB, DEFAULT_STALL_AFTER,
     JoinAnswer, JoinRequest, JoinToken, JoinedMachine, LeaseId, MAX_JOB_RETRIES, MAX_LIFETIME,
     MAX_MACHINES, MachineClass, MachineLease, MachineReleased, MachineState, Pool, PoolCode,
-    PoolEnd, PoolError, PoolMachine, PoolName, PoolReach, PoolSettings, PoolState, PoolView,
-    ReleaseReason, Rerun, RerunPolicy, RunEndCause, RunId, SlotId, parse_env_file,
+    PoolCost, PoolEnd, PoolError, PoolMachine, PoolName, PoolReach, PoolSettings, PoolState,
+    PoolView, ReleaseReason, Rerun, RerunPolicy, RunEndCause, RunId, SlotId, parse_env_file,
 };
 use crate::pool::{
     DEFAULT_SETUP_TIMEOUT, MAX_SETUP_FAILURES, MAX_SETUP_TIMEOUT, MachineSetup, PoolSetup,
@@ -241,6 +241,7 @@ impl CreateBody {
             created_at: now,
             last_error: None,
             create_failures: None,
+            cost: None,
         })
     }
 }
@@ -885,6 +886,9 @@ async fn reconcile_forever<C: Cloudlease>(state: &AppState, config: &PoolsConfig
                 if let Err(error) = super::bundles::remove_if_released(state, &name).await {
                     warn!(pool = %name, "removing a released pool's bundles: {error}");
                 }
+                if let Err(error) = pass.settle_cost(pool).await {
+                    warn!(pool = %name, "reading a released pool's final cost: {error}");
+                }
                 continue;
             }
             if let Err(error) = pass.reconcile(pool).await {
@@ -945,7 +949,10 @@ impl<C: Cloudlease> Pass<'_, C> {
         let mut synced = Vec::with_capacity(machines.len());
         for machine in machines {
             if !machine.state.is_live() {
-                synced.push(machine);
+                // cloudlease prices an AWS Spot lease once it is gone, so a
+                // released machine's final cost can arrive passes later
+                let lease = leases.get(&machine.slot.as_uuid()).copied();
+                synced.push(self.sync_released_spot(machine, lease).await?);
                 continue;
             }
             let slot = machine.slot;
@@ -1018,6 +1025,7 @@ impl<C: Cloudlease> Pass<'_, C> {
                     info!(pool = %pool.name, run = %run.run_id, "cloudlease run created");
                     pool.run = Some(run.run_id.clone());
                     pool.last_error = None;
+                    sync_cost(pool, &run);
                     return Ok(Some(run));
                 }
                 Err(error @ CloudleaseError::Refused { .. }) => {
@@ -1036,6 +1044,7 @@ impl<C: Cloudlease> Pass<'_, C> {
         match self.cloudlease.run(&run).await {
             Ok(run) => {
                 pool.last_error = None;
+                sync_cost(pool, &run);
                 if matches!(pool.state, PoolState::Open) && run.state != RunState::Open {
                     let end =
                         ended_outside(&run, pool.settings.deadline_at, self.state.clock.now());
@@ -1080,7 +1089,12 @@ impl<C: Cloudlease> Pass<'_, C> {
         mut machine: PoolMachine,
         lease: Option<&Lease>,
     ) -> Result<PoolMachine, AppError> {
-        let before = machine.state.clone();
+        let before = machine.clone();
+        if let Some(lease) = lease {
+            // taken before a release below finishes the machine, so its
+            // released record keeps the placement and cost
+            machine.sync_spot(lease);
+        }
         match (lease, &machine.state) {
             (Some(lease), _) if lease.state == LeaseState::Released => {
                 let reason = local_reason(&machine.state)
@@ -1178,10 +1192,79 @@ impl<C: Cloudlease> Pass<'_, C> {
                 .await;
         }
         self.sync_link(&mut machine).await?;
-        if machine.state != before {
+        if machine != before {
             save_machine(self.state, &machine).await?;
         }
         Ok(machine)
+    }
+
+    /// Take a released machine's latest Spot details from its lease, saved
+    /// only when they changed
+    async fn sync_released_spot(
+        &self,
+        mut machine: PoolMachine,
+        lease: Option<&Lease>,
+    ) -> Result<PoolMachine, AppError> {
+        let Some(lease) = lease else {
+            return Ok(machine);
+        };
+        let before = machine.spot.clone();
+        machine.sync_spot(lease);
+        if machine.spot != before {
+            save_machine(self.state, &machine).await?;
+        }
+        Ok(machine)
+    }
+
+    /// Read a released pool's run again while its actual cost is not final,
+    /// for at most [`COST_SETTLE_WINDOW`] after its release, so `pool show`
+    /// gives the cost cloudlease priced once the machines were gone
+    ///
+    /// A failed read is only logged: the pool is released either way
+    async fn settle_cost(&self, pool: Pool) -> Result<(), AppError> {
+        let name = pool.name.clone();
+        let machines = call(&self.state.store, |reply| StoreMsg::PoolMachines {
+            pool: name,
+            reply,
+        })
+        .await?;
+        if !pool.cost_settling(&machines, self.state.clock.now()) {
+            return Ok(());
+        }
+        let Some(run_id) = pool.run.clone() else {
+            return Ok(());
+        };
+        let run = match self.cloudlease.run(&run_id).await {
+            Ok(run) => run,
+            Err(error) => {
+                debug!(pool = %pool.name, "reading a released pool's run: {error}");
+                return Ok(());
+            }
+        };
+        // a pool create may have replaced the released pool meanwhile, so
+        // its cost is set only on the same pool, never by saving it whole
+        if let Some(cost) = PoolCost::of_run(&run) {
+            let saved = call(&self.state.store, |reply| StoreMsg::SetPoolCost {
+                pool: pool.name.clone(),
+                run_request: pool.run_request,
+                cost,
+                reply,
+            })
+            .await?;
+            if !saved {
+                return Ok(());
+            }
+        }
+        let leases: BTreeMap<uuid::Uuid, &Lease> = run
+            .machines
+            .iter()
+            .map(|lease| (lease.request_id, lease))
+            .collect();
+        for machine in machines {
+            let lease = leases.get(&machine.slot.as_uuid()).copied();
+            self.sync_released_spot(machine, lease).await?;
+        }
+        Ok(())
     }
 
     /// Serve a joined machine on the link under its bound endpoint id, again
@@ -1302,6 +1385,7 @@ impl<C: Cloudlease> Pass<'_, C> {
                 join_token: token.hash(),
                 requested_at: self.state.clock.now(),
                 state: MachineState::Requested,
+                spot: None,
             };
             let Some(boot) = self.boot_data(pool, &machine, &token).await else {
                 break;
@@ -1473,6 +1557,7 @@ impl<C: Cloudlease> Pass<'_, C> {
         let end = match created {
             Ok(lease) => {
                 info!(pool = %pool.name, machine = %machine.name, lease = %lease.lease_id, "temporary machine requested");
+                machine.sync_spot(&lease);
                 // cloudlease answers a provider failure with the lease already ending
                 match lease.release_reason() {
                     Some(reason) => {
@@ -1682,6 +1767,14 @@ async fn end_jobs_of_lost_machine(
 
 /// The lease of a machine that has not joined, so it never renewed and its
 /// heartbeat deadline is still the end of its boot grace
+/// Take the run's spend onto its pool, keeping the last known spend when
+/// cloudlease reports none, so an older answer never erases it
+fn sync_cost(pool: &mut Pool, run: &Run) {
+    if let Some(cost) = PoolCost::of_run(run) {
+        pool.cost = Some(cost);
+    }
+}
+
 fn machine_lease(lease: &Lease) -> MachineLease {
     MachineLease {
         lease: lease.lease_id.clone(),

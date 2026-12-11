@@ -93,6 +93,30 @@ A pool stops when cloudlease refuses a machine for good, or after three `create_
 | `setup_failed` | The pool's [setup script](#setup) failed on three machines in a row; not cloudlease's refusal, but it stops the pool the same way |
 | others, such as `invalid_boot` or `unauthorized` | A request or configuration error to fix before a new pool |
 
+## Cost
+
+`pool show` and `pool list` give what the pool's run spent, as cloudlease last reported it, in `cost`, and each AWS Spot machine's placement and cost in its `spot`. Amounts are US dollar strings such as `"0.412000"`, exactly as cloudlease sent them.
+
+```json
+"cost": { "accrued_usd": "1.250000", "actual_cost_usd": "0.412000", "actual_cost_final": true },
+"machines": [{ "name": "afv-1a2b3c4d", "state": "released", "spot": {
+  "instance_type": "g6e.xlarge", "availability_zone": "us-east-1f",
+  "spot_price_per_hour_usd": "1.269600", "overhead_per_hour_usd": "0.010000",
+  "actual_cost_usd": "0.412000", "finalized": true } }]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `cost.accrued_usd` | Spend at the class's ceiling price, the rate `--spend-cap` and cloudlease's caps count |
+| `cost.actual_cost_usd` | What the run actually cost, such as AWS Spot's clearing price plus overhead. Absent when any billed machine has no actual cost, so it is never a partial sum |
+| `cost.actual_cost_final` | `true` once cloudlease priced every machine after it was gone; `false` while it may still change |
+| `spot.instance_type`, `spot.availability_zone` | Where AWS placed the Spot instance |
+| `spot.spot_price_per_hour_usd` | The latest Spot clearing price. Absent when AWS price history was unavailable |
+| `spot.overhead_per_hour_usd` | Per-hour cost on top of the Spot price, such as the root volume |
+| `spot.actual_cost_usd` | The machine's cost so far, or in total once `finalized`. Absent when AWS price history was unavailable |
+
+The coordinator takes these from each run read. cloudlease prices an AWS Spot machine only once it is gone, so a released pool keeps reading its run for up to an hour after its release, until the cost is final, and then keeps the last answer. Missing prices never hold up a machine's or a pool's release. A pool on another provider has no `spot`, and one on a cloudlease that reports no spend has no `cost`.
+
 ## On the machine
 
 The machine's boot data, written by the coordinator and passed through cloudlease, installs the static Homebased release for the machine's architecture and checks it against the release's `.sha256`, or downloads the `homebased_archive` and checks it against the sha256 the coordinator pinned, and starts `homebased daemon serve` on loopback with a `[temporary]` config section naming the coordinator's iroh endpoint. The daemon then:
