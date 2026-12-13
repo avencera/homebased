@@ -1,5 +1,9 @@
 # Configure Fleet and find machines
 
+Run `homebased --json status` to check `fleet.warnings` before remote work. A route warning names the source (`from`) and destination (`to`). A missing return route can block results. An unchecked machine did not supply its peer list. Run `homebased fleet discover` on the affected machines and check both configurations.
+
+Local task events use separate workers from remote deliveries. A Fleet warning alone does not explain a pending local callback. Compare `origin_machine` and `execution_machine` in `homebased --json task show <id>`.
+
 ## Config file
 
 Default: `~/.config/homebased/config.toml` (optional; if absent, Fleet is disabled). Override with `--config <path>` or `HOMEBASED_CONFIG` (explicit paths must exist and pass validation). Read at daemon startup.

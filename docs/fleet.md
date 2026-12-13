@@ -49,6 +49,21 @@ homebased --json fleet remove http://training:7677
 `fleet remove <machine-uuid>` forgets a known machine, but a configured address
 will be probed again.
 
+## Check connections in both directions
+
+Run `homebased status` before you send work to another machine. A warning such as
+`Fleet beta -> alpha: no entry for this machine` means beta has no route back
+to alpha. Results can stay on beta. Run `homebased fleet discover` on both
+machines and check that each lists the other. For iroh, check the endpoint IDs
+on both machines.
+
+Status reads recent probe results from the local daemon and its reachable peers.
+It compares routes by machine ID, including routes between peers. The remote
+reads share a two-second limit. An unchecked machine did not return a usable
+inventory. A successful check does not confirm delivery to an agent thread.
+`homebased --json status` includes `fleet.checked_machines` and `fleet.warnings`,
+or a Fleet error if the local inventory could not be read. Quiet mode skips the check.
+
 ## iroh link
 
 A machine can also run an [iroh](https://www.iroh.computer) endpoint, the Fleet

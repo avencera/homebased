@@ -5,6 +5,8 @@
 //! fails to give is reported in its place, so one broken endpoint still
 //! leaves the rest of the view
 
+mod fleet;
+
 use std::collections::HashSet;
 use std::io;
 use std::process::ExitCode;
@@ -278,14 +280,23 @@ fn gpu_lines(resources: &ResourceList, jobs: Option<&JobList>) -> Vec<GpuLine> {
 /// `homebased status`: counts of each kind of work on this machine
 pub async fn status(ctx: &Ctx) -> Result<ExitCode, AppError> {
     let snapshot = Snapshot::read(ctx).await;
+    let fleet = match (ctx.output, &snapshot) {
+        (OutputMode::Quiet, _) | (_, Snapshot::Down(_)) => None,
+        _ => Some(fleet::read(&Client::new(ctx.home.sock_path())).await),
+    };
     match ctx.output {
-        OutputMode::Json => ctx.print_json(status_json(&snapshot))?,
+        OutputMode::Json => ctx.print_json(status_json(&snapshot, fleet.as_ref()))?,
         OutputMode::Quiet => match &snapshot {
             Snapshot::Down(_) => println!("down"),
             Snapshot::Up(live) => println!("{}", live.daemon.in_flight),
         },
         OutputMode::Human => {
             print_status(&snapshot);
+            match fleet {
+                Some(Ok(health)) => health.print(),
+                Some(Err(err)) => println!("WARNING   could not check Fleet: {err}"),
+                None => {}
+            }
             println!("\nMore:");
             print_pointers(&mut io::stdout(), Guide::Status.pointers())?;
         }
@@ -294,7 +305,7 @@ pub async fn status(ctx: &Ctx) -> Result<ExitCode, AppError> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn status_json(snapshot: &Snapshot) -> Value {
+fn status_json(snapshot: &Snapshot, fleet: Option<&Part<fleet::Health>>) -> Value {
     let commands = Guide::Status.pointers();
     let live = match snapshot {
         Snapshot::Down(err) => {
@@ -314,6 +325,7 @@ fn status_json(snapshot: &Snapshot) -> Value {
     } = &live.daemon;
     json!({
         "daemon": { "state": "up", "version": version, "pid": pid, "web": web, "in_flight": in_flight },
+        "fleet": fleet.map(|part| part_json(part, |health| json!(health))),
         "tasks": part_json(&live.tasks, |tasks| json!(TaskCounts::of(tasks))),
         "gpus": part_json(&live.resources, |list| json!(gpu_lines(list, live.jobs.as_ref().ok()))),
         "jobs": part_json(&live.jobs, |list| json!(JobCounts::of(&list.jobs))),

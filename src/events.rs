@@ -10,6 +10,13 @@ use crate::domain::{CallbackStatus, ProcessStatus, TaskId};
 use crate::error::AppError;
 use crate::machine::MachineId;
 
+/// Which tasks share delivery capacity on the execution machine
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DeliveryGroup {
+    Local,
+    Remote,
+}
+
 /// Immutable content of one executor event
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]

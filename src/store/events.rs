@@ -80,9 +80,14 @@ fn origin_route_on(conn: &Connection, task: TaskId) -> Result<OriginRoute, Event
 }
 
 /// Parse the task UUID column that `sql` selects from the `table` it names
-fn task_ids(conn: &Connection, sql: &str, table: &str) -> Result<Vec<TaskId>, EventError> {
+fn task_ids(
+    conn: &Connection,
+    sql: &str,
+    table: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<TaskId>, EventError> {
     let mut stmt = conn.prepare(sql).map_err(storage)?;
-    stmt.query_map([], |row| row.get::<_, String>(0))
+    stmt.query_map(params, |row| row.get::<_, String>(0))
         .map_err(storage)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(storage)?

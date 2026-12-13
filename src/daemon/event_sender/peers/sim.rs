@@ -47,7 +47,7 @@ use crate::daemon::event_sender::scan::{self, Limits};
 use crate::daemon::event_sender::{EVENTS_PATH, MAX_TASKS, Sender};
 use crate::domain::{API_VERSION, ProcessStatus, TaskEnv, TaskId};
 use crate::error::AppError;
-use crate::events::{EventPayload, EventRouteState, OutboxState, TaskEvent};
+use crate::events::{DeliveryGroup, EventPayload, EventRouteState, OutboxState, TaskEvent};
 use crate::fleet::address::MachineAddress;
 use crate::fleet::http::{ClusterResponse, DEFAULT_REQUEST_TIMEOUT, TransportError};
 use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
@@ -401,6 +401,7 @@ impl Executor {
             Actor::spawn(None, NoSupervisor, ()).await.map_err(text)?;
         let changes = crate::daemon::actors::store::StoreChanges::subscribe(&store).await;
         let sender = Sender {
+            group: DeliveryGroup::Remote,
             store: store.clone(),
             supervisor: supervisor.clone(),
             local: lock(shared).execution_machine,

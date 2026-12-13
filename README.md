@@ -14,6 +14,7 @@ It runs on Linux and macOS.
 - Queue GPU jobs by priority on a shared machine
 - Spread builds and tests across your machines
 - Send work to other machines on your LAN or tailnet
+- Check both directions of Fleet connections with `homebased status` and see which machines cannot send results back
 - Check tasks and queues, and browse files, from a web dashboard
 
 ## Install

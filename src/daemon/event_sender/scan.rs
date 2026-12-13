@@ -112,6 +112,7 @@ pub(super) trait Outbox: Clone + Send + Sync + 'static {
 /// What the loop remembers of one key
 #[derive(Debug, Clone, Copy)]
 struct Memory {
+    first_seen: Instant,
     /// Backoff after the last failed attempt
     retry: Option<Retry>,
     /// Position of the event `spent` and `waiting_since` count for
@@ -123,6 +124,7 @@ struct Memory {
 impl Memory {
     fn on(position: u64) -> Self {
         Self {
+            first_seen: Instant::now(),
             retry: None,
             on: position,
             spent: 0,
@@ -215,7 +217,7 @@ impl<O: Outbox> Scan<O> {
         if !self.has_free_slot() {
             return None;
         }
-        let pending = match self.outbox.pending().await {
+        let mut pending = match self.outbox.pending().await {
             Ok(pending) => pending,
             Err(error) => {
                 warn!("{} scan: {error}", O::NAME);
@@ -227,19 +229,13 @@ impl<O: Outbox> Scan<O> {
         let workers = &self.workers;
         self.memory
             .retain(|key, _| keys.contains(key) || workers.contains(key));
-        let now = Instant::now();
-        let mut next_retry = None;
-        for (key, item) in pending {
-            if !self.has_free_slot() {
-                break;
-            }
-            if self.workers.contains(&key) {
-                continue;
-            }
-            let position = O::position(&item);
-            let memory = self
-                .memory
-                .entry(key)
+        // remember even the keys that do not fit. A slow attempt can outlast
+        // the backoff of every earlier key and otherwise starve the rest
+        pending.retain(|(key, _)| !workers.contains(key));
+        for (key, item) in &pending {
+            let position = O::position(item);
+            self.memory
+                .entry(*key)
                 .and_modify(|memory| {
                     // a new event starts with a full budget and no wait
                     if memory.on != position {
@@ -247,6 +243,18 @@ impl<O: Outbox> Scan<O> {
                     }
                 })
                 .or_insert_with(|| Memory::on(position));
+        }
+        pending.sort_by_cached_key(|(key, _)| {
+            let memory = &self.memory[key];
+            memory.retry.map_or(memory.first_seen, |retry| retry.next)
+        });
+        let now = Instant::now();
+        let mut next_retry = None;
+        for (key, item) in pending {
+            if !self.has_free_slot() {
+                break;
+            }
+            let memory = &self.memory[&key];
             if let Some(until) = memory.retry.and_then(|retry| retry.waiting_until(now)) {
                 next_retry = earliest(next_retry, Some(until));
                 continue;

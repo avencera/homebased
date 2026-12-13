@@ -20,7 +20,7 @@ use crate::submission::{HeldPhase, SubmissionState};
 impl Store {
     /// Task IDs with an unsettled callback, including those left by a prior daemon
     pub fn pending_inbox_tasks(&self) -> Result<Vec<TaskId>, EventError> {
-        task_ids(&self.conn, &pending_inbox_tasks_sql(), "inbox")
+        task_ids(&self.conn, &pending_inbox_tasks_sql(), "inbox", [])
     }
 
     /// Select only the first unsettled event after the route's contiguous cursor

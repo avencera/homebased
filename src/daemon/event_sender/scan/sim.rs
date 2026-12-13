@@ -479,3 +479,47 @@ async fn simulate(seed: u64) -> Result<(), String> {
 fn scan_loop_simulation() {
     run_seeds(TEST, &seeds(0..48), simulate);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_peer_cannot_keep_later_tasks_behind_its_retries() {
+    #[derive(Clone)]
+    struct Slow;
+
+    impl Outbox for Slow {
+        type Key = u8;
+        type Item = ();
+        const NAME: &'static str = "slow peer";
+
+        async fn pending(&self) -> Result<Vec<(u8, ())>, AppError> {
+            Ok(vec![(1, ()), (2, ()), (3, ())])
+        }
+
+        fn position((): &()) -> u64 {
+            0
+        }
+
+        fn send(&self, _: u8, (): (), _: Budget) -> impl Future<Output = Attempt> + Send + 'static {
+            let delay = tokio::time::sleep(Duration::from_secs(5));
+            async move {
+                delay.await;
+                Err(Unsettled::Later("peer offline".into()))
+            }
+        }
+    }
+
+    let mut scan = super::Scan {
+        outbox: Slow,
+        clock: Clock::System,
+        limits: Limits::unbudgeted(1),
+        workers: Default::default(),
+        memory: Default::default(),
+    };
+    for expected in [1, 2, 3, 1, 2, 3] {
+        scan.schedule().await;
+        let Some((key, result)) = scan.workers.join_next().await else {
+            panic!("no attempt for {expected}");
+        };
+        assert_eq!(key, expected);
+        scan.record(key, result);
+    }
+}

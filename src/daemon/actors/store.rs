@@ -29,8 +29,8 @@ use crate::usage::TaskUsage;
 use std::num::NonZeroU64;
 
 use crate::events::{
-    DeliveryOutcome, EventAcceptance, EventError, EventRouteStatus, FailedInboxEvent, InboxEvent,
-    OutboxEvent, TaskEvent, WaitingInboxEvent,
+    DeliveryGroup, DeliveryOutcome, EventAcceptance, EventError, EventRouteStatus,
+    FailedInboxEvent, InboxEvent, OutboxEvent, TaskEvent, WaitingInboxEvent,
 };
 use crate::machine::MachineId;
 use crate::machine_wait::CoalesceKey;
@@ -554,6 +554,8 @@ pub(crate) enum StoreMsg {
     },
     /// Find all deliverable executor outbox tasks
     PendingOutboundTasks {
+        local: MachineId,
+        group: DeliveryGroup,
         reply: RpcReplyPort<Result<Vec<TaskId>, AppError>>,
     },
     /// Compact one bounded batch of old, settled event payloads
@@ -1191,7 +1193,7 @@ impl StoreMsg {
             Self::PendingExecutorCancellations { reply } => reply.is_closed(),
             Self::ScheduledMessages { reply, .. } => reply.is_closed(),
             Self::MessageDelivery { reply, .. } => reply.is_closed(),
-            Self::PendingOutboundTasks { reply } => reply.is_closed(),
+            Self::PendingOutboundTasks { reply, .. } => reply.is_closed(),
             Self::FirstPendingOutbound { reply, .. } => reply.is_closed(),
             Self::OutboundEventAtOrAfter { reply, .. } => reply.is_closed(),
             Self::OutboundRouteStatus { reply, .. } => reply.is_closed(),
@@ -2026,9 +2028,16 @@ impl StoreWorker {
             StoreMsg::CommitMessageReceipt { receipt, reply } => {
                 send_reply(reply, state.commit_message_receipt(&receipt));
             }
-            StoreMsg::PendingOutboundTasks { reply } => {
-                send_reply(reply, state.pending_outbound_tasks().map_err(event_error))
-            }
+            StoreMsg::PendingOutboundTasks {
+                local,
+                group,
+                reply,
+            } => send_reply(
+                reply,
+                state
+                    .pending_outbound_group(Some((local, group)))
+                    .map_err(event_error),
+            ),
             StoreMsg::CompactOldEventPayloads { reply } => send_reply(
                 reply,
                 state.compact_old_event_payloads().map_err(event_error),

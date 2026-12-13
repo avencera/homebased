@@ -26,7 +26,7 @@ description: "Run long, unattended agent CLIs and task commands through the home
 - **Direct messages:** `homebased message send --machine <name> --thread <ref>` queues behind a running turn; add `--steer` only when it must interrupt the current turn. Use `--worker <task>` to steer a running Claude worker, and `task followup` for a finished worker. Add `--at <time>` or `--in <duration>` to send later, and `--self` with either to wake your own thread then ([messages.md](references/messages.md#send-at-a-set-time)).
 - **Thread management:** `homebased thread context [--children]`, `read`, `compact`, `watch`, `interrupt [--stop]`, `answer`, `report`, and `detach` work across Fleet ([threads.md](references/threads.md)).
 - **Remote T3 threads:** use `homebased t3 launch --machine <name>` (and `t3 project add` / `t3 project icon`); read [t3.md](references/t3.md#launching-a-thread-on-another-machine) first.
-- **Quick overview & daemon lifecycle:** `homebased status` summarizes this machine; `homebased ls` (`list`, `ps`) lists active tasks, jobs, services, and standing services; `homebased queue` is `resource jobs`. Use `homebased daemon stop` or `homebased daemon restart`, never raw `systemctl` or `launchctl`.
+- **Quick overview & daemon lifecycle:** `homebased status` summarizes this machine and warns about missing Fleet routes in either direction; `homebased ls` (`list`, `ps`) lists active tasks, jobs, services, and standing services; `homebased queue` is `resource jobs`. Use `homebased daemon stop` or `homebased daemon restart`, never raw `systemctl` or `launchctl`.
 
 ## Route
 

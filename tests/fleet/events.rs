@@ -326,3 +326,38 @@ async fn new_local_reports_and_exit_use_sequenced_callbacks_across_restart() {
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(fs::read_to_string(&callbacks).unwrap(), before);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_events_arrive_while_remote_workers_wait_for_a_peer() {
+    let mut peer = Daemon::start("slow", true);
+    let mut executor = Daemon::start("executor", true);
+    add_peer(&executor, &peer);
+    executor.stop();
+    peer.stop();
+    // keep the verified address open without answering any probes
+    let _silent = std::net::TcpListener::bind(("127.0.0.1", peer.port)).unwrap();
+    let remote = TaskId::new();
+    seed_event(&executor, &peer, remote, false, 1);
+    for _ in 1..8 {
+        seed_event(&executor, &peer, TaskId::new(), false, 1);
+    }
+    let local = TaskId::new();
+    seed_event(&executor, &executor, local, true, 2);
+    executor.spawn();
+    assert!(wait_until(Duration::from_secs(3), || route_state(
+        &executor, local
+    )
+    .acknowledged
+        == 2));
+    assert_eq!(route_state(&executor, remote).pending, 1);
+    let store = Store::open(&executor.home.join(homebased::home::DB_NAME)).unwrap();
+    assert_eq!(
+        store
+            .inbound_events(local)
+            .unwrap()
+            .iter()
+            .map(|event| event.event.seq.get())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+}

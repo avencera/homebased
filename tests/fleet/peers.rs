@@ -495,3 +495,59 @@ async fn fleet_view_links_peers_at_their_https_dashboard() {
         "{view}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_reports_missing_return_and_cross_machine_routes_until_repaired() {
+    let alpha = Daemon::start("alpha", true);
+    let beta = Daemon::start("beta", true);
+    let gamma = Daemon::start("gamma", true);
+    for machine in [&alpha, &beta, &gamma] {
+        wait_for_probe(&machine.address()).await;
+    }
+    let fleet = || {
+        let output = alpha.cmd().args(["--json", "status"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        status["fleet"].clone()
+    };
+    super::add_peer(&alpha, &beta);
+    assert_eq!(
+        fleet(),
+        serde_json::json!({"checked_machines":2,"warnings":[
+            {"kind":"route","from":"beta","to":"alpha","reason":"unknown"}
+        ]})
+    );
+    let human = alpha.cmd().arg("status").output().unwrap();
+    assert!(String::from_utf8_lossy(&human.stdout).contains("WARNING   Fleet beta -> alpha"));
+    super::add_peer(&beta, &alpha);
+    super::add_peer(&beta, &gamma);
+    assert_eq!(
+        fleet()["warnings"],
+        serde_json::json!([{"kind":"route","from":"alpha","to":"gamma","reason":"unknown"}])
+    );
+    assert!(
+        beta.cmd()
+            .args(["fleet", "remove", "gamma"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    super::add_peer(&alpha, &gamma);
+    super::add_peer(&gamma, &alpha);
+    super::add_peer(&gamma, &beta);
+    assert_eq!(
+        fleet(),
+        serde_json::json!({"checked_machines":3,"warnings":[
+            {"kind":"route","from":"beta","to":"gamma","reason":"unknown"}
+        ]})
+    );
+    super::add_peer(&beta, &gamma);
+    assert_eq!(
+        fleet(),
+        serde_json::json!({"checked_machines":3,"warnings":[]})
+    );
+}

@@ -26,7 +26,7 @@ use crate::daemon::actors::{StoreMsg, SupervisorMsg, call};
 use crate::daemon::cluster::{EventBody, ReceiveEvent};
 use crate::domain::{API_VERSION, TaskId};
 use crate::error::AppError;
-use crate::events::{EventAcceptance, TaskEvent};
+use crate::events::{DeliveryGroup, EventAcceptance, TaskEvent};
 use crate::fleet::FleetState;
 use crate::fleet::http::ClusterResponse;
 use crate::machine::MachineId;
@@ -45,6 +45,7 @@ pub(crate) const EVENTS_PATH: &str = "/v1/cluster/events";
 /// local origin, and through `peers` for a remote one
 #[derive(Clone)]
 pub(crate) struct Sender<P> {
+    group: DeliveryGroup,
     store: ActorRef<StoreMsg>,
     supervisor: ActorRef<SupervisorMsg>,
     local: MachineId,
@@ -190,13 +191,26 @@ pub(crate) async fn run(
 ) {
     let changes = StoreChanges::subscribe(&store).await;
     let sender = Sender {
+        group: DeliveryGroup::Remote,
         store: store.clone(),
         supervisor,
         local,
         peers: fleet.handle().cloned().map(FleetPeers::new),
     };
+    // remote discovery can occupy every network worker while local results are ready
+    let local_sender = Sender {
+        group: DeliveryGroup::Local,
+        ..sender.clone()
+    };
+    let local_changes = StoreChanges::subscribe(&store).await;
     tokio::join!(
         scan::run(sender, changes, clock, Limits::unbudgeted(MAX_TASKS)),
+        scan::run(
+            local_sender,
+            local_changes,
+            clock,
+            Limits::unbudgeted(MAX_TASKS)
+        ),
         clean_up_events(&store),
     );
 }
@@ -259,6 +273,8 @@ impl<P: Peers> Outbox for Sender<P> {
 
     async fn pending(&self) -> Result<Vec<(TaskId, ())>, AppError> {
         let tasks = call(&self.store, |reply| StoreMsg::PendingOutboundTasks {
+            local: self.local,
+            group: self.group,
             reply,
         })
         .await?;

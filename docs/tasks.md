@@ -253,7 +253,7 @@ and does what `task cancel`, `resource job cancel`, or `service stop` does
 for that kind. It checks this machine's services and jobs first, then looks
 the task up as `task cancel` does.
 
-`homebased status` summarizes this machine: whether the daemon is up, how many tasks are running, queued, and held, each GPU and the job it runs, how many GPU queue jobs are active and queued, and how many services are up. `homebased ls` (also `list` and `ps`) lists every held, queued, or running task, GPU queue job, and service, one row each; a GPU job's run task shows only as its job. Both read the local daemon, end with the commands that show each part in full, and take `--json`. A part the daemon could not give is reported in its place. A guessed top-level word such as `jobs` or `logs` fails with a usage error that names the commands to run instead.
+`homebased status` summarizes this machine: whether the daemon is up, how many tasks are running, queued, and held, each GPU and the job it runs, how many GPU queue jobs are active and queued, and how many services are up. `homebased ls` (also `list` and `ps`) lists every held, queued, or running task, GPU queue job, and service, one row each; a GPU job's run task shows only as its job. Status also checks [Fleet connections](fleet.md#check-connections-in-both-directions) in both directions. Both read the local daemon, end with the commands that show each part in full, and take `--json`. A part the daemon could not give is reported in its place. A guessed top-level word such as `jobs` or `logs` fails with a usage error that names the commands to run instead.
 
 `task show` and `task list` include `worker_thread`. A Claude task records its
 session id when it starts running. A Codex task records the thread from its
@@ -321,7 +321,9 @@ Only the origin machine sends `codex queue` to the original thread. It uses the
 environment and directory captured when the task was submitted. The executor
 runs the child and owns its process state, reports, and logs. A network outage
 does not stop the child. The executor keeps unacknowledged events and retries
-delivery. A daemon stop waits up to 10 seconds for a callback send under way to
+delivery. Local events have separate delivery workers, so a slow or offline
+peer cannot block local callbacks. Workers take ready events in order of first arrival or retry time.
+A daemon stop waits up to 10 seconds for a callback send under way to
 save its result. Callback delivery can still repeat after a crash or a send
 that outlasts that wait, so use the event identity to ignore duplicates.
 

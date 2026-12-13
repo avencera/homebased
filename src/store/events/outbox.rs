@@ -8,8 +8,8 @@ use super::{decode, encode, executor_identity_on, sql_seq, storage, task_ids, va
 use crate::domain::{API_VERSION, TaskId};
 use crate::error::AppError;
 use crate::events::{
-    EventError, EventPayload, EventRouteState, EventRouteStatus, OutboxEvent, OutboxState,
-    TaskEvent,
+    DeliveryGroup, EventError, EventPayload, EventRouteState, EventRouteStatus, OutboxEvent,
+    OutboxState, TaskEvent,
 };
 use crate::machine::MachineId;
 use crate::store::{Store, fmt_time};
@@ -18,12 +18,25 @@ use crate::submission::ExecutorIdentity;
 impl Store {
     /// Find tasks with pending events whose route is not orphaned
     pub fn pending_outbound_tasks(&self) -> Result<Vec<TaskId>, EventError> {
+        self.pending_outbound_group(None)
+    }
+
+    pub(crate) fn pending_outbound_group(
+        &self,
+        group: Option<(MachineId, DeliveryGroup)>,
+    ) -> Result<Vec<TaskId>, EventError> {
+        let (machine, local) = group
+            .map(|(id, group)| (id.to_string(), matches!(group, DeliveryGroup::Local)))
+            .unzip();
         task_ids(
             &self.conn,
             "SELECT DISTINCT o.task_id FROM executor_outbox o
+             LEFT JOIN executor_identities i ON i.task_id=o.task_id
              LEFT JOIN executor_event_routes r ON r.task_id=o.task_id
-             WHERE o.state='pending' AND r.task_id IS NULL ORDER BY o.task_id",
+             WHERE o.state='pending' AND r.task_id IS NULL
+             AND (?1 IS NULL OR (i.origin_machine=?1)=?2) ORDER BY o.task_id",
             "outbox",
+            params![machine, local],
         )
     }
 

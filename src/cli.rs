@@ -216,7 +216,7 @@ pub enum Command {
     Gc(gc::GcArgs),
     /// Replace this binary from GitHub and restart the daemon and dashboard
     Update(update::UpdateArgs),
-    /// Summarize this machine: the daemon, active tasks, each GPU and its job, the GPU queue, and services
+    /// Summarize local work and check Fleet connections in both directions
     ///
     /// Ends with the commands that show each part in full
     Status,
