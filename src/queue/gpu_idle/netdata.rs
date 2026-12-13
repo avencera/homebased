@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn charts_match_by_label_or_by_the_uuid_in_the_id() {
         let listing = serde_json::json!({
-            "hostname": "ai5090",
+            "hostname": "forge",
             "charts": {
                 "nvidia_smi_rtx5090.gpu_gpu-6f3c1d2e-0000-1111-2222-333344445555_gpu_utilization": {
                     "id": "nvidia_smi_rtx5090.gpu_gpu-6f3c1d2e-0000-1111-2222-333344445555_gpu_utilization",

@@ -8,10 +8,10 @@ Pick exactly one destination form:
 
 ```bash
 # By machine + thread reference
-homebased --json message send --machine code --thread <thread-ref> --message "..."
+homebased --json message send --machine forge --thread <thread-ref> --message "..."
 
 # By machine + Codex working directory
-homebased --json message send --machine code --cwd '~/code/homebased' --message "..."
+homebased --json message send --machine forge --cwd '~/code/homebased' --message "..."
 
 # By task origin thread (no --machine)
 homebased --json message send --task <task-uuid> --message "..."
@@ -39,7 +39,7 @@ Add `--at <time>` or `--in <duration>` to any destination form to send later ins
 homebased message send --self --at '4:30pm' --message "Check whether the deploy finished."
 
 # Remind another thread in 2 hours
-homebased --json message send --machine code --thread <ref> --in 2h --message "..."
+homebased --json message send --machine forge --thread <ref> --in 2h --message "..."
 
 homebased message scheduled          # waiting and in-flight messages on this machine
 homebased message scheduled --all    # also delivered, failed, and cancelled
@@ -97,7 +97,7 @@ An immediate send is synchronous and at-least-once (no offline mailbox or backgr
 
 ```bash
 message_id="$(uuidgen)"
-homebased --json message send --machine code --thread <ref> --message "..." --message-id "$message_id"
+homebased --json message send --machine forge --thread <ref> --message "..." --message-id "$message_id"
 ```
 
 - `daemon_busy` from the local daemon is retried by the CLI itself for ~90 s under the same message UUID. If it persists, the send fails with `message_delivery_failed` whose `input.message_id` (and message text) names the UUID to retry with; it may still have been delivered.

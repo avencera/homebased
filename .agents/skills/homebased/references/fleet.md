@@ -11,7 +11,7 @@ Default: `~/.config/homebased/config.toml` (optional; if absent, Fleet is disabl
 ```toml
 [fleet]
 enabled = true
-machine_name = "code"
+machine_name = "forge"
 
 [fleet.discovery]
 mdns = true
@@ -89,7 +89,7 @@ All `fleet` commands use the local socket (`fleet machines` works with Fleet dis
 ```bash
 homebased --json fleet machines
 homebased --json fleet discover
-homebased --json fleet probe code
+homebased --json fleet probe forge
 homebased --json fleet probe http://training:7677
 homebased --json fleet add http://training:7677
 homebased --json fleet remove http://training:7677

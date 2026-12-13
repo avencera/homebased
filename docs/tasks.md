@@ -92,8 +92,8 @@ spec. This example is a remote task spec:
 ```json
 {
   "api_version": 1,
-  "name": "run cargo checks on code",
-  "machine": "code",
+  "name": "run cargo checks on forge",
+  "machine": "forge",
   "cwd": "~/code/homebased",
   "timeout": "2h",
   "workload": {

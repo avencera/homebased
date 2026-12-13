@@ -4,7 +4,7 @@ A pool is a CI class whose cloud machines cloudlease creates on demand and delet
 
 ## Create, submit, release
 
-Run pool commands and pool `ci run` submits on the coordinator (the daemon with `[pools]` and `[fleet.iroh]` config, `code` today): only it reaches pool machines. Ask the user before creating a pool (it costs money) and for any `--spend-cap`.
+Run pool commands and pool `ci run` submits on the coordinator (the daemon with `[pools]` and `[fleet.iroh]` config, `forge` today): only it reaches pool machines. Ask the user before creating a pool (it costs money) and for any `--spend-cap`.
 
 ```sh
 homebased --json pool create afv --machine-class do-c16 --max 16 --deadline 6h --env-file ~/.config/afv/pool.env

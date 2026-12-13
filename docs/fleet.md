@@ -7,7 +7,7 @@ listener. The port defaults to `7677` when it is not in the address.
 ```toml
 [fleet]
 enabled = true
-machine_name = "code"
+machine_name = "forge"
 
 [fleet.discovery]
 mdns = true
@@ -39,7 +39,7 @@ Use the Fleet commands to check discovery and manage addresses:
 ```sh
 homebased --json fleet machines
 homebased --json fleet discover
-homebased --json fleet probe code
+homebased --json fleet probe forge
 homebased --json fleet add http://training:7677
 homebased --json fleet remove http://training:7677
 ```

@@ -22,7 +22,7 @@ For a `task` workload, skip writing a spec:
 
 ```bash
 homebased task run --name "release build" --timeout 2h -- cargo build --release
-homebased task run --name "eval on code" --machine code --cwd ~/code/project -- just eval
+homebased task run --name "eval on forge" --machine forge --cwd ~/code/project -- just eval
 ```
 
 Runs in the current directory (`--cwd` overrides; with `--machine`, paths under `$HOME` are sent as `~/...`). Arguments after `--` are an argv array with no shell (use `-- sh -lc '...'` for pipes or `&&`). Supports `--after`, `--wait-for-machine`, `--dry-run`, `--request-id`, `--allow-other-thread`, `--mem-peak <GiB>`, `--priority high|medium|low`, `--gpu-visible` (`"gpu": "visible"`), and `--no-envrc` (`"envrc": "ignore"`). Without `--name`, the command line is used. `--timeout` (default `1h`, min `30m`) sets the output-inactivity check (`TASK_CHECK_DUE`); it never kills the child.

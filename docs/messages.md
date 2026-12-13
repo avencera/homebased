@@ -9,7 +9,7 @@ same `--message-id` reaches the thread the first attempt chose:
 
 ```sh
 homebased --json message send \
-  --machine code \
+  --machine forge \
   --thread <thread-ref> \
   --source-thread <source-thread-uuid> \
   --message "Please review this change."
@@ -50,7 +50,7 @@ message, so a thread can set itself a reminder:
 
 ```sh
 homebased message send --self --at '4:30pm' --message "Check whether the deploy finished."
-homebased message send --machine code --thread <thread-ref> --in 2h --message "..."
+homebased message send --machine forge --thread <thread-ref> --in 2h --message "..."
 homebased message scheduled [--all]
 homebased message cancel <message-uuid>
 ```

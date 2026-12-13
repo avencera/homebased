@@ -8,7 +8,7 @@ A machine offers nothing until it is given slots. Set a class's slot count on th
 
 ```sh
 homebased ci capacity rust 6
-homebased ci capacity android 1 --machine code
+homebased ci capacity android 1 --machine forge
 homebased ci capacity xcode 2 --machine mac-mini
 ```
 
@@ -20,7 +20,7 @@ Each slot is a queue resource named `<class>-<n>`, such as `rust-3`. The name is
 
 ```sh
 homebased ci run --class rust --git -- cargo test --workspace
-homebased ci run --class android --machine code --kill-after 45m -- ./gradlew connectedCheck
+homebased ci run --class android --machine forge --kill-after 45m -- ./gradlew connectedCheck
 homebased ci run --class rust --repo git@github.com:me/app.git --commit "$sha" --workdir rust -- just test
 ```
 
@@ -82,7 +82,7 @@ A drained machine finishes its running CI jobs and starts no new ones, and place
 ## Move a waiting job
 
 ```sh
-homebased ci move "$job" --machine code
+homebased ci move "$job" --machine forge
 homebased ci move "$job" --any --priority high
 ```
 
@@ -101,7 +101,7 @@ Past `--kill-after`, counted from the run's start, the queue stops the run the w
 ```sh
 homebased ci slots
 homebased ci stats --since 7d
-homebased ci stats --since 24h --class rust --machine code
+homebased ci stats --since 24h --class rust --machine forge
 ```
 
 `ci slots` lists each machine's admission, load per core, free disk, per-class counts, and each slot with its run. `ci stats` reports, per machine and class, the jobs that ended in the window or have not ended, how many are waiting, the p50 and p90 of queue wait and run time, and how many timed out. A job's wait runs from its submit on the origin to its run's start on the machine, so it includes time waiting on the origin. Both commands read every reachable machine and list those they could not read. `--json` prints the full answer.
