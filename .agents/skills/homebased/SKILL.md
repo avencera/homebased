@@ -1,6 +1,6 @@
 ---
 name: homebased
-description: "Run long, unattended agent CLIs and task commands through the homebased daemon, and handle the HOMEBASED_EVENT callbacks it sends back. Use when the user invokes $homebased or $hbd, when work should run in the background and report back, when a HOMEBASED_EVENT arrives, to check, cancel, or resubmit tasks, when this session is a homebased worker, or to read or compact an agent thread's context, or read a T3 thread's messages, on a Fleet machine. Do not use for work that finishes inside the current turn."
+description: "Use $homebased or $hbd for background commands, agents, GPU and CI jobs, worker sessions, and HOMEBASED_EVENT callbacks. Check, cancel, or resubmit tasks, read Fleet and T3 threads, or compact agent context. Skip commands that finish this turn."
 ---
 
 # Homebased
