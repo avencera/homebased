@@ -1,23 +1,28 @@
 //! Local fleet control and read-only machine inventory.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use iroh::{EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use crate::daemon::AppState;
 use crate::daemon::actors::{StoreMsg, call};
 use crate::daemon::cluster::{ExecutionBody, ExecutionView};
-use crate::daemon::fleet_link::{HomeRelayView, LinkPeerView, PrivateRelayView};
+use crate::daemon::fleet_link::{
+    FleetLink, HomeRelayView, LinkPeerView, PrivateRelayView, SYNC_PATH,
+};
+use crate::daemon::web::Caller;
 use crate::domain::{API_VERSION, TaskId};
 use crate::error::AppError;
 use crate::events::{EventRouteStatus, FailedInboxEvent};
 use crate::fleet::address::MachineAddress;
 use crate::fleet::advertisement::ProbedMachine;
-use crate::fleet::directory::{PeerView, UnresolvedAddress};
+use crate::fleet::directory::{PeerView, Removal, RemoveTarget, UnresolvedAddress};
 use crate::fleet::http::ClusterClient;
+use crate::fleet::roster::{Roster, RosterState};
 use crate::fleet::runtime::{LocalIdentityStatus, RoundReport};
 use crate::machine::{MachineId, MachineName};
 use crate::message::schedule::{
@@ -94,14 +99,30 @@ pub struct AddressBody {
     pub address: MachineAddress,
 }
 
-/// Strict remove request. A known UUID or an explicit address is accepted.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum AddBody {
+    Http(AddressBody),
+    Iroh {
+        api_version: u32,
+        iroh: EndpointId,
+        relay: Option<RelayUrl>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RemoveBody {
-    /// Public API version.
-    pub api_version: u32,
-    /// Machine UUID or base HTTP URL.
-    pub machine_or_address: String,
+struct RemoveBody {
+    api_version: u32,
+    machine_or_address: RemoveTarget,
+    #[serde(default)]
+    local_only: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct RosterBody {
+    api_version: u32,
+    roster: Roster,
 }
 
 /// Result of a fleet control operation.
@@ -167,6 +188,7 @@ pub fn socket_routes() -> Router<AppState> {
         )
         .route("/v1/fleet/discover", post(discover))
         .route("/v1/fleet/probe", post(probe))
+        .route("/v1/fleet/roster/entries", get(roster))
         .route("/v1/fleet/add", post(add))
         .route("/v1/fleet/remove", post(remove))
 }
@@ -376,12 +398,66 @@ async fn probe(
     }))
 }
 
+fn link(state: &AppState) -> Result<&FleetLink, AppError> {
+    state.fleet_link.as_ref().ok_or_else(|| AppError::Usage {
+        message: "enable [fleet.iroh] to manage permanent peers".into(),
+    })
+}
+
+async fn roster(State(state): State<AppState>) -> Result<Json<RosterBody>, AppError> {
+    Ok(Json(RosterBody {
+        api_version: API_VERSION,
+        roster: link(&state)?.roster().await?,
+    }))
+}
+
+pub(super) fn sync_routes() -> Router<AppState> {
+    Router::new().route(SYNC_PATH, post(sync))
+}
+
+async fn sync(
+    caller: Caller,
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> Result<Json<Roster>, AppError> {
+    let Caller::FleetPeer(endpoint) = caller else {
+        return Err(AppError::Permission {
+            message: "roster sync requires an authenticated Fleet peer".into(),
+        });
+    };
+    let Json(remote) = Json::<Roster>::from_request(request, &state)
+        .await
+        .map_err(|err| AppError::Usage {
+            message: err.to_string(),
+        })?;
+    link(&state)?
+        .merge_roster(&state, endpoint, remote)
+        .await
+        .map(Json)
+}
+
 async fn add(
     State(state): State<AppState>,
-    Json(body): Json<AddressBody>,
+    Json(body): Json<AddBody>,
 ) -> Result<Json<ChangeBody>, AppError> {
-    check_version(body.api_version)?;
-    let changed = enabled(&state)?.add_explicit(body.address).await;
+    let fleet = enabled(&state)?;
+    let changed = match body {
+        AddBody::Http(body) => {
+            check_version(body.api_version)?;
+            fleet.add_explicit(body.address).await
+        }
+        AddBody::Iroh {
+            api_version,
+            iroh,
+            relay,
+        } => {
+            check_version(api_version)?;
+            link(&state)?
+                .edit_roster(&state, iroh, RosterState::Active { relay_url: relay })
+                .await?;
+            true
+        }
+    };
     Ok(Json(ChangeBody {
         api_version: API_VERSION,
         changed,
@@ -394,14 +470,19 @@ async fn remove(
 ) -> Result<Json<ChangeBody>, AppError> {
     check_version(body.api_version)?;
     let fleet = enabled(&state)?;
-    let changed = if let Ok(address) = body.machine_or_address.parse::<MachineAddress>() {
-        fleet.remove_explicit(&address).await
-    } else if let Ok(machine) = body.machine_or_address.parse::<MachineId>() {
-        fleet.forget_machine(machine).await
-    } else {
-        return Err(AppError::Usage {
-            message: "expected a machine UUID or HTTP address".into(),
-        });
+    let changed = match fleet
+        .removal(body.machine_or_address, body.local_only)
+        .await?
+    {
+        Removal::Revoke(id) => {
+            link(&state)?
+                .edit_roster(&state, id, RosterState::Removed)
+                .await?;
+            true
+        }
+        Removal::Forget(machine) => fleet.forget_machine(machine).await,
+        Removal::DropExplicit(address) => fleet.remove_explicit(&address).await,
+        Removal::Unknown => false,
     };
     Ok(Json(ChangeBody {
         api_version: API_VERSION,

@@ -59,7 +59,9 @@ transports = ["http", "iroh"] # omitted: entry's configured transports, HTTP fir
 
 - `homebased --json fleet endpoint-id` prints this installation's id (works with daemon down; generates key on first use).
 - Every `transports` entry requires its matching key (`address` or `iroh`) and vice versa (`config validate` enforces this).
-- Only endpoint ids in `[[fleet.machines]]` or `[fleet.iroh].peers` are allowed. List each peer on both sides so callbacks return over the link.
+- Verify endpoint IDs. On a new machine, add one existing peer. On that peer, add the new machine with `homebased fleet add --iroh <endpoint-id> [--relay <url>]`. Permanent peers on protocol 12 or later share these changes over authenticated iroh links. Older peers need local configuration.
+- `homebased fleet remove <name|machine-uuid|endpoint-id|http-url>` revokes a known iroh endpoint across the Fleet. Use the endpoint ID before the first successful probe. `--local-only` forgets local cache data and permits rediscovery. Plain HTTP additions stay local.
+- `homebased --json fleet roster` shows active and removed IDs. `[[fleet.machines]]` seeds absent IDs at startup. Removal takes precedence over stale seeds and extra inbound grants in `[fleet.iroh].peers`. Add the ID again to restore it. Roster changes need no restart. Sleeping machines catch up on reconnect.
 - An entry without `http` is link-only once a probe confirms its `iroh` id (`fleet machines`); confirm with both transports before dropping `http`.
 - To disable LAN HTTP on a link-only machine, set `HOMEBASED_WEB_LISTEN=off` (link streams are served directly without a TCP listener; temporary pool machines still bind `127.0.0.1:7677` automatically), or `HOMEBASED_WEB_LISTEN=127.0.0.1:7677` to keep only the local dashboard.
 - `fleet machines` shows `local.iroh` and each peer's confirmed `iroh` id. Restart the daemon after config edits.

@@ -7,12 +7,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::client::Client;
-use crate::daemon::fleet_api::{ChangeBody, DiscoverBody, MachinesBody, ProbeBody};
+use crate::daemon::fleet_api::{ChangeBody, DiscoverBody, MachinesBody, ProbeBody, RosterBody};
 use crate::domain::API_VERSION;
 use crate::error::AppError;
 use crate::fleet::address::MachineAddress;
 use crate::fleet::directory::PeerView;
-use crate::machine::{MachineId, MachineName};
+use crate::machine::MachineName;
 
 use super::{Ctx, OutputMode};
 
@@ -25,10 +25,26 @@ pub enum FleetCommand {
     Discover,
     /// Probe one machine or HTTP address.
     Probe { machine_or_address: String },
-    /// Add one durable explicit address.
-    Add { address: MachineAddress },
-    /// Remove one explicit address or forget one machine.
-    Remove { machine_or_address: String },
+    /// Add a local HTTP address or a permanent iroh peer across the Fleet
+    Add {
+        #[arg(required_unless_present = "iroh", conflicts_with = "iroh")]
+        address: Option<MachineAddress>,
+        /// Endpoint id of a trusted permanent peer
+        #[arg(long)]
+        iroh: Option<iroh::EndpointId>,
+        /// Home relay of the iroh peer
+        #[arg(long, requires = "iroh")]
+        relay: Option<iroh::RelayUrl>,
+    },
+    /// Remove a peer by name, machine UUID, endpoint id or HTTP URL
+    Remove {
+        machine_or_address: String,
+        /// Forget cached information here and leave permanent membership unchanged
+        #[arg(long)]
+        local_only: bool,
+    },
+    /// Show permanent iroh peers and retained removal records
+    Roster,
     /// Print this installation's endpoint id on the iroh Fleet link.
     ///
     /// Makes the key on first use, so peers can list the id before
@@ -82,35 +98,33 @@ pub async fn run(ctx: &Ctx, command: FleetCommand) -> Result<ExitCode, AppError>
             )?;
             serde_json::to_value(body)?
         }
-        FleetCommand::Add { address } => {
-            let body: ChangeBody = decode(
-                client
-                    .post(
-                        "/v1/fleet/add",
-                        &json!({ "api_version": API_VERSION, "address": address }),
-                    )
-                    .await?,
-            )?;
+        FleetCommand::Roster => {
+            let body: RosterBody = decode(client.get("/v1/fleet/roster/entries").await?)?;
+            serde_json::to_value(body)?
+        }
+        FleetCommand::Add {
+            address,
+            iroh,
+            relay,
+        } => {
+            let request = match address {
+                Some(address) => json!({ "api_version": API_VERSION, "address": address }),
+                None => json!({ "api_version": API_VERSION, "iroh": iroh, "relay": relay }),
+            };
+            let body: ChangeBody = decode(client.post("/v1/fleet/add", &request).await?)?;
             serde_json::to_value(body)?
         }
         // the key file, not the daemon, holds the id
         FleetCommand::EndpointId => return endpoint_id(ctx),
-        FleetCommand::Remove { machine_or_address } => {
-            let target = if machine_or_address.starts_with("http://")
-                || machine_or_address.parse::<MachineId>().is_ok()
-            {
-                machine_or_address
-            } else {
-                let inventory: MachinesBody = decode(client.get("/v1/fleet/machines").await?)?;
-                resolve_peer(&inventory, &machine_or_address)?
-                    .machine
-                    .to_string()
-            };
+        FleetCommand::Remove {
+            machine_or_address,
+            local_only,
+        } => {
             let body: ChangeBody = decode(
                 client
                     .post(
                         "/v1/fleet/remove",
-                        &json!({ "api_version": API_VERSION, "machine_or_address": target }),
+                        &json!({ "api_version": API_VERSION, "machine_or_address": machine_or_address, "local_only": local_only }),
                     )
                     .await?,
             )?;

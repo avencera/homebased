@@ -84,7 +84,7 @@ const CREATE_BACKOFF_PASSES: u32 = 4;
 
 /// What an endpoint with no grant may call on a coordinator: the join only
 pub(super) fn enrollment_routes() -> Router<AppState> {
-    Router::new().route(JOIN_PATH, post(join))
+    super::fleet_api::sync_routes().route(JOIN_PATH, post(join))
 }
 
 /// What a joined temporary machine may call on its coordinator: join again,

@@ -369,6 +369,24 @@ impl From<NameError> for AppError {
     }
 }
 
+/// A selector accepted by the local fleet remove command
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum RemoveTarget {
+    Address(MachineAddress),
+    Machine(MachineId),
+    Endpoint(EndpointId),
+    Name(MachineName),
+}
+
+/// One action resolved against a single directory snapshot
+pub(crate) enum Removal {
+    Revoke(EndpointId),
+    Forget(MachineId),
+    DropExplicit(MachineAddress),
+    Unknown,
+}
+
 /// Peer directory keyed by stable machine UUID.
 #[derive(Debug, Clone)]
 pub struct PeerDirectory {
@@ -398,8 +416,7 @@ impl PeerDirectory {
         &self.local
     }
 
-    /// Replace the configured address set. `config.toml` is the source of
-    /// truth, so addresses absent from the new set lose the configured source.
+    /// Replace the configured addresses and live roster forwarders
     /// A machine confirmed at an endpoint in `link_only` is routed only over
     /// its link, never at a discovered or cached HTTP address
     pub fn set_configured(
@@ -407,6 +424,13 @@ impl PeerDirectory {
         addresses: &[ConfiguredAddress],
         link_only: BTreeSet<EndpointId>,
     ) {
+        // retired forwarder ports must never become cached HTTP routes
+        self.addresses.retain(|address, record| {
+            record.link.is_none()
+                || addresses
+                    .iter()
+                    .any(|next| next.link == record.link && next.address == *address)
+        });
         for record in self.addresses.values_mut() {
             record.configured = None;
             record.link = None;
@@ -420,6 +444,71 @@ impl PeerDirectory {
             record.link = configured.link;
         }
         self.link_only = link_only;
+    }
+
+    pub(crate) fn removal(
+        &self,
+        target: RemoveTarget,
+        local_only: bool,
+    ) -> Result<Removal, AppError> {
+        let machine = match target {
+            RemoveTarget::Endpoint(id) if !local_only => return Ok(Removal::Revoke(id)),
+            RemoveTarget::Endpoint(id) => {
+                return Ok(self
+                    .machines
+                    .iter()
+                    .find(|(_, peer)| peer.link == Some(id))
+                    .map_or(Removal::Unknown, |(&machine, _)| Removal::Forget(machine)));
+            }
+            RemoveTarget::Address(address) => {
+                if !local_only && let Some(record) = self.addresses.get(&address) {
+                    let link = record.link.or_else(|| match record.binding {
+                        AddressBinding::Machine { machine, .. } => {
+                            self.machines.get(&machine)?.link
+                        }
+                        _ => None,
+                    });
+                    if let Some(id) = link {
+                        return Ok(Removal::Revoke(id));
+                    }
+                }
+                return Ok(Removal::DropExplicit(address));
+            }
+            RemoveTarget::Machine(machine) => machine,
+            RemoveTarget::Name(name) => match self.resolve_name(&name, Utc::now())? {
+                NameTarget::Local => self.local.identity.machine,
+                NameTarget::Peer(machine) => machine,
+            },
+        };
+        if machine == self.local.identity.machine {
+            return Err(AppError::Usage {
+                message: "cannot remove the local machine".into(),
+            });
+        }
+        if !local_only && let Some(id) = self.machines.get(&machine).and_then(|peer| peer.link) {
+            return Ok(Removal::Revoke(id));
+        }
+        Ok(Removal::Forget(machine))
+    }
+
+    pub(crate) fn link_at(&self, address: &MachineAddress) -> Option<EndpointId> {
+        self.addresses.get(address)?.link
+    }
+
+    pub(crate) fn forget_removed(&mut self, roster: &crate::fleet::roster::Roster) {
+        let retired: Vec<_> = self
+            .machines
+            .iter()
+            .filter_map(|(&machine, record)| {
+                record
+                    .link
+                    .filter(|&id| roster.removed(id))
+                    .map(|_| machine)
+            })
+            .collect();
+        for machine in retired {
+            self.forget_machine(machine);
+        }
     }
 
     /// Add an explicit address. Returns `false` when it was already explicit.
@@ -1022,6 +1111,7 @@ mod tests {
                 addresses: Vec::new(),
                 dashboard_url: None,
                 t3_environment: None,
+                roster_digest: None,
             },
             version: CLUSTER_PROTOCOL_VERSION,
         }

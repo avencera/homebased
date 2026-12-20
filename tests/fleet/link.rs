@@ -620,3 +620,47 @@ fn a_private_relay_that_refuses_the_token_is_dropped_for_n0s_relays() {
         json_cli(&daemon, &["fleet", "machines"])
     );
 }
+
+#[test]
+fn cli_manages_permanent_peers_without_changing_the_seed_file() {
+    let mut daemon = Daemon::start("roster-cli", true);
+    let local = endpoint_id(&daemon);
+    let peer = iroh::SecretKey::generate().public().to_string();
+    let seed = entry(&iroh_lines(&peer, Ipv4Addr::LOCALHOST, link_port()));
+    enable_link(&mut daemon, link_port(), &[], &[seed]);
+    let config = fs::read(&daemon.config).unwrap();
+    let roster = |daemon: &Daemon| json_cli(daemon, &["fleet", "roster"])["roster"][&peer].clone();
+    assert_eq!(roster(&daemon)["version"]["lamport"], 0);
+    assert_eq!(
+        json_cli(&daemon, &["fleet", "remove", &peer])["changed"],
+        true
+    );
+    daemon.restart();
+    assert_eq!(roster(&daemon)["state"], "removed");
+    assert_eq!(
+        json_cli(&daemon, &["fleet", "machines"])["local"]["iroh"]["peers"],
+        json!([])
+    );
+    let relay = "http://127.0.0.1:1/";
+    assert_eq!(
+        json_cli(
+            &daemon,
+            &["fleet", "add", "--iroh", &peer, "--relay", relay]
+        )["changed"],
+        true
+    );
+    assert_eq!(roster(&daemon)["state"]["active"]["relay_url"], relay);
+    assert_eq!(roster(&daemon)["version"]["lamport"], 2);
+    assert_eq!(link_peer(&daemon, &peer)["grant"], "peer");
+    assert_eq!(fs::read(&daemon.config).unwrap(), config);
+    for args in [
+        vec!["fleet", "add", "--relay", relay],
+        vec!["fleet", "add", "http://example:7677", "--iroh", &peer],
+        vec!["fleet", "remove", &local],
+    ] {
+        assert!(
+            !daemon.cmd().args(&args).output().unwrap().status.success(),
+            "{args:?}"
+        );
+    }
+}

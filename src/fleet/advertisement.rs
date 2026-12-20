@@ -122,6 +122,9 @@ pub struct MachineAdvertisement {
     /// daemons and machines without T3 omit it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_environment: Option<String>,
+    /// Digest of permanent membership, only on authenticated peer probes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_digest: Option<[u8; 16]>,
 }
 
 impl MachineAdvertisement {

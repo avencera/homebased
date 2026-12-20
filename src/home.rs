@@ -129,6 +129,11 @@ impl Home {
         self.root.join(FLEET_PEERS)
     }
 
+    /// Synced iroh membership and permanent removal records
+    pub fn fleet_roster_path(&self) -> PathBuf {
+        self.root.join("fleet-roster.json")
+    }
+
     /// `tasks/` directory.
     #[must_use]
     pub fn tasks_dir(&self) -> PathBuf {

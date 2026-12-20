@@ -44,10 +44,9 @@ homebased --json fleet add http://training:7677
 homebased --json fleet remove http://training:7677
 ```
 
-`fleet add` saves an explicit address in Homebased state. It does not edit
-`config.toml`. A configured address stays managed by the config file.
-`fleet remove <machine-uuid>` forgets a known machine, but a configured address
-will be probed again.
+An HTTP address added this way is local to this daemon. A configured HTTP
+address stays in the config file and can be found again. For permanent iroh
+peers, use the [shared roster](#shared-iroh-roster).
 
 ## Check connections in both directions
 
@@ -83,12 +82,48 @@ not the daemon, so you can collect every machine's id before you turn the link
 on anywhere.
 
 A daemon serves an endpoint id only what it granted that id. A Fleet peer gets
-the whole Fleet API, the same as over HTTP; a pool machine gets only its member
+the whole Fleet API, including roster sync. A pool machine gets only its member
 routes. A pools coordinator also lets an unknown id call the pool join route,
 and nothing else. Any other daemon closes connections from ids it has not
 granted. Fleet calls over the link are plain HTTP/1 over QUIC streams, served
-directly by the daemon's API router without needing a TCP listener, so the Fleet
-API is the same over both.
+directly by the daemon's API router without needing a TCP listener.
+
+### Shared iroh roster
+
+Enable `[fleet.iroh]` and run `homebased fleet endpoint-id` on the new machine
+and one existing peer. Verify the two IDs. On the new machine, add the
+existing peer as its first contact. On the existing peer, add the new ID.
+
+```sh
+homebased fleet add --iroh <endpoint-id>
+homebased fleet add --iroh <endpoint-id> --relay https://relay.example.com
+homebased fleet roster
+homebased fleet remove <name-or-id>
+```
+
+Use the second form when the peer needs a relay hint. Direct UDP addresses
+and transport order stay local. With relays disabled, supply direct addresses
+in the config file where needed.
+
+Each permanent peer can add or remove other peers. Changes go to connected
+peers at once. A machine that was offline catches up on reconnect. Peers
+compare roster digests on ordinary probes. Only authenticated iroh peers
+with cluster protocol 12 or later exchange rosters. Older peers still work
+with their own configuration. Pool members and plain HTTP callers cannot sync.
+
+`fleet remove` accepts a name, machine UUID, endpoint ID or HTTP URL. When
+the target has a known iroh ID, removal revokes its link across the Fleet.
+Use the endpoint ID for a peer that has never answered. Use `--local-only`
+to forget a cached machine or explicit HTTP address on this daemon alone.
+A later probe can find it again. Removing an iroh peer does not disable
+independent HTTP access or discovery.
+
+The daemon stores membership in `fleet-roster.json` in its state directory.
+`fleet roster` shows active entries and permanent removal records. A removed
+ID stays removed even if an old `[[fleet.machines]]` entry is still present.
+Delete that entry when convenient. To admit the peer again, use
+`fleet add --iroh`. The commands take effect without a restart and leave
+`config.toml` unchanged.
 
 ### Private relay
 
@@ -195,7 +230,7 @@ relay. To stop using the relay on a machine, delete its
 
 ### Fleet machines over the link
 
-Each `[[fleet.machines]]` entry can name a peer's endpoint id next to, or
+Each `[[fleet.machines]]` entry can seed a peer's endpoint id next to, or
 instead of, its HTTP address, and the order to try them in:
 
 ```toml
@@ -210,7 +245,7 @@ transports = ["http", "iroh"]         # try in this order
 | Key | Meaning |
 | --- | --- |
 | `address` | The peer's HTTP base address |
-| `iroh` | The peer's endpoint id. Needs `[fleet.iroh]` here. This daemon grants the id the whole Fleet API and keeps a connection to it |
+| `iroh` | The peer's endpoint id. Needs `[fleet.iroh]` here. Seeds the roster on first use. The roster controls access after that |
 | `transports` | `"http"` and `"iroh"` in the order to try them. Each one listed needs its key, and each key needs its transport listed. Omitted, it is the transports the entry has, HTTP first |
 | `iroh_addrs`, `iroh_relay` | Where to dial the peer. With `relays = "n0"` the id alone finds it; with custom relays, set one of them; with `"disabled"`, set `iroh_addrs` |
 
@@ -230,8 +265,8 @@ link-only, first list it with both transports and check that `fleet machines`
 shows its `iroh` id.
 
 `[fleet.iroh] peers` allows ids this daemon does not dial, such as a machine
-that lists this one but that this one does not list. To reach a peer over the
-link and get its events back, each side lists the other.
+that lists this one but that this one does not list. These extra grants
+stay local. A roster removal overrides them.
 
 Each pair of machines keeps one connection. A daemon dials a listed peer only
 while it has no connection to it, backing off to one try a minute while the

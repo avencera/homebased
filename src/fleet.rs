@@ -20,6 +20,7 @@ pub mod identity;
 pub mod iroh;
 pub mod probe;
 pub mod protocol;
+pub(crate) mod roster;
 pub mod runtime;
 
 use crate::fleet::runtime::FleetHandle;

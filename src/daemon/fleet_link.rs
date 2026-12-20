@@ -15,12 +15,15 @@
 //! the member routes. An id with no grant reaches the pool join route when
 //! this daemon coordinates pools; a failed join closes its connection.
 //!
-//! Fleet machines whose `[[fleet.machines]]` entry names an `iroh` endpoint
-//! keep one connection to it, and pools' temporary machines one to their
+//! A daemon keeps one connection to each active roster peer. A temporary
+//! machine keeps one connection to its
 //! coordinator. Both ends of a pair may dial at once; [`replaces`] picks the
 //! connection both ends keep, so they never close each other's in turn
 
-use std::collections::{BTreeMap, HashMap};
+mod roster;
+pub(crate) use roster::SYNC_PATH;
+
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -41,7 +44,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use super::AppState;
-use crate::config::{FleetMachine, FleetSettings, IrohConfig};
+use crate::config::IrohConfig;
 use crate::error::AppError;
 use crate::fleet::address::MachineAddress;
 use crate::fleet::iroh::{FLEET_ALPN, LinkAddr, LinkRelays, PrivateRelay, Relays};
@@ -125,7 +128,7 @@ impl Attached {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "grant", rename_all = "snake_case")]
 pub enum Grant {
-    /// The whole Fleet API, as a plain HTTP Fleet peer has it
+    /// The whole Fleet API, including authenticated roster sync
     Peer,
     /// A temporary machine of a pool this daemon coordinates: the member
     /// routes only, and events only for its own work
@@ -174,6 +177,26 @@ struct Allowed {
     grant: Grant,
     connection: Option<Attached>,
     forwarder: Option<(MachineAddress, AbortOnDrop)>,
+    dialer: Option<(watch::Sender<EndpointAddr>, AbortOnDrop)>,
+}
+
+impl Allowed {
+    fn new(grant: Grant) -> Self {
+        Self {
+            grant,
+            connection: None,
+            forwarder: None,
+            dialer: None,
+        }
+    }
+}
+
+impl Drop for Allowed {
+    fn drop(&mut self) {
+        if let Some(attached) = &self.connection {
+            attached.connection.close(REFUSED.into(), b"access revoked");
+        }
+    }
 }
 
 /// The connection forwarders to one id use
@@ -366,6 +389,7 @@ impl Drop for InFlightGuard {
 
 struct Shared {
     endpoint: Endpoint,
+    roster: OnceLock<roster::Membership>,
     relays: LinkRelays<PrivateLink>,
     /// Whether ids with no grant may enroll through the pool join route
     enroll: bool,
@@ -414,6 +438,7 @@ impl FleetLink {
         );
         let link = Self(Arc::new(Shared {
             endpoint,
+            roster: OnceLock::new(),
             relays: relays.map_private(|relay| PrivateLink {
                 relay: relay.clone(),
                 dropped: OnceLock::new(),
@@ -587,72 +612,25 @@ impl FleetLink {
         peers
     }
 
-    /// Grant the Fleet's declared peers the whole API, and open a forwarder
-    /// for each `[[fleet.machines]]` endpoint; the forwarders' addresses, by
-    /// endpoint id, are where this daemon's Fleet reaches those machines
-    pub async fn allow_fleet(
-        &self,
-        settings: &FleetSettings,
-    ) -> Result<BTreeMap<EndpointId, MachineAddress>, AppError> {
-        for endpoint in settings.link_peers() {
-            if endpoint == self.id() {
-                warn!(
-                    "fleet link: {} is this daemon's own endpoint id; skipped",
-                    endpoint.fmt_short()
-                );
-                continue;
-            }
-            self.grant(endpoint, Grant::Peer);
-        }
-
-        let mut forwarders = BTreeMap::new();
-        for link in settings.machines.iter().filter_map(FleetMachine::iroh) {
-            if link.id == self.id() {
-                continue;
-            }
-            let address = self
-                .forward_to(link.id, SocketAddr::from(([127, 0, 0, 1], 0)))
-                .await?;
-            forwarders.insert(link.id, address);
-        }
-        Ok(forwarders)
-    }
-
-    /// Keep a connection to each `[[fleet.machines]]` endpoint
-    pub fn dial_fleet(&self, state: &AppState, settings: &FleetSettings) {
-        for link in settings.machines.iter().filter_map(FleetMachine::iroh) {
-            if link.id != self.id() {
-                self.dial(state, link.endpoint_addr(), FLEET_REDIAL);
-            }
-        }
-    }
-
     /// Allow `endpoint` to do what `grant` says
     pub fn grant(&self, endpoint: EndpointId, grant: Grant) {
         self.0.allowed.send_if_modified(|allowed| {
-            let entry = allowed.entry(endpoint).or_insert(Allowed {
-                grant,
-                connection: None,
-                forwarder: None,
-            });
-            let changed = entry.grant != grant;
-            entry.grant = grant;
-            changed
+            if allowed
+                .get(&endpoint)
+                .is_some_and(|entry| entry.grant == grant)
+            {
+                return false;
+            }
+            allowed.insert(endpoint, Allowed::new(grant));
+            true
         });
     }
 
-    /// Take `endpoint` off the allowlist, close its connection, and stop its
-    /// forwarder
+    /// Drop the grant, its connection, forwarder and redial loop together
     pub fn revoke(&self, endpoint: EndpointId) {
-        self.0.allowed.send_if_modified(|allowed| {
-            let Some(removed) = allowed.remove(&endpoint) else {
-                return false;
-            };
-            if let Some(attached) = &removed.connection {
-                attached.connection.close(REFUSED.into(), b"access revoked");
-            }
-            true
-        });
+        self.0
+            .allowed
+            .send_if_modified(|allowed| allowed.remove(&endpoint).is_some());
     }
 
     /// The loopback address where this daemon's Fleet reaches `endpoint`,
@@ -667,24 +645,14 @@ impl FleetLink {
             return Ok(address);
         }
 
-        let listener = TcpListener::bind(listen).await?;
-        let mut address = MachineAddress::from_socket(listener.local_addr()?);
-        let link = self.clone();
-        let task = AbortOnDrop(tokio::spawn(async move {
-            forward(listener, move || {
-                let link = link.clone();
-                async move { link.wait_for_connection(endpoint).await }
-            })
-            .await;
-        }));
+        let (mut address, task) = self.bind_forwarder(endpoint, listen).await?;
         let mut missing = false;
         self.0.allowed.send_modify(|allowed| {
             let Some(entry) = allowed.get_mut(&endpoint) else {
                 missing = true;
                 return;
             };
-            // a call that won the race keeps its forwarder; this one's stops
-            // when it drops here
+            // a call that won the race keeps its forwarder
             match &entry.forwarder {
                 Some((existing, _)) => address = existing.clone(),
                 None => entry.forwarder = Some((address.clone(), task)),
@@ -698,6 +666,24 @@ impl FleetLink {
         Ok(address)
     }
 
+    async fn bind_forwarder(
+        &self,
+        endpoint: EndpointId,
+        listen: SocketAddr,
+    ) -> Result<(MachineAddress, AbortOnDrop), AppError> {
+        let listener = TcpListener::bind(listen).await?;
+        let address = MachineAddress::from_socket(listener.local_addr()?);
+        let link = self.clone();
+        let task = AbortOnDrop(tokio::spawn(async move {
+            forward(listener, move || {
+                let link = link.clone();
+                async move { link.wait_for_connection(endpoint).await }
+            })
+            .await;
+        }));
+        Ok((address, task))
+    }
+
     /// Keep a connection to `peer` open, dialing whenever none is attached,
     /// such as after it drops; the peer's streams on it are served by its
     /// grant like any other. A connection the peer opened counts, so two
@@ -706,63 +692,93 @@ impl FleetLink {
     /// A failed dial is retried after [`RECONNECT`], doubling up to
     /// `longest_wait` while the peer stays unreachable
     pub fn dial(&self, state: &AppState, peer: EndpointAddr, longest_wait: Duration) {
-        let (link, state) = (self.clone(), state.clone());
-        tokio::spawn(async move {
-            let mut shutdown = state.shutdown.clone();
-            let mut wait = RECONNECT;
-            loop {
-                if *shutdown.borrow() {
-                    return;
-                }
-                tokio::select! {
-                    biased;
-                    _ = shutdown.wait_for(|requested| *requested) => return,
-                    () = link.wait_until_unconnected(peer.id) => {}
-                }
-                let connect = link.0.endpoint.connect(peer.clone(), FLEET_ALPN);
-                // a handshake begun while the peer was down can finish long
-                // after the peer dialed in; once its connection is attached
-                // this dial is only a second connection to settle
-                let attempt = tokio::select! {
-                    biased;
-                    _ = shutdown.wait_for(|requested| *requested) => return,
-                    attempt = connect => attempt,
-                    () = link.wait_until_connected(peer.id) => continue,
-                };
-                match attempt {
-                    Ok(connection) => {
-                        // a peer that has not allowed this endpoint yet takes
-                        // the handshake and closes at once, so only a link
-                        // that held resets the backoff
-                        let opened = Instant::now();
-                        serve_connection(&state, &link, connection.clone()).await;
-                        if *shutdown.borrow() {
-                            return;
-                        }
-                        if opened.elapsed() >= SETTLE {
-                            wait = RECONNECT;
-                        }
-                        warn!(reason = ?connection.close_reason(), "fleet link to {} closed", peer.id.fmt_short());
+        if peer.id == self.id() {
+            return;
+        }
+        self.0.allowed.send_modify(|allowed| {
+            let Some(entry) = allowed.get_mut(&peer.id) else {
+                return;
+            };
+            if let Some((target, _)) = &entry.dialer {
+                target.send_if_modified(|old| {
+                    if *old == peer {
+                        return false;
                     }
-                    // a peer that is off for hours fails every dial, so only
-                    // the first failure in a row is a warning
-                    Err(error) if wait == RECONNECT => {
-                        warn!("fleet link to {}: {error}", peer.id.fmt_short());
-                    }
-                    Err(error) => debug!("fleet link to {}: {error}", peer.id.fmt_short()),
-                }
-                tokio::select! {
-                    biased;
-                    _ = shutdown.wait_for(|requested| *requested) => return,
-                    () = tokio::time::sleep(wait) => {}
-                }
-                if link.connected(peer.id) {
-                    wait = RECONNECT;
-                } else {
-                    wait = (wait * 2).min(longest_wait.max(RECONNECT));
-                }
+                    *old = peer;
+                    true
+                });
+                return;
             }
+            let (target, updates) = watch::channel(peer);
+            let task = tokio::spawn(self.clone().redial(state.clone(), updates, longest_wait));
+            entry.dialer = Some((target, AbortOnDrop(task)));
         });
+    }
+
+    async fn redial(
+        self,
+        state: AppState,
+        mut updates: watch::Receiver<EndpointAddr>,
+        longest_wait: Duration,
+    ) {
+        let link = self;
+        let mut shutdown = state.shutdown.clone();
+        let mut wait = RECONNECT;
+        loop {
+            let peer = updates.borrow_and_update().clone();
+            if *shutdown.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|requested| *requested) => return,
+                () = link.wait_until_unconnected(peer.id) => {}
+            }
+            let connect = link.0.endpoint.connect(peer.clone(), FLEET_ALPN);
+            // a handshake begun while the peer was down can finish long
+            // after the peer dialed in; once its connection is attached
+            // this dial is only a second connection to settle
+            let attempt = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|requested| *requested) => return,
+                _ = updates.changed() => continue,
+                attempt = connect => attempt,
+                () = link.wait_until_connected(peer.id) => continue,
+            };
+            match attempt {
+                Ok(connection) => {
+                    // a peer that has not allowed this endpoint yet takes
+                    // the handshake and closes at once, so only a link
+                    // that held resets the backoff
+                    let opened = Instant::now();
+                    serve_connection(&state, &link, connection.clone()).await;
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                    if opened.elapsed() >= SETTLE {
+                        wait = RECONNECT;
+                    }
+                    warn!(reason = ?connection.close_reason(), "fleet link to {} closed", peer.id.fmt_short());
+                }
+                // a peer that is off for hours fails every dial, so only
+                // the first failure in a row is a warning
+                Err(error) if wait == RECONNECT => {
+                    warn!("fleet link to {}: {error}", peer.id.fmt_short());
+                }
+                Err(error) => debug!("fleet link to {}: {error}", peer.id.fmt_short()),
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|requested| *requested) => return,
+                _ = updates.changed() => continue,
+                () = tokio::time::sleep(wait) => {}
+            }
+            if link.connected(peer.id) {
+                wait = RECONNECT;
+            } else {
+                wait = (wait * 2).min(longest_wait.max(RECONNECT));
+            }
+        }
     }
 
     /// Drain active stream replies and tell connected peers this endpoint is
@@ -775,6 +791,7 @@ impl FleetLink {
         // always leave a brief window to emit the QUIC close frame
         let close_wait = remaining.max(Duration::from_millis(250));
         let _ = tokio::time::timeout(close_wait, self.0.endpoint.close()).await;
+        self.0.allowed.send_modify(HashMap::clear);
     }
 
     fn try_acquire_enrollment_slot(&self) -> Option<OwnedSemaphorePermit> {
@@ -1059,6 +1076,7 @@ async fn accept_stream(
 async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connection) {
     let endpoint = connection.remote_id();
     let mut peer_api: Option<Router> = None;
+    let mut probed = false;
     let mut shutdown = state.shutdown.clone();
     loop {
         if *shutdown.borrow() {
@@ -1068,6 +1086,10 @@ async fn serve_connection(state: &AppState, link: &FleetLink, connection: Connec
         let _enroll_permit = if grant.is_some() {
             if !link.attach(&connection) {
                 break;
+            }
+            if !probed && grant == Some(Grant::Peer) {
+                link.probe_peer(state, endpoint);
+                probed = true;
             }
             None
         } else if !link.0.enroll {
@@ -1309,19 +1331,16 @@ mod tests {
         assert!(replaces(a, b, Dialer::Peer, Dialer::Local, true));
     }
 
-    #[tokio::test]
-    async fn grant_peer_serves_own_api_directly_without_web_listener() {
-        use std::collections::BTreeSet;
-        use std::net::SocketAddr;
-        use std::time::Duration;
+    mod roster_sync;
 
-        use ractor::Actor;
-        use serde_json::Value;
-        use tempfile::tempdir;
-        use tokio::sync::watch;
-
-        use super::{FleetLink, Grant, serve};
-        use crate::config::{IrohConfig, MemoryConfig};
+    async fn test_state(
+        dir: &std::path::Path,
+    ) -> (
+        crate::daemon::AppState,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::config::MemoryConfig;
         use crate::daemon::actors::memory::MemoryLimits;
         use crate::daemon::actors::{SupervisorActor, SupervisorArgs, SupervisorMsg, call};
         use crate::daemon::{
@@ -1330,18 +1349,15 @@ mod tests {
         use crate::files::StreamSlots;
         use crate::fleet::FleetState;
         use crate::fleet::directory::LocalMachine;
-        use crate::fleet::iroh::{FLEET_ALPN, LinkRelays};
         use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
         use crate::home::Home;
         use crate::machine::{LocalIdentity, MachineName};
         use crate::power::Presence;
         use crate::retention::RetentionConfig;
+        use ractor::Actor;
+        use tokio::sync::watch;
 
-        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
-            .lock()
-            .await;
-        let dir = tempdir().unwrap();
-        let home = Home::resolve(Some(dir.path().join("state"))).unwrap();
+        let home = Home::resolve(Some(dir.join("state"))).unwrap();
         home.ensure().unwrap();
         let limits = MemoryLimits::new(&MemoryConfig::default());
         let (supervisor, sup_handle) = Actor::spawn(
@@ -1360,22 +1376,9 @@ mod tests {
         let memory = call(&supervisor, |reply| SupervisorMsg::GetMemory { reply })
             .await
             .unwrap();
-        let (_tx, shutdown) = watch::channel(false);
-        let shutdown_tx = _tx;
+        let (shutdown_tx, shutdown) = watch::channel(false);
         let (retention_handle, _rx) = retention::Retention::new(RetentionConfig::default());
 
-        let config = IrohConfig {
-            port: 0,
-            relays: LinkRelays::Disabled,
-            peers: BTreeSet::new(),
-        };
-        let link = FleetLink::start(&home, &config, false).await.unwrap();
-        let client_key = iroh::SecretKey::generate();
-        let stranger_key = iroh::SecretKey::generate();
-        link.grant(client_key.public(), Grant::Peer);
-
-        // `web: None` proves Grant::Peer is served directly via serve_stream
-        // without opening a loopback TCP connection to a web listener
         let state = AppState {
             home: home.clone(),
             store,
@@ -1402,12 +1405,47 @@ mod tests {
             memory_limits: limits,
             retention: retention_handle,
             pools: None,
-            fleet_link: Some(link.clone()),
+            fleet_link: None,
             temporary: temporary::Member::new(false),
             standing: standing::StandingServices::default(),
-            _t3_state: crate::t3::T3State::install(&dir.path().join("t3")),
+            _t3_state: crate::t3::T3State::install(&dir.join("t3")),
         };
 
+        (state, shutdown_tx, sup_handle)
+    }
+
+    #[tokio::test]
+    async fn grant_peer_serves_own_api_directly_without_web_listener() {
+        use std::collections::BTreeSet;
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        use super::{FleetLink, Grant, serve};
+        use crate::config::IrohConfig;
+        use crate::fleet::iroh::{FLEET_ALPN, LinkRelays};
+        use serde_json::Value;
+        use tempfile::tempdir;
+
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let (mut state, shutdown_tx, sup_handle) = test_state(dir.path()).await;
+        let supervisor = state.supervisor.clone();
+        let home = state.home.clone();
+        let config = IrohConfig {
+            port: 0,
+            relays: LinkRelays::Disabled,
+            peers: BTreeSet::new(),
+        };
+        let link = FleetLink::start(&home, &config, false).await.unwrap();
+        let client_key = iroh::SecretKey::generate();
+        let stranger_key = iroh::SecretKey::generate();
+        link.grant(client_key.public(), Grant::Peer);
+
+        // `web: None` proves Grant::Peer is served directly via serve_stream
+        // without opening a loopback TCP connection to a web listener
+        state.fleet_link = Some(link.clone());
         let server = tokio::spawn(serve(state, link.clone()));
         let bound_port = link.0.endpoint.bound_sockets()[0].port();
         let server_addr = iroh::EndpointAddr::from_parts(

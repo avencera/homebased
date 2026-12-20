@@ -14,7 +14,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use iroh::EndpointId;
 use serde::Serialize;
-use tokio::sync::{Mutex, Notify, RwLock, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, error, info, warn};
 
@@ -23,7 +23,8 @@ use crate::error::AppError;
 use crate::fleet::address::{DashboardUrl, MachineAddress};
 use crate::fleet::advertisement::{Capabilities, MachineAdvertisement, ProbedMachine};
 use crate::fleet::directory::{
-    ConfiguredAddress, LocalMachine, NameTarget, PeerDirectory, PeerView, UnresolvedAddress,
+    ConfiguredAddress, LocalMachine, NameTarget, PeerDirectory, PeerView, Removal, RemoveTarget,
+    UnresolvedAddress,
 };
 use crate::fleet::discovery::mdns::{MdnsAnnouncement, MdnsProvider, MdnsTimings};
 use crate::fleet::discovery::tailscale::{TailscaleProvider, TailscaleTimings};
@@ -31,6 +32,8 @@ use crate::fleet::discovery::{DiscoveryEvent, is_routable_peer_ip};
 use crate::fleet::http::{ClusterClient, TransportError};
 use crate::fleet::identity::{self, IdentityVerdict, ProbeObservation, ProbeSweep};
 use crate::fleet::probe::{DestinationError, ProbeError, VerifiedDestination, check_probed, probe};
+use crate::fleet::protocol::ROSTER_SYNC_PROTOCOL;
+use crate::fleet::roster::Roster;
 use crate::machine::{BootId, MachineId, MachineName};
 
 /// Probe loop timing
@@ -109,6 +112,7 @@ struct Shared {
     peers_path: PathBuf,
     timings: RuntimeTimings,
     wake: Notify,
+    roster_probes: broadcast::Sender<(EndpointId, [u8; 16])>,
     // serializes probe rounds so a CLI-triggered round and the timer never
     // interleave their two-round identity checks
     round: Mutex<()>,
@@ -133,6 +137,10 @@ impl FleetRuntime {
     /// Load the directory, apply the configured addresses, and start
     /// providers and the probe loop in the background
     pub fn start(start: FleetStart) -> Result<Self, AppError> {
+        Self::start_with_roster(start, &Roster::default())
+    }
+
+    pub(crate) fn start_with_roster(start: FleetStart, roster: &Roster) -> Result<Self, AppError> {
         let FleetStart {
             local,
             settings,
@@ -143,7 +151,8 @@ impl FleetRuntime {
             timings,
         } = start;
         let mut directory = PeerDirectory::load(local.clone(), &peers_path)?;
-        let (configured, link_only) = configured_addresses(&settings, &link_forwarders);
+        directory.forget_removed(roster);
+        let (configured, link_only) = configured_addresses(&settings, &link_forwarders, roster);
         directory.set_configured(&configured, link_only);
         let advertisement = MachineAdvertisement {
             api_version: crate::domain::API_VERSION,
@@ -155,6 +164,7 @@ impl FleetRuntime {
             capabilities: Capabilities::detect_for_daemon(),
             addresses: listener.map(advertised_addresses).unwrap_or_default(),
             dashboard_url,
+            roster_digest: None,
             t3_environment: crate::t3::environment_id(&crate::t3::T3Env::from_env()),
         };
         let shared = Arc::new(Shared {
@@ -167,6 +177,7 @@ impl FleetRuntime {
             peers_path,
             timings,
             wake: Notify::new(),
+            roster_probes: broadcast::Sender::new(256),
             round: Mutex::new(()),
         });
         let handle = FleetHandle { shared };
@@ -210,10 +221,18 @@ impl FleetRuntime {
 fn configured_addresses(
     settings: &FleetSettings,
     link_forwarders: &BTreeMap<EndpointId, MachineAddress>,
+    roster: &Roster,
 ) -> (Vec<ConfiguredAddress>, BTreeSet<EndpointId>) {
     let mut configured = Vec::new();
     let mut link_only = BTreeSet::new();
+    let mut declared = BTreeSet::new();
     for machine in &settings.machines {
+        if let Some(link) = machine.iroh() {
+            if roster.removed(link.id) {
+                continue;
+            }
+            declared.insert(link.id);
+        }
         if let (None, Some(link)) = (machine.http_address(), machine.iroh()) {
             link_only.insert(link.id);
         }
@@ -236,6 +255,16 @@ fn configured_addresses(
                 }
             };
             configured.push(address);
+        }
+    }
+    for (&id, address) in link_forwarders {
+        if !declared.contains(&id) {
+            link_only.insert(id);
+            configured.push(ConfiguredAddress {
+                address: address.clone(),
+                position: 0,
+                link: Some(id),
+            });
         }
     }
     (configured, link_only)
@@ -370,6 +399,50 @@ impl FleetHandle {
             .resolve_name(name, Utc::now())?)
     }
 
+    pub(crate) async fn removal(
+        &self,
+        target: RemoveTarget,
+        local_only: bool,
+    ) -> Result<Removal, AppError> {
+        self.shared
+            .directory
+            .read()
+            .await
+            .removal(target, local_only)
+    }
+
+    pub(crate) async fn reconcile_links(
+        &self,
+        settings: &FleetSettings,
+        forwarders: &BTreeMap<EndpointId, MachineAddress>,
+        roster: &Roster,
+    ) {
+        let (addresses, link_only) = configured_addresses(settings, forwarders, roster);
+        let mut directory = self.shared.directory.write().await;
+        directory.forget_removed(roster);
+        directory.set_configured(&addresses, link_only);
+        directory.prune(Utc::now());
+        drop(directory);
+        self.persist().await;
+        self.shared.wake.notify_one();
+    }
+
+    pub(crate) fn roster_probes(&self) -> broadcast::Receiver<(EndpointId, [u8; 16])> {
+        self.shared.roster_probes.subscribe()
+    }
+
+    fn observe_roster(&self, endpoint: EndpointId, probed: &ProbedMachine) {
+        if let ProbedMachine::Compatible {
+            advertisement,
+            version,
+        } = probed
+            && *version >= ROSTER_SYNC_PROTOCOL
+            && let Some(digest) = advertisement.roster_digest
+        {
+            let _ = self.shared.roster_probes.send((endpoint, digest));
+        }
+    }
+
     /// Add an explicit address, persist it, and probe it soon
     pub async fn add_explicit(&self, address: MachineAddress) -> bool {
         let added = self.shared.directory.write().await.add_explicit(address);
@@ -402,9 +475,29 @@ impl FleetHandle {
         &self,
         address: &MachineAddress,
     ) -> Result<ProbedMachine, ProbeError> {
+        let link = self.shared.directory.read().await.link_at(address);
+        self.probe_bound(address, link).await
+    }
+
+    pub(crate) async fn probe_link(&self, endpoint: EndpointId, address: &MachineAddress) {
+        let _ = self.probe_bound(address, Some(endpoint)).await;
+    }
+
+    async fn probe_bound(
+        &self,
+        address: &MachineAddress,
+        link: Option<EndpointId>,
+    ) -> Result<ProbedMachine, ProbeError> {
         let result = probe(&self.shared.client, address, self.shared.local.protocol).await;
+        if let (Some(endpoint), Ok(probed)) = (link, &result) {
+            self.observe_roster(endpoint, probed);
+        }
         let now = Utc::now();
         let mut directory = self.shared.directory.write().await;
+        // inbound-only grants and retired forwarders have no directory route
+        if directory.link_at(address) != link {
+            return result;
+        }
         let bound = match &result {
             Ok(probed) => directory.record_probe(address, probed, now),
             Err(err) => {
@@ -646,7 +739,9 @@ impl FleetHandle {
             self.shared.timings.probe_concurrency.max(1),
         ));
         let mut set = JoinSet::new();
+        let directory = self.shared.directory.read().await;
         for address in addresses {
+            let link = directory.link_at(&address);
             let client = self.shared.client;
             let protocol = self.shared.local.protocol;
             let limit = limit.clone();
@@ -654,14 +749,11 @@ impl FleetHandle {
                 // a closed semaphore only happens if this function panicked
                 let _permit = limit.acquire_owned().await.ok();
                 let result = probe(&client, &address, protocol).await;
-                (address, result, Utc::now())
+                (address, link, result, Utc::now())
             });
         }
-        let mut results: Vec<(
-            MachineAddress,
-            Result<ProbedMachine, ProbeError>,
-            DateTime<Utc>,
-        )> = Vec::new();
+        drop(directory);
+        let mut results = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok(result) => results.push(result),
@@ -670,10 +762,16 @@ impl FleetHandle {
         }
         let mut directory = self.shared.directory.write().await;
         let mut sweep = ProbeSweep::default();
-        for (address, result, at) in results {
+        for (address, link, result, at) in results {
+            if directory.link_at(&address) != link || directory.binding(&address).is_none() {
+                continue;
+            }
             let err = match result {
                 // the round saves once it settles
                 Ok(probed) => {
+                    if let Some(endpoint) = link {
+                        self.observe_roster(endpoint, &probed);
+                    }
                     directory.record_probe(&address, &probed, at);
                     sweep.answers.push(ProbeObservation {
                         address,
@@ -726,7 +824,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use tokio::sync::{Mutex, Notify, RwLock};
+    use tokio::sync::{Mutex, Notify, RwLock, broadcast};
 
     fn local() -> LocalMachine {
         LocalMachine {
@@ -755,6 +853,7 @@ mod tests {
             },
             addresses: Vec::new(),
             dashboard_url: None,
+            roster_digest: None,
             t3_environment: None,
         };
         FleetHandle {
@@ -768,6 +867,7 @@ mod tests {
                 peers_path: PathBuf::new(),
                 timings: RuntimeTimings::default(),
                 wake: Notify::new(),
+                roster_probes: broadcast::Sender::new(256),
                 round: Mutex::new(()),
             }),
         }

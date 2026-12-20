@@ -330,7 +330,21 @@ pub fn routes(fleet: FleetHandle) -> Router<AppState> {
     let thread_api_routes = super::thread_api::cluster_routes()
         .route_layer(middleware::from_fn(guard_thread_cluster_routes));
     let read_routes = Router::new()
-        .route(MACHINE_PROBE_PATH, get(move || machine(fleet.clone())))
+        .route(
+            MACHINE_PROBE_PATH,
+            get(
+                move |caller: Caller, State(state): State<AppState>| async move {
+                    let Json(mut advertisement) = machine(fleet).await;
+                    if let Caller::FleetPeer(_) = caller
+                        && let Some(link) = &state.fleet_link
+                        && let Ok(roster) = link.roster().await
+                    {
+                        advertisement.roster_digest = Some(roster.digest());
+                    }
+                    Json(advertisement)
+                },
+            ),
+        )
         .route("/v1/cluster/tasks", get(tasks))
         .route("/v1/cluster/tasks/{id}", get(task))
         .route("/v1/cluster/tasks/{id}/detail", get(task_detail))
