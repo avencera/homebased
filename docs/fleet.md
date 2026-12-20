@@ -103,16 +103,22 @@ homebased fleet remove <name-or-id>
 
 Use the second form when the peer needs a relay hint. Direct UDP addresses
 and transport order stay local. With relays disabled, supply direct addresses
-in the config file where needed.
+in the config file where needed. The daemon keeps using a local `iroh_relay`
+hint even when the shared entry has no relay.
 
 Each permanent peer can add or remove other peers. Changes go to connected
 peers at once. A machine that was offline catches up on reconnect. Peers
 compare roster digests on ordinary probes. Only authenticated iroh peers
 with cluster protocol 12 or later exchange rosters. Older peers still work
 with their own configuration. Pool members and plain HTTP callers cannot sync.
+A coordinator reserves pool endpoint IDs across restarts. If a roster lists
+one as a permanent peer, the coordinator marks that entry removed. The pool
+still controls the machine's temporary access.
 
 `fleet remove` accepts a name, machine UUID, endpoint ID or HTTP URL. When
 the target has a known iroh ID, removal revokes its link across the Fleet.
+Names must be unique across online and offline machines. If a replacement
+uses the old machine's name, specify the machine UUID or endpoint ID.
 Use the endpoint ID for a peer that has never answered. Use `--local-only`
 to forget a cached machine or explicit HTTP address on this daemon alone.
 A later probe can find it again. Removing an iroh peer does not disable

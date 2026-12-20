@@ -110,13 +110,14 @@ enum AddBody {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RemoveBody {
-    api_version: u32,
-    machine_or_address: RemoveTarget,
-    #[serde(default)]
-    local_only: bool,
+pub(crate) struct RemoveBody {
+    pub(crate) api_version: u32,
+    pub(crate) machine_or_address: RemoveTarget,
+    // older daemons reject unknown request fields
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_only: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

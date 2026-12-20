@@ -17,7 +17,7 @@ use super::super::{FleetLink, Grant, LinkPeer, SYNC_PATH, routes, serve};
 use crate::config::{Config, IrohConfig};
 use crate::daemon::{AppState, api, pools, web};
 use crate::fleet::FleetState;
-use crate::fleet::iroh::LinkRelays;
+use crate::fleet::iroh::{LinkAddr, LinkRelays};
 use crate::fleet::protocol::{ClusterProtocolVersion, ProtocolRange, SUPPORTED_PROTOCOLS};
 use crate::fleet::roster::{Roster, RosterState};
 use crate::fleet::runtime::{FleetRuntime, FleetStart, RuntimeTimings};
@@ -83,7 +83,12 @@ impl Node {
         let state = &mut self.state;
         let (roster, link_forwarders) = self
             .link
-            .allow_fleet(&state.home, state.machine.identity.machine, settings)
+            .allow_fleet(
+                &state.home,
+                state.machine.identity.machine,
+                settings,
+                pools::member_endpoints(&state.store).await.unwrap(),
+            )
             .await
             .unwrap();
         let runtime = FleetRuntime::start_with_roster(
@@ -260,10 +265,12 @@ async fn pool_enrollment_and_tcp_cannot_change_membership() {
     let runtime = node.start(&[]).await;
     let state = &node.state;
     let endpoint = SecretKey::generate().public();
-    let member = Grant::PoolMember {
-        machine: MachineId::new(),
-    };
-    node.link.grant(endpoint, member);
+    let machine = MachineId::new();
+    let member = Grant::PoolMember { machine };
+    node.link
+        .grant_pool_member(endpoint, machine)
+        .await
+        .unwrap();
     let peer = LinkPeer {
         endpoint,
         grant: Some(member),
@@ -317,9 +324,10 @@ async fn pool_enrollment_and_tcp_cannot_change_membership() {
     node.change("/v1/fleet/add", json!({"api_version":1, "iroh":permanent}))
         .await;
     let mut remote = Roster::default();
+    // restart with the attempted promotion as the last incoming update
     for entry in [
-        RosterState::Active { relay_url: None },
         RosterState::Removed,
+        RosterState::Active { relay_url: None },
     ] {
         remote
             .edit(permanent, MachineId::new(), endpoint, entry)
@@ -329,9 +337,88 @@ async fn pool_enrollment_and_tcp_cannot_change_membership() {
             .await
             .unwrap();
         assert_eq!(node.link.grant_of(endpoint), Some(member));
+        let saved = Roster::load(&state.home.fleet_roster_path()).unwrap();
+        assert!(saved.removed(endpoint));
+        assert_eq!(node.link.roster().await.unwrap(), saved);
     }
     assert!(node.link.forwarder_address(endpoint).is_none());
     node.shutdown(runtime).await;
+
+    // the new process has no live grant and has not run pool reconciliation
+    let mut restarted = Node::new(&base, "hub", &MemoryLookup::new()).await;
+    let runtime = restarted.start(&[]).await;
+    assert_eq!(restarted.link.grant_of(permanent), Some(Grant::Peer));
+    assert_eq!(restarted.link.grant_of(endpoint), None);
+    restarted.shutdown(runtime).await;
+    base.supervisor.stop(None);
+    supervisor.await.unwrap();
+}
+
+#[tokio::test]
+async fn winning_seed_without_a_relay_preserves_the_local_dial_address_after_restart() {
+    let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempdir().unwrap();
+    let (base, _shutdown, supervisor) = super::test_state(dir.path()).await;
+    let peer = SecretKey::generate().public();
+    let relay = "http://127.0.0.1:1/";
+    let config = Config::parse(&format!(
+        r#"
+        [fleet]
+        enabled = true
+        [fleet.iroh]
+        relays = ["{relay}"]
+        [[fleet.machines]]
+        iroh = "{peer}"
+        iroh_relay = "{relay}"
+    "#
+    ))
+    .unwrap();
+    let settings = config.fleet_settings().unwrap();
+    let mut local = Roster::default();
+    local.seed(
+        base.machine.identity.machine,
+        settings.machines[0].iroh().unwrap(),
+    );
+    let mut remote = Roster::default();
+    remote.seed(
+        MachineId::from_uuid(uuid::Uuid::max()),
+        &LinkAddr {
+            id: peer,
+            relay: None,
+            addrs: vec![],
+        },
+    );
+    let node = Node::new(&base, "relayed", &MemoryLookup::new()).await;
+    local.merge(node.id(), remote.clone());
+    assert_eq!(local, remote);
+    local.save(&node.state.home.fleet_roster_path()).unwrap();
+    let (restored, _) = node
+        .link
+        .allow_fleet(
+            &node.state.home,
+            base.machine.identity.machine,
+            settings,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored, remote);
+    node.link.dial_fleet(&node.state, &restored);
+    let target = node.link.0.allowed.borrow()[&peer]
+        .dialer
+        .as_ref()
+        .unwrap()
+        .0
+        .borrow()
+        .clone();
+    assert_eq!(
+        target,
+        EndpointAddr::new(peer).with_relay_url(relay.parse().unwrap())
+    );
+    node.stop.send_replace(true);
+    node.link.close().await;
     base.supervisor.stop(None);
     supervisor.await.unwrap();
 }

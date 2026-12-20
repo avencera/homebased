@@ -393,8 +393,13 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     // configured addresses, so they exist first
     let (roster, link_forwarders) = match (&link, config.fleet_settings()) {
         (Some(link), Some(settings)) if config.temporary.is_none() => {
-            link.allow_fleet(&home, machine.identity.machine, settings)
-                .await?
+            link.allow_fleet(
+                &home,
+                machine.identity.machine,
+                settings,
+                pools::member_endpoints(&store).await?,
+            )
+            .await?
         }
         _ => (Roster::default(), BTreeMap::new()),
     };

@@ -1,6 +1,6 @@
 //! Permanent iroh peer membership, independent of the discovery cache
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -73,6 +73,24 @@ impl Roster {
             version: RosterStamp { lamport: 0, actor },
             updated_at: Utc::now(),
         });
+    }
+
+    // correct only conflicting entries so the permanent roster converges without
+    // advertising the identities of unrelated temporary machines
+    pub(crate) fn exclude_pool_members(
+        &mut self,
+        local: EndpointId,
+        actor: MachineId,
+        pool: &BTreeSet<EndpointId>,
+    ) -> Result<(), AppError> {
+        let conflicts: Vec<_> = self
+            .peers(local)
+            .filter_map(|(id, _)| pool.contains(&id).then_some(id))
+            .collect();
+        for id in conflicts {
+            self.edit(local, actor, id, RosterState::Removed)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn removed(&self, id: EndpointId) -> bool {

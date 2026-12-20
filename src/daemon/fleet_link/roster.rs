@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
-use iroh::EndpointId;
+use iroh::{EndpointAddr, EndpointId};
 use tokio::sync::{Mutex, broadcast};
 use tracing::{debug, warn};
 
@@ -22,8 +22,13 @@ pub(crate) const SYNC_PATH: &str = "/v1/fleet/roster/sync";
 
 pub(super) struct Membership {
     settings: FleetSettings,
-    // serialize local edits, incoming snapshots and their runtime changes
-    current: Mutex<Roster>,
+    // pool admission and roster changes must agree on who owns an endpoint
+    current: Mutex<MembershipState>,
+}
+
+struct MembershipState {
+    roster: Roster,
+    pool: BTreeSet<EndpointId>,
 }
 
 impl FleetLink {
@@ -32,6 +37,7 @@ impl FleetLink {
         home: &Home,
         actor: MachineId,
         settings: &FleetSettings,
+        pool: BTreeSet<EndpointId>,
     ) -> Result<(Roster, BTreeMap<EndpointId, MachineAddress>), AppError> {
         let path = home.fleet_roster_path();
         let mut roster = Roster::load(&path)?;
@@ -40,10 +46,16 @@ impl FleetLink {
                 roster.seed(actor, link);
             }
         }
-        let forwarders = self.reconcile_roster(home, settings, &roster).await?;
+        roster.exclude_pool_members(self.id(), actor, &pool)?;
+        let forwarders = self
+            .reconcile_roster(home, settings, &roster, &pool)
+            .await?;
         let membership = Membership {
             settings: settings.clone(),
-            current: Mutex::new(roster.clone()),
+            current: Mutex::new(MembershipState {
+                roster: roster.clone(),
+                pool,
+            }),
         };
         self.0
             .roster
@@ -59,6 +71,7 @@ impl FleetLink {
         home: &Home,
         settings: &FleetSettings,
         roster: &Roster,
+        pool: &BTreeSet<EndpointId>,
     ) -> Result<BTreeMap<EndpointId, MachineAddress>, AppError> {
         let active: BTreeSet<_> = roster.peers(self.id()).map(|(id, _)| id).collect();
         // extra inbound grants stay local and never start a dialer
@@ -66,7 +79,7 @@ impl FleetLink {
             .iroh
             .iter()
             .flat_map(|config| config.peers.iter().copied())
-            .filter(|&id| id != self.id() && !roster.removed(id));
+            .filter(|&id| id != self.id() && !pool.contains(&id) && !roster.removed(id));
         let wanted: BTreeSet<_> = active.iter().copied().chain(inbound).collect();
         // prepare listeners before committing, so a bind or save error leaves
         // the previous grants and durable roster intact
@@ -108,21 +121,18 @@ impl FleetLink {
             if self.grant_of(id) != Some(Grant::Peer) {
                 continue;
             }
-            // direct IP hints belong to the local network, never to the shared roster
-            let addrs = membership
+            // a winning remote seed may lack the relay this installation needs
+            let mut target = membership
                 .settings
                 .machines
                 .iter()
                 .filter_map(FleetMachine::iroh)
                 .find(|peer| peer.id == id)
-                .map(|peer| peer.addrs.clone())
-                .unwrap_or_default();
-            let target = LinkAddr {
-                id,
-                relay: relay.clone(),
-                addrs,
-            };
-            self.dial(state, target.endpoint_addr(), FLEET_REDIAL);
+                .map_or_else(|| EndpointAddr::new(id), LinkAddr::endpoint_addr);
+            if let Some(relay) = relay {
+                target = target.with_relay_url(relay.clone());
+            }
+            self.dial(state, target, FLEET_REDIAL);
         }
     }
 
@@ -132,22 +142,40 @@ impl FleetLink {
         })
     }
 
+    pub(crate) async fn grant_pool_member(
+        &self,
+        endpoint: EndpointId,
+        machine: MachineId,
+    ) -> Result<(), AppError> {
+        if let Some(membership) = self.0.roster.get() {
+            let mut current = membership.current.lock().await;
+            if self.grant_of(endpoint) == Some(Grant::Peer) {
+                return Err(AppError::Permission {
+                    message: "a permanent peer cannot join a pool".into(),
+                });
+            }
+            current.pool.insert(endpoint);
+        }
+        self.grant(endpoint, Grant::PoolMember { machine });
+        Ok(())
+    }
+
     pub(crate) async fn roster(&self) -> Result<Roster, AppError> {
-        Ok(self.membership()?.current.lock().await.clone())
+        Ok(self.membership()?.current.lock().await.roster.clone())
     }
 
     async fn update_roster(
         &self,
         state: &AppState,
-        change: impl FnOnce(&mut Roster) -> Result<(), AppError>,
+        change: impl FnOnce(&mut Roster, &BTreeSet<EndpointId>) -> Result<(), AppError>,
     ) -> Result<Roster, AppError> {
         let membership = self.membership()?;
         let mut current = membership.current.lock().await;
-        let mut next = current.clone();
-        change(&mut next)?;
-        if next != *current {
+        let mut next = current.roster.clone();
+        change(&mut next, &current.pool)?;
+        if next != current.roster {
             let forwarders = self
-                .reconcile_roster(&state.home, &membership.settings, &next)
+                .reconcile_roster(&state.home, &membership.settings, &next, &current.pool)
                 .await?;
             if let Some(fleet) = state.fleet.handle() {
                 fleet
@@ -155,7 +183,7 @@ impl FleetLink {
                     .await;
             }
             self.dial_fleet(state, &next);
-            *current = next.clone();
+            current.roster = next.clone();
         }
         Ok(next)
     }
@@ -166,12 +194,12 @@ impl FleetLink {
         endpoint: EndpointId,
         entry: RosterState,
     ) -> Result<(), AppError> {
-        if matches!(self.grant_of(endpoint), Some(Grant::PoolMember { .. })) {
-            return Err(AppError::Usage {
-                message: "pool membership is managed by the pool".into(),
-            });
-        }
-        self.update_roster(state, |next| {
+        self.update_roster(state, |next, pool| {
+            if pool.contains(&endpoint) {
+                return Err(AppError::Usage {
+                    message: "pool membership is managed by the pool".into(),
+                });
+            }
             next.edit(self.id(), state.machine.identity.machine, endpoint, entry)
         })
         .await?;
@@ -196,14 +224,14 @@ impl FleetLink {
         from: EndpointId,
         remote: Roster,
     ) -> Result<Roster, AppError> {
-        self.update_roster(state, |next| {
+        self.update_roster(state, |next, pool| {
             if self.grant_of(from) != Some(Grant::Peer) {
                 return Err(AppError::Permission {
                     message: "roster sync requires a permanent peer".into(),
                 });
             }
             next.merge(self.id(), remote);
-            Ok(())
+            next.exclude_pool_members(self.id(), state.machine.identity.machine, pool)
         })
         .await
     }

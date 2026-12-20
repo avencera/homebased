@@ -612,8 +612,12 @@ impl FleetLink {
         peers
     }
 
-    /// Allow `endpoint` to do what `grant` says
-    pub fn grant(&self, endpoint: EndpointId, grant: Grant) {
+    /// A temporary machine serves its coordinator on their existing connection
+    pub(super) fn grant_coordinator(&self, endpoint: EndpointId) {
+        self.grant(endpoint, Grant::Peer);
+    }
+
+    fn grant(&self, endpoint: EndpointId, grant: Grant) {
         self.0.allowed.send_if_modified(|allowed| {
             if allowed
                 .get(&endpoint)

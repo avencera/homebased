@@ -7,11 +7,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::client::Client;
-use crate::daemon::fleet_api::{ChangeBody, DiscoverBody, MachinesBody, ProbeBody, RosterBody};
+use crate::daemon::fleet_api::{
+    ChangeBody, DiscoverBody, MachinesBody, ProbeBody, RemoveBody, RosterBody,
+};
 use crate::domain::API_VERSION;
 use crate::error::AppError;
 use crate::fleet::address::MachineAddress;
-use crate::fleet::directory::PeerView;
+use crate::fleet::directory::{PeerView, RemoveTarget, resolve_removal_name};
 use crate::machine::MachineName;
 
 use super::{Ctx, OutputMode};
@@ -120,12 +122,37 @@ pub async fn run(ctx: &Ctx, command: FleetCommand) -> Result<ExitCode, AppError>
             machine_or_address,
             local_only,
         } => {
+            let target =
+                serde_json::from_value(Value::String(machine_or_address)).map_err(|_| {
+                    AppError::Usage {
+                        message: "expected a machine name, UUID, endpoint id or HTTP address"
+                            .into(),
+                    }
+                })?;
+            // older daemons only understand machine UUIDs and HTTP addresses
+            let machine_or_address = match target {
+                RemoveTarget::Name(name) => {
+                    let inventory: MachinesBody = decode(client.get("/v1/fleet/machines").await?)?;
+                    let machine = resolve_removal_name(
+                        name,
+                        (inventory.local.machine, &inventory.local.name),
+                        inventory
+                            .machines
+                            .iter()
+                            .map(|peer| (peer.machine, &peer.name)),
+                    )?;
+                    RemoveTarget::Machine(machine)
+                }
+                other => other,
+            };
+            let request = RemoveBody {
+                api_version: API_VERSION,
+                machine_or_address,
+                local_only,
+            };
             let body: ChangeBody = decode(
                 client
-                    .post(
-                        "/v1/fleet/remove",
-                        &json!({ "api_version": API_VERSION, "machine_or_address": machine_or_address, "local_only": local_only }),
-                    )
+                    .post("/v1/fleet/remove", &serde_json::to_value(request)?)
                     .await?,
             )?;
             serde_json::to_value(body)?
@@ -187,4 +214,31 @@ pub(super) fn resolve_peer<'a>(
         .ok_or_else(|| AppError::MachineNotFound {
             machine: target.into(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::MachineId;
+
+    #[test]
+    fn remove_omits_the_new_field_unless_local_only_is_requested() {
+        let machine = MachineId::new();
+        let request = |local_only| {
+            serde_json::to_value(RemoveBody {
+                api_version: API_VERSION,
+                machine_or_address: RemoveTarget::Machine(machine),
+                local_only,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            request(false),
+            json!({"api_version": 1, "machine_or_address": machine})
+        );
+        assert_eq!(
+            request(true),
+            json!({"api_version": 1, "machine_or_address": machine, "local_only": true})
+        );
+    }
 }
