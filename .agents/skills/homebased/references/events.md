@@ -77,6 +77,8 @@ The final event ends the hold and carries `held_events` (oldest first): each ent
 
 ## Duplicates and delivery
 
+The origin sends task callbacks to a given thread one at a time. Each task keeps its own event order. Tasks that share a thread have no guaranteed order relative to each other.
+
 - **Deduplication:** Delivery is at-least-once. Deduplicate by `(task, seq)`, `(job, seq)`, or `(watch, seq)` (fall back to `(task, event)` on legacy events without `seq`). Acknowledge redeliveries and take no new action. Sequences can skip because state updates and non-notifying reports consume sequence numbers.
 - **Origin vs executor:** The execution machine owns the process, logs, reports, and outbox (retrying transport to origin without affecting the process). Only the origin delivers callbacks — through T3 Code when a T3 thread owns the session, else the live Claude Code messaging socket or `codex queue` using the saved origin context ([messages.md](messages.md#t3-delivery-and-compaction)). After a permanent error or 3 failed attempts, the event is marked `delivery_failed` (listed in `task show`'s `failed_events`) and appended to `callback-fallback.log`; process status is unchanged.
 - **Recovery:** `homebased --json task show <id>` returns `last_event` (same JSON object) and `homebased task log <id> --tail 200` fetches the executor's log over Fleet.

@@ -20,6 +20,7 @@ use crate::callback::{
     wake_cursor_thread, wake_stopped_session,
 };
 use crate::daemon::actors::{StoreMsg, WaiterRegistry, call, send_reply};
+use crate::daemon::keyed_locks::KeyedLocks;
 use crate::domain::{ActiveTurn, TaskId, ThreadId};
 use crate::error::AppError;
 use crate::events::{DeliveryOutcome, DeliveryState, EventPayload, InboxEvent, TaskEvent};
@@ -665,6 +666,7 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
     let door = state.door.clone();
     let myself = myself.clone();
     let stop = state.active_inbox.stop_signal();
+    let threads = state.active_inbox.threads.clone();
     let worker = tokio::spawn(async move {
         let mut guard = InboxWorkerGuard {
             id,
@@ -678,6 +680,7 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
             callback: myself,
             waiters,
             door,
+            threads,
             claude_watch,
             stop,
         })
@@ -704,6 +707,7 @@ async fn start_inbox_worker(myself: &ActorRef<CallbackMsg>, state: &mut Callback
 /// crash would; an event whose send was cut off goes out again
 struct InboxWorkers {
     running: HashMap<TaskId, JoinHandle<()>>,
+    threads: KeyedLocks<ThreadId>,
     stopping: watch::Sender<bool>,
 }
 
@@ -711,6 +715,7 @@ impl Default for InboxWorkers {
     fn default() -> Self {
         Self {
             running: HashMap::new(),
+            threads: KeyedLocks::default(),
             stopping: watch::Sender::new(false),
         }
     }
@@ -850,6 +855,7 @@ pub(crate) async fn dispatch_inbox(
         callback,
         waiters,
         door: ThreadDoor::Agents,
+        threads: KeyedLocks::default(),
         claude_watch: None,
         stop: InboxStop::never(),
     })
@@ -864,6 +870,7 @@ struct InboxDrain {
     callback: ActorRef<CallbackMsg>,
     waiters: WaiterRegistry,
     door: ThreadDoor,
+    threads: KeyedLocks<ThreadId>,
     claude_watch: Option<ClaudeWatchControl>,
     stop: InboxStop,
 }
@@ -876,6 +883,7 @@ async fn dispatch_inbox_with_watch(drain: InboxDrain) -> Result<bool, AppError> 
         callback,
         waiters,
         door,
+        threads,
         claude_watch,
         mut stop,
     } = drain;
@@ -950,6 +958,16 @@ async fn dispatch_inbox_with_watch(drain: InboxDrain) -> Result<bool, AppError> 
                 .ok_or(AppError::Internal {
                     message: "pending inbox event has no callback payload".into(),
                 })?;
+            // tasks can share a thread. Wait before spending an attempt so a
+            // stop can still cancel the wait without charging the inbox
+            let _turn = if route.thread.is_detached() {
+                None
+            } else {
+                tokio::select! {
+                    () = stop.wait() => return Ok(false),
+                    turn = threads.lock(route.thread) => Some(turn),
+                }
+            };
             // once reserved, the attempt runs through settlement even if the
             // actor stops, so a send that reached the thread is never left pending
             if stop.requested() {

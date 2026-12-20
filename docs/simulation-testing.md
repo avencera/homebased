@@ -2,6 +2,8 @@
 
 The queue actor decides what runs on each resource from durable state, while workers claim, exit, and crash around it and the daemon itself can die at any point. Bugs here show up as rare interleavings: two children on one GPU, a run stuck in `Launching`, a job that ends twice. Hand-written tests cover the cases someone thought of. The simulations run the real queue, store, and memory actors against seeded random faults on a paused tokio runtime, so a seed covers hours of simulated time without waiting for it and replays the same way every time.
 
+The [TLA+ checks](formal/README.md) explore every reachable state within small bounds. The source map pairs each rule with the Rust code and the tests that exercise it.
+
 ## Run the simulations
 
 ```sh
@@ -102,6 +104,8 @@ After every step:
 After the drain, every event of every job is accepted, acknowledged, and settled.
 
 ### Origin thread delivery
+
+Two tasks can report to the same thread. The callback actor takes a turn for that thread before it reserves an attempt. It releases the turn when the send returns. A worker waiting for its turn can stop without spending an attempt. `two_tasks_cannot_knock_on_one_thread_at_once` puts two pending reports on one thread and checks that each arrives once without overlap.
 
 The real callback actor drains the real origin inbox of four tasks. Its store is the real store actor behind a slow front that holds each message for a seeded time, sometimes past the 5 s call timeout, so a write its caller gave up on still commits later. A simulated thread stands where the agent's session would: it takes the event, refuses it, takes it without the send knowing, is away, cannot be woken, or the daemon is too busy to try. The driver accepts events into the inbox, restarts the whole daemon, and restarts the callback actor alone, the two ways the daemon's callback actor ends: a graceful stop, whose state goes to a supervisor that keeps it as a busy daemon supervisor would, or a panic in its handler, which skips the stop hook. A graceful stop asks each inbox worker to stop before its next attempt and waits while a send under way saves its result; a panic aborts the workers wherever they are, as a crash would. Either way no knock may answer after its actor ended.
 
