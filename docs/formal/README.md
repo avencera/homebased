@@ -1,24 +1,23 @@
 # Queue and delivery checks
 
-TLC found one failure in the modeled rules. Two tasks could start a callback to the same thread at the same time. The Rust simulator reproduced it. The callback actor now takes a lock for that thread before it reserves an attempt. The five bounded checks below pass with that change.
+Model checking found one failure in the modeled rules. Two tasks could start a callback to the same thread at the same time. The Rust simulator reproduced it. The callback actor now takes a lock for that thread before it reserves an attempt. The five bounded checks below pass with that change.
 
-TLC explores all reachable states of each **model**. The [simulations](../simulation-testing.md) run the Rust actors and store. A passing model alone gives no guarantee that a Rust change preserves the rule.
+WarpSpec and TLC explore all reachable states of each **model**. The [simulations](../simulation-testing.md) run the Rust actors and store. A passing model alone gives no guarantee that a Rust change preserves the rule.
 
 ## Reproduce the checks
 
-Run from the repository root with Java and the TLA+ tools jar. Set `TLA2TOOLS` to the jar on this machine. The commands use two CPU workers. They need no daemon, cluster or GPU.
+Run from `docs/formal` with `warpspec` on CPU (`CUDA_VISIBLE_DEVICES=""`). The commands use two CPU workers and need no daemon, cluster or GPU.
 
 ```sh
 cd docs/formal
-TLA2TOOLS="$HOME/code/warpspec/tools/tla2tools.jar"
-java -Xmx2g -cp "$TLA2TOOLS" tlc2.TLC -workers 2 -cleanup -config HomebasedQueue.cfg HomebasedQueue.tla
-java -Xmx2g -cp "$TLA2TOOLS" tlc2.TLC -workers 2 -cleanup -config Recovery.cfg HomebasedQueue.tla
-java -Xmx2g -cp "$TLA2TOOLS" tlc2.TLC -workers 2 -cleanup -config HomebasedDelivery.cfg HomebasedDelivery.tla
-java -Xmx2g -cp "$TLA2TOOLS" tlc2.TLC -workers 2 -cleanup -config SharedThread.cfg HomebasedDelivery.tla
-java -Xmx2g -cp "$TLA2TOOLS" tlc2.TLC -workers 2 -cleanup -config JobOutbox.cfg HomebasedDelivery.tla
+CUDA_VISIBLE_DEVICES="" warpspec check --cpu --threads 2 HomebasedQueue.tla HomebasedQueue.cfg
+CUDA_VISIBLE_DEVICES="" warpspec check --cpu --threads 2 HomebasedQueue.tla Recovery.cfg
+CUDA_VISIBLE_DEVICES="" warpspec check --cpu --threads 2 HomebasedDelivery.tla HomebasedDelivery.cfg
+CUDA_VISIBLE_DEVICES="" warpspec check --cpu --threads 2 HomebasedDelivery.tla SharedThread.cfg
+CUDA_VISIBLE_DEVICES="" warpspec check --cpu --threads 2 HomebasedDelivery.tla JobOutbox.cfg
 ```
 
-TLC 2026.11.28.004411 (40a7882) completed breadth-first search with zero states left in each queue. Depth is TLC's reported diameter, with initial states at depth 1. The maximum shortest path from an initial state has one fewer transition.
+WarpSpec `0.5.0` (`origin/master` `aae97c118`, `--cpu --threads 2`, `interp` backend, 9.2 s total) and TLC `2026.11.28.004411` (`40a7882`, `-workers 2`) both completed exhaustive breadth-first search with zero states left on the queue and matched on every generated count, distinct count, depth and verdict. Depth counts initial states as 1; the longest shortest path from an initial state has one fewer transition.
 
 | Module | Configuration | Generated | Distinct | Depth | Result |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -83,15 +82,16 @@ The memory bar is four units. Zero peak means undeclared. The three job peaks ar
 
 ## Counterexample and Rust tests
 
-With `Serialize = FALSE` in a temporary copy of `SharedThread.cfg`, TLC violated `OneKnock` in four transitions. Task A reserved and started its send. Task B reserved and started its send to the same thread before A answered. The old worker map keyed by task allowed both. The original simulation gave each task a different thread and counted sends by task. The new test reproduced the overlap before the fix. The simulator now counts sends by thread and actor lifetime. All other checked rules held within these bounds.
+With `Serialize = FALSE` in a temporary copy of `SharedThread.cfg`, both WarpSpec and TLC violated `OneKnock` in four transitions (State 1 through State 5). Task A reserved and started its send. Task B reserved and started its send to the same thread before A answered. The old worker map keyed by task allowed both. The original simulation gave each task a different thread and counted sends by task. The new test reproduced the overlap before the fix. The simulator now counts sends by thread and actor lifetime. All other checked rules held within these bounds.
 
-To reproduce the failure from `docs/formal`, use the same `TLA2TOOLS` setting as above. Run in a temporary directory to keep the trace separate. The stopped search generated 285 states and found 135 distinct states in one run. These counts can vary with worker order. An incomplete search has no final diameter.
+To reproduce the failure from `docs/formal`, run in a temporary directory to keep the trace separate. WarpSpec `0.5.0` stopped after 109 generated / 60 distinct states (exit 12); TLC stopped after 285 generated / 135 distinct states. These early-stop counts can vary with worker order. An incomplete search has no final diameter.
 
 ```sh
 trace=$(mktemp -d)
 cp HomebasedDelivery.tla "$trace/"
 sed 's/Serialize = TRUE/Serialize = FALSE/' SharedThread.cfg > "$trace/Before.cfg"
-(cd "$trace" && java -Xmx2g -cp "$TLA2TOOLS" tlc2.TLC -workers 2 -cleanup -config Before.cfg HomebasedDelivery.tla)
+(cd "$trace" && CUDA_VISIBLE_DEVICES="" warpspec check --cpu --threads 2 HomebasedDelivery.tla Before.cfg)
+rm -rf "$trace"
 ```
 
 Run these commands from the repository root. The binary is needed by the full library suite.
