@@ -7,6 +7,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use iroh::{EndpointId, RelayUrl};
+use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
@@ -15,8 +16,41 @@ use crate::error::AppError;
 use crate::fleet::iroh::LinkAddr;
 use crate::machine::{MachineId, write_synced};
 
-/// Highest Lamport clock accepted locally and over sync
-const MAX_LAMPORT: u64 = u64::MAX - 1;
+// a new peer must accept a removal at any clock, even after a long partition.
+// unbounded counters always leave room for another local edit. The HTTP body
+// limit bounds incoming data, independent of a peer's clock
+mod lamport {
+    use num_bigint::BigUint;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        clock: &BigUint,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match u64::try_from(clock) {
+            Ok(n) => serializer.serialize_u64(n),
+            Err(_) => clock.to_u32_digits().serialize(serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BigUint, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Clock {
+            Number(u64),
+            Words(Vec<u32>),
+        }
+        match Clock::deserialize(deserializer)? {
+            Clock::Number(n) => Ok(n.into()),
+            Clock::Words(words) if words.len() > 2 && words.last() != Some(&0) => {
+                Ok(BigUint::new(words))
+            }
+            Clock::Words(_) => Err(D::Error::custom("noncanonical roster clock")),
+        }
+    }
+}
 
 /// Outcome of replacing the roster file on disk
 pub(crate) enum SaveOutcome {
@@ -35,10 +69,11 @@ pub(crate) enum RosterState {
 }
 
 /// Lamport time first, stable installation identity for concurrent writes
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RosterStamp {
-    lamport: u64,
+    #[serde(with = "lamport")]
+    lamport: BigUint,
     actor: MachineId,
 }
 
@@ -107,7 +142,10 @@ impl Roster {
             state: RosterState::Active {
                 relay_url: link.relay.clone(),
             },
-            version: RosterStamp { lamport: 0, actor },
+            version: RosterStamp {
+                lamport: BigUint::default(),
+                actor,
+            },
             updated_at: Utc::now(),
         });
     }
@@ -148,6 +186,15 @@ impl Roster {
             })
     }
 
+    fn latest(&self) -> BigUint {
+        self.0
+            .values()
+            .map(|entry| &entry.version.lamport)
+            .max()
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn edit(
         &mut self,
         local: EndpointId,
@@ -160,18 +207,7 @@ impl Roster {
                 message: "cannot change this machine's own roster entry".into(),
             });
         }
-        let latest = self
-            .0
-            .values()
-            .map(|entry| entry.version.lamport)
-            .max()
-            .unwrap_or(0);
-        let lamport = latest
-            .checked_add(1)
-            .filter(|&next| next <= MAX_LAMPORT)
-            .ok_or_else(|| AppError::Internal {
-                message: "fleet roster clock exhausted".into(),
-            })?;
+        let lamport = self.latest() + 1u32;
         self.0.insert(
             id,
             RosterEntry {
@@ -183,16 +219,7 @@ impl Roster {
         Ok(())
     }
 
-    pub(crate) fn merge(&mut self, local: EndpointId, remote: Self) -> Result<(), AppError> {
-        if remote
-            .0
-            .values()
-            .any(|entry| entry.version.lamport > MAX_LAMPORT)
-        {
-            return Err(AppError::Usage {
-                message: "remote fleet roster clock exhausted".into(),
-            });
-        }
+    pub(crate) fn merge(&mut self, local: EndpointId, remote: Self) {
         for (id, incoming) in remote.0 {
             if id == local && incoming.state == RosterState::Removed {
                 continue;
@@ -205,7 +232,6 @@ impl Roster {
                 self.0.insert(id, incoming);
             }
         }
-        Ok(())
     }
 
     // equal stamps identify the same write; wall clocks play no part
@@ -213,7 +239,17 @@ impl Roster {
         let mut hash = Sha256::new();
         for (id, entry) in &self.0 {
             hash.update(id.as_bytes());
-            hash.update(entry.version.lamport.to_be_bytes());
+            // the old format never emitted u64::MAX, so it can mark a
+            // length-prefixed clock without changing existing digests
+            match u64::try_from(&entry.version.lamport) {
+                Ok(n) if n != u64::MAX => hash.update(n.to_be_bytes()),
+                _ => {
+                    let bytes = entry.version.lamport.to_bytes_be();
+                    hash.update(u64::MAX.to_be_bytes());
+                    hash.update((bytes.len() as u64).to_be_bytes());
+                    hash.update(bytes);
+                }
+            }
             hash.update(entry.version.actor.as_uuid().as_bytes());
         }
         let mut digest = [0; 16];
@@ -240,8 +276,8 @@ mod tests {
         b.edit(local, high, peer, RosterState::Removed).unwrap();
         b.0.get_mut(&peer).unwrap().updated_at = DateTime::UNIX_EPOCH;
         let before = a.clone();
-        a.merge(local, b.clone()).unwrap();
-        b.merge(local, before).unwrap();
+        a.merge(local, b.clone());
+        b.merge(local, before);
         assert_eq!(a, b);
         assert!(a.removed(peer));
         assert_eq!(a.digest(), b.digest());
@@ -260,7 +296,7 @@ mod tests {
         };
         let mut old = Roster::default();
         old.seed(actor, &peer);
-        assert_eq!(old.0[&peer.id].version.lamport, 0);
+        assert_eq!(old.0[&peer.id].version.lamport, BigUint::default());
         let mut removed = old.clone();
         removed
             .edit(local, actor, peer.id, RosterState::Removed)
@@ -268,14 +304,14 @@ mod tests {
         removed.save(&path).unwrap();
         let mut woke = Roster::load(&path).unwrap();
         woke.seed(actor, &peer);
-        woke.merge(local, old).unwrap();
+        woke.merge(local, old);
         assert_eq!(woke, removed);
         assert!(woke.removed(peer.id));
         let other = SecretKey::generate().public();
         removed
             .edit(local, actor, other, RosterState::Removed)
             .unwrap();
-        woke.merge(local, removed.clone()).unwrap();
+        woke.merge(local, removed.clone());
         woke.edit(
             local,
             MachineId::new(),
@@ -283,8 +319,8 @@ mod tests {
             RosterState::Active { relay_url: None },
         )
         .unwrap();
-        assert_eq!(woke.0[&peer.id].version.lamport, 3);
-        removed.merge(local, woke).unwrap();
+        assert_eq!(woke.0[&peer.id].version.lamport, BigUint::from(3u32));
+        removed.merge(local, woke);
         assert_eq!(removed.peers(local).next(), Some((peer.id, &None)));
     }
 
@@ -303,95 +339,122 @@ mod tests {
         remote
             .edit(other, actor, local, RosterState::Active { relay_url: None })
             .unwrap();
-        roster.merge(local, remote.clone()).unwrap();
+        roster.merge(local, remote.clone());
         assert_eq!(roster.peers(local).count(), 0);
         remote
             .edit(other, actor, local, RosterState::Removed)
             .unwrap();
-        roster.merge(local, remote).unwrap();
+        roster.merge(local, remote);
         assert!(!roster.removed(local));
     }
 
     #[test]
-    fn merge_rejects_exhausted_remote_clock_without_mutating_local_roster() {
+    fn legacy_clock_numbers_and_digests_match_through_the_last_supported_tick() {
         let local = SecretKey::generate().public();
-        let existing = SecretKey::generate().public();
-        let poisoned = SecretKey::generate().public();
+        let target = SecretKey::generate().public();
         let actor = MachineId::new();
         let mut roster = Roster::default();
         roster
-            .edit(
-                local,
-                actor,
-                existing,
-                RosterState::Active { relay_url: None },
-            )
+            .edit(local, actor, target, RosterState::Removed)
             .unwrap();
-        let before = roster.clone();
-        let mut remote = Roster::default();
-        remote.0.insert(
-            poisoned,
-            RosterEntry {
-                state: RosterState::Active { relay_url: None },
-                version: RosterStamp {
-                    lamport: u64::MAX,
-                    actor,
-                },
-                updated_at: Utc::now(),
-            },
-        );
-        assert!(roster.merge(local, remote).is_err());
-        assert_eq!(roster, before);
-        roster
-            .edit(local, actor, existing, RosterState::Removed)
-            .unwrap();
-        assert!(roster.removed(existing));
+        for tick in [0, 1, u64::MAX - 1] {
+            roster.0.get_mut(&target).unwrap().version.lamport = tick.into();
+            let json = serde_json::to_value(&roster).unwrap();
+            assert_eq!(json[target.to_string()]["version"]["lamport"], tick);
+            let legacy = Sha256::new()
+                .chain_update(target.as_bytes())
+                .chain_update(tick.to_be_bytes())
+                .chain_update(actor.as_uuid().as_bytes())
+                .finalize();
+            assert_eq!(roster.digest(), legacy[..16]);
+            assert_eq!(serde_json::from_value::<Roster>(json).unwrap(), roster);
+        }
     }
 
     #[test]
-    fn local_edit_and_remote_merge_enforce_the_same_clock_ceiling() {
+    fn only_large_clocks_use_canonical_word_arrays() {
+        let actor = MachineId::new();
+        let parse = |value| {
+            serde_json::from_value::<RosterStamp>(serde_json::json!({
+                "actor": actor, "lamport": value
+            }))
+        };
+        for invalid in ["[]", "[0,1]", "[0,0,1,0]", "[0,0,4294967296]", "-1"] {
+            assert!(parse(serde_json::from_str::<serde_json::Value>(invalid).unwrap()).is_err());
+        }
+        assert_eq!(
+            parse(serde_json::json!([0, 0, 1])).unwrap().lamport,
+            BigUint::from(u64::MAX) + 1u32
+        );
+    }
+
+    #[test]
+    fn removal_after_a_large_clock_advance_reaches_a_fresh_peer() {
         let local = SecretKey::generate().public();
-        let peer_b = SecretKey::generate().public();
+        let peer = SecretKey::generate().public();
         let target = SecretKey::generate().public();
-        let actor_a = MachineId::new();
-        let actor_b = MachineId::new();
-
-        // a merge at MAX_LAMPORT - 1 leaves room for one syncable edit at MAX_LAMPORT
-        let mut seed = Roster::default();
-        seed.0.insert(
-            target,
-            RosterEntry {
-                state: RosterState::Active { relay_url: None },
-                version: RosterStamp {
-                    lamport: MAX_LAMPORT - 1,
-                    actor: actor_a,
-                },
-                updated_at: Utc::now(),
-            },
-        );
-        let mut a = Roster::default();
-        a.merge(local, seed).unwrap();
-        a.edit(local, actor_a, target, RosterState::Removed)
-            .unwrap();
-        assert_eq!(a.0[&target].version.lamport, MAX_LAMPORT);
-
-        // every peer accepts the resulting roster so the removal spreads
-        let mut b = Roster::default();
-        b.merge(peer_b, a.clone()).unwrap();
-        assert!(b.removed(target));
-
-        // once at MAX_LAMPORT, another edit fails cleanly instead of producing u64::MAX
-        let before = b.clone();
-        assert!(
-            b.edit(
-                peer_b,
-                actor_b,
+        let mut old = Roster::default();
+        for tick in [5000, u64::from(u32::MAX), u64::MAX - 1, u64::MAX] {
+            old.edit(
+                peer,
+                MachineId::new(),
                 target,
-                RosterState::Active { relay_url: None }
+                RosterState::Active { relay_url: None },
             )
-            .is_err()
-        );
-        assert_eq!(b, before);
+            .unwrap();
+            old.0.get_mut(&target).unwrap().version.lamport = tick.into();
+            let mut new = Roster::default();
+            new.merge(local, old.clone());
+            new.edit(local, MachineId::new(), target, RosterState::Removed)
+                .unwrap();
+            assert_eq!(new.latest(), BigUint::from(tick) + 1u32);
+            let mut fresh = Roster::default();
+            let bytes = serde_json::to_vec(&new).unwrap();
+            fresh.merge(
+                SecretKey::generate().public(),
+                serde_json::from_slice(&bytes).unwrap(),
+            );
+            assert_eq!(fresh, new);
+            assert!(fresh.removed(target));
+            old.merge(peer, new.clone());
+            assert_eq!(old, new);
+            assert!(old.removed(target));
+        }
+    }
+
+    #[test]
+    fn old_clock_ceiling_still_allows_pool_exclusion_and_syncable_edits() {
+        let local = SecretKey::generate().public();
+        let peer = SecretKey::generate().public();
+        let actor = MachineId::new();
+        let pool = BTreeSet::from([
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        ]);
+        let mut old = Roster::default();
+        for &id in &pool {
+            old.edit(peer, actor, id, RosterState::Active { relay_url: None })
+                .unwrap();
+            old.0.get_mut(&id).unwrap().version.lamport = (u64::MAX - 1).into();
+        }
+        let mut new = old.clone();
+        new.exclude_pool_members(local, MachineId::new(), &pool)
+            .unwrap();
+        assert!(pool.iter().all(|&id| new.removed(id)));
+        assert_eq!(new.latest(), BigUint::from(u64::MAX) + 1u32);
+        let bytes = serde_json::to_vec(&new).unwrap();
+        old.merge(peer, serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(old, new);
+        old.edit(
+            peer,
+            actor,
+            SecretKey::generate().public(),
+            RosterState::Removed,
+        )
+        .unwrap();
+        new.merge(local, old.clone());
+        assert_eq!(old, new);
+        assert_eq!(new.latest(), BigUint::from(u64::MAX) + 2u32);
     }
 
     #[test]

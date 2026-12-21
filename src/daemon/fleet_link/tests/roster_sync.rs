@@ -1,6 +1,9 @@
 //! Real iroh endpoints with an in-memory address book and no public relays
 
 use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -23,6 +26,7 @@ use crate::fleet::roster::{Roster, RosterState};
 use crate::fleet::runtime::{FleetRuntime, FleetStart, RuntimeTimings};
 use crate::home::Home;
 use crate::machine::{LocalIdentity, MachineId, MachineName};
+use crate::pool::JoinedMachine;
 
 struct Node {
     state: AppState,
@@ -68,6 +72,14 @@ impl Node {
     }
 
     async fn start(&mut self, seeds: &[&Node]) -> FleetRuntime {
+        self.start_with_sync(seeds, Roster::sync_parent_dir).await
+    }
+
+    async fn start_with_sync(
+        &mut self,
+        seeds: &[&Node],
+        sync_dir: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> FleetRuntime {
         let mut config = String::from(
             "[fleet]\nenabled=true\n[fleet.discovery]\nmdns=false\n[fleet.iroh]\nrelays='disabled'\n",
         );
@@ -83,11 +95,12 @@ impl Node {
         let state = &mut self.state;
         let (roster, link_forwarders) = self
             .link
-            .allow_fleet(
+            .allow_fleet_with_sync(
                 &state.home,
                 state.machine.identity.machine,
                 settings,
                 pools::member_endpoints(&state.store).await.unwrap(),
+                sync_dir,
             )
             .await
             .unwrap();
@@ -255,6 +268,234 @@ async fn live_add_revoke_and_wake_with_a_stale_seed() {
 }
 
 #[tokio::test]
+async fn uuid_removal_retries_directory_sync_after_forgetting_the_link() {
+    let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempdir().unwrap();
+    let (base, _shutdown, supervisor) = super::test_state(dir.path()).await;
+    let lookup = MemoryLookup::new();
+    let mut hub = Node::new(&base, "hub", &lookup).await;
+    let mut peer = Node::new(&base, "peer", &lookup).await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let syncs = Arc::clone(&attempts);
+    let id = peer.id();
+    let runtime = hub
+        .start_with_sync(&[&peer], move |path| {
+            if Roster::load(path).unwrap().removed(id) && syncs.fetch_add(1, Ordering::SeqCst) < 3 {
+                return Err(std::io::Error::other("directory sync failed"));
+            }
+            Roster::sync_parent_dir(path)
+        })
+        .await;
+    let other = peer.start(&[&hub]).await;
+    eventually(async || hub.known(peer.id()).await).await;
+    let address = hub.link.forwarder_address(peer.id()).unwrap();
+    peer.shutdown(other).await;
+    let uuid = json!(peer.state.machine.identity.machine);
+    let remove = async |target: &Value| {
+        post(
+            api::socket_router(hub.state.clone()),
+            "/v1/fleet/remove",
+            json!({"api_version":1, "machine_or_address":target}),
+        )
+        .await
+    };
+    for (count, target) in [(1, &uuid), (2, &uuid), (3, &json!(address))] {
+        let (status, reply) = remove(target).await;
+        assert!(status.is_server_error(), "{status}: {reply}");
+        assert_eq!(attempts.load(Ordering::SeqCst), count);
+        assert!(!hub.known(peer.id()).await);
+        assert_eq!(hub.link.grant_of(peer.id()), None);
+        let saved = Roster::load(&hub.state.home.fleet_roster_path()).unwrap();
+        assert!(saved.removed(peer.id()));
+        assert_eq!(hub.link.roster().await.unwrap(), saved);
+    }
+    let (status, reply) = remove(&uuid).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["changed"], false);
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    assert_eq!(hub.link.grant_of(peer.id()), None);
+    hub.shutdown(runtime).await;
+    base.supervisor.stop(None);
+    supervisor.await.unwrap();
+}
+
+async fn release_during_registration(node: &Node) {
+    let endpoint = SecretKey::generate().public();
+    let machine = MachineId::new();
+    let admission = node
+        .link
+        .admit_member(&node.state, endpoint, machine)
+        .await
+        .unwrap();
+    let joined = JoinedMachine {
+        machine,
+        endpoint,
+        address: admission.address().clone(),
+        joined_at: node.state.clock.now(),
+        setup: None,
+    };
+    admission.commit();
+    // on the current-thread runtime the route task has not run yet
+    let mut release = Box::pin(pools::retire_member(&node.state, &joined));
+    tokio::select! {
+        biased;
+        () = &mut release => panic!("release overtook route registration"),
+        () = std::future::ready(()) => {}
+    }
+    release.await;
+    assert_eq!(node.link.grant_of(endpoint), None);
+    let mut peers = crate::fleet::directory::PeerDirectory::load(
+        node.state.machine.clone(),
+        &node.state.home.fleet_peers_path(),
+    )
+    .unwrap();
+    assert!(!peers.remove_explicit(&joined.address));
+}
+
+#[tokio::test]
+async fn pool_release_waits_for_route_registration_with_a_permanent_roster() {
+    let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempdir().unwrap();
+    let (base, _shutdown, supervisor) = super::test_state(dir.path()).await;
+    let mut node = Node::new(&base, "coordinator", &MemoryLookup::new()).await;
+    let runtime = node.start(&[]).await;
+    release_during_registration(&node).await;
+    node.shutdown(runtime).await;
+    base.supervisor.stop(None);
+    supervisor.await.unwrap();
+}
+
+#[tokio::test]
+async fn pool_join_and_release_without_a_permanent_roster_update_the_route() {
+    let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempdir().unwrap();
+    let (base, _shutdown, supervisor) = super::test_state(dir.path()).await;
+    let mut node = Node::new(&base, "temporary", &MemoryLookup::new()).await;
+    let config = Config::parse(
+        "[fleet]\nenabled=true\n[fleet.discovery]\nmdns=false\n[fleet.iroh]\nrelays='disabled'\n",
+    )
+    .unwrap();
+    let runtime = FleetRuntime::start(FleetStart {
+        local: node.state.machine.clone(),
+        settings: config.fleet_settings().unwrap().clone(),
+        link_forwarders: Default::default(),
+        listener: None,
+        peers_path: node.state.home.fleet_peers_path(),
+        dashboard_url: None,
+        timings: RuntimeTimings::default(),
+    })
+    .unwrap();
+    node.state.fleet = FleetState::Enabled(runtime.handle());
+    let endpoint = SecretKey::generate().public();
+    let machine = MachineId::new();
+    let admission = node
+        .link
+        .admit_member(&node.state, endpoint, machine)
+        .await
+        .unwrap();
+    let address = admission.address().clone();
+    admission.commit();
+    eventually(async || {
+        let mut peers = crate::fleet::directory::PeerDirectory::load(
+            node.state.machine.clone(),
+            &node.state.home.fleet_peers_path(),
+        )
+        .unwrap();
+        peers.remove_explicit(&address)
+    })
+    .await;
+    assert_eq!(
+        node.link.grant_of(endpoint),
+        Some(Grant::PoolMember { machine })
+    );
+    release_during_registration(&node).await;
+    node.shutdown(runtime).await;
+    base.supervisor.stop(None);
+    supervisor.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_join_leaves_no_pool_grant_or_reservation() {
+    let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempdir().unwrap();
+    let (base, _shutdown, supervisor) = super::test_state(dir.path()).await;
+    let mut node = Node::new(&base, "hub", &MemoryLookup::new()).await;
+    let runtime = node.start(&[]).await;
+    let endpoint = SecretKey::generate().public();
+    let machine = MachineId::new();
+    let link = &node.link;
+    {
+        // the first poll enqueues the command on this current-thread runtime
+        let mut join = Box::pin(link.admit_member(&node.state, endpoint, machine));
+        tokio::select! {
+            biased;
+            _ = &mut join => panic!("membership has not run yet"),
+            () = std::future::ready(()) => {}
+        }
+        drop(join);
+        link.roster().await.unwrap();
+        assert_eq!(link.grant_of(endpoint), None);
+        assert_eq!(link.forwarder_address(endpoint), None);
+    }
+    let pending = link
+        .admit_member(&node.state, endpoint, machine)
+        .await
+        .unwrap();
+    assert_eq!(link.grant_of(endpoint), None);
+    drop(pending);
+    // an abandoned join cannot turn a concurrent permanent add into a removal
+    let permanent = SecretKey::generate().public();
+    let active = RosterState::Active { relay_url: None };
+    link.edit_roster(&node.state, permanent, active.clone())
+        .await
+        .unwrap();
+    let other = SecretKey::generate().public();
+    let cancelled = link
+        .admit_member(&node.state, other, MachineId::new())
+        .await
+        .unwrap();
+    let mut remote = Roster::default();
+    remote
+        .edit(permanent, MachineId::new(), other, active)
+        .unwrap();
+    let mut merge = Box::pin(link.merge_roster(&node.state, permanent, remote));
+    tokio::select! {
+        biased;
+        _ = &mut merge => panic!("join is still pending"),
+        () = std::future::ready(()) => {}
+    }
+    drop(cancelled);
+    assert!(!merge.await.unwrap().removed(other));
+    assert_eq!(link.grant_of(other), Some(Grant::Peer));
+
+    let retry = link
+        .admit_member(&node.state, endpoint, machine)
+        .await
+        .unwrap();
+    let address = retry.address().clone();
+    retry.commit();
+    assert_eq!(link.grant_of(endpoint), Some(Grant::PoolMember { machine }));
+    assert_eq!(link.forwarder_address(endpoint), Some(address));
+    assert!(
+        link.admit_member(&node.state, endpoint, MachineId::new())
+            .await
+            .is_err()
+    );
+    assert_eq!(link.grant_of(endpoint), Some(Grant::PoolMember { machine }));
+    node.shutdown(runtime).await;
+    base.supervisor.stop(None);
+    supervisor.await.unwrap();
+}
+
+#[tokio::test]
 async fn pool_enrollment_and_tcp_cannot_change_membership() {
     let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
         .lock()
@@ -267,10 +508,13 @@ async fn pool_enrollment_and_tcp_cannot_change_membership() {
     let endpoint = SecretKey::generate().public();
     let machine = MachineId::new();
     let member = Grant::PoolMember { machine };
-    node.link
-        .grant_pool_member(endpoint, machine)
+    let admission = node
+        .link
+        .admit_member(&node.state, endpoint, machine)
         .await
         .unwrap();
+    let address = admission.address().clone();
+    admission.commit();
     let peer = LinkPeer {
         endpoint,
         grant: Some(member),
@@ -341,7 +585,7 @@ async fn pool_enrollment_and_tcp_cannot_change_membership() {
         assert!(saved.removed(endpoint));
         assert_eq!(node.link.roster().await.unwrap(), saved);
     }
-    assert!(node.link.forwarder_address(endpoint).is_none());
+    assert_eq!(node.link.forwarder_address(endpoint), Some(address));
     node.shutdown(runtime).await;
 
     // the new process has no live grant and has not run pool reconciliation
@@ -391,7 +635,7 @@ async fn winning_seed_without_a_relay_preserves_the_local_dial_address_after_res
         },
     );
     let node = Node::new(&base, "relayed", &MemoryLookup::new()).await;
-    local.merge(node.id(), remote.clone()).unwrap();
+    local.merge(node.id(), remote.clone());
     assert_eq!(local, remote);
     local.save(&node.state.home.fleet_roster_path()).unwrap();
     let (restored, _) = node

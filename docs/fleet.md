@@ -113,7 +113,21 @@ with cluster protocol 12 or later exchange rosters. Older peers still work
 with their own configuration. Pool members and plain HTTP callers cannot sync.
 A coordinator reserves pool endpoint IDs across restarts. If a roster lists
 one as a permanent peer, the coordinator marks that entry removed. The pool
-still controls the machine's temporary access.
+still controls the machine's temporary access. Each endpoint can belong to
+only one pool machine. A new machine gets access only after the coordinator
+saves its join. A cancelled join that never reaches the store leaves no grant.
+A join retry cannot restore revoked access. After a restart, the coordinator
+checks that the lease is running before it restores access.
+
+Each roster edit advances a logical clock by one. The clock has no ceiling
+or limit on the difference between peers. A new peer can accept a removal
+even after a long partition. The HTTP message size limits still apply.
+
+Older peers accept clocks through `u64::MAX - 1` (18,446,744,073,709,551,614).
+Through that value, the JSON number and digest match the old format.
+At `u64::MAX`, the clock is still a JSON number, but the digest changes
+and all peers need the update. Larger clocks use an array of 32-bit words,
+least significant first, with a nonzero last word.
 
 `fleet remove` accepts a name, machine UUID, endpoint ID or HTTP URL. When
 the target has a known iroh ID, removal revokes its link across the Fleet.
@@ -122,7 +136,9 @@ uses the old machine's name, specify the machine UUID or endpoint ID.
 Use the endpoint ID for a peer that has never answered. Use `--local-only`
 to forget a cached machine or explicit HTTP address on this daemon alone.
 A later probe can find it again. Removing an iroh peer does not disable
-independent HTTP access or discovery.
+independent HTTP access or discovery. If the daemon reports a directory
+sync error after removal, the link is already revoked. Retry with the same
+machine UUID or HTTP URL to finish saving the removal.
 
 The daemon stores membership in `fleet-roster.json` in its state directory.
 `fleet roster` shows active entries and permanent removal records. A removed

@@ -1631,6 +1631,236 @@ fn a_pool_whose_run_cloudlease_lost_ends_and_fails_its_waiting_jobs() {
 }
 
 #[test]
+fn one_endpoint_cannot_join_two_slots_or_regain_access_after_a_failed_release() {
+    use super::Pass;
+    use rusqlite::Connection;
+
+    let dir = scratch_dir().unwrap();
+    simulate(async {
+        let mut harness = scenario(
+            Weather {
+                joins: false,
+                ..Weather::CALM
+            },
+            2,
+            dir.path(),
+        )
+        .await?;
+        for _ in 0..=harness.pool()?.settings.slots.get() {
+            assert!(harness.add_job().await?);
+        }
+        assert!(
+            harness
+                .drive(Duration::from_secs(60), |h| {
+                    let machines = h.store.pool_machines(&pool_name()).map_err(text)?;
+                    Ok(machines
+                        .iter()
+                        .filter(|m| matches!(m.state, MachineState::Booting { .. }))
+                        .count()
+                        == 2)
+                })
+                .await?
+        );
+        harness.coordinator.abort();
+        let state = &harness.state;
+        let link = state.fleet_link.as_ref().ok_or("missing link")?;
+        let request = |index: usize| -> Result<JoinRequest, String> {
+            let cloud = lock(&harness.cloud);
+            let lease = &cloud.leases[index];
+            Ok(JoinRequest {
+                api_version: API_VERSION,
+                pool: pool_name(),
+                slot: serde_json::from_value(serde_json::json!(lease.lease.request_id))
+                    .map_err(text)?,
+                machine: lease.machine,
+                lease: lease.lease.lease_id.clone(),
+                join_token: lease.token.clone().ok_or("missing token")?,
+            })
+        };
+        let a = request(0)?;
+        let b = request(1)?;
+        assert_ne!(a.machine, b.machine);
+        let peer = LinkPeer {
+            endpoint: endpoint(1),
+            grant: None,
+        };
+        let enroll = |request: &JoinRequest| {
+            join(State(state.clone()), Extension(peer), Json(request.clone()))
+        };
+        let (first, second) = tokio::join!(enroll(&a), enroll(&b));
+        let (winner, other) = match (first, second) {
+            (Ok(_), Err(_)) => (a, b),
+            (Err(_), Ok(_)) => (b, a),
+            _ => return Err("exactly one slot must own the endpoint".into()),
+        };
+        let saved = || {
+            harness
+                .store
+                .pool_machine(winner.slot)
+                .map_err(text)?
+                .ok_or_else(|| "missing machine".to_string())
+        };
+        let machine = saved()?;
+        let joined = machine.state.joined().ok_or("not joined")?.clone();
+        assert!(link.allows_member(&joined));
+        assert!(enroll(&winner).await.is_ok());
+        assert!(matches!(
+            harness
+                .store
+                .pool_machine(other.slot)
+                .map_err(text)?
+                .unwrap()
+                .state,
+            MachineState::Booting { .. }
+        ));
+
+        // the revoke succeeds, but the database still reports a joined machine
+        let db = Connection::open(state.home.db_path()).map_err(text)?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_release BEFORE UPDATE ON pool_machines
+            WHEN NEW.state = 'released' BEGIN SELECT RAISE(ABORT, 'release failed'); END;",
+        )
+        .map_err(text)?;
+        let cloud = SimCloud(Arc::clone(&harness.cloud));
+        let pass = Pass {
+            state,
+            cloudlease: &cloud,
+            config: state.pools.as_ref().unwrap(),
+        };
+        let error = pass
+            .finish(
+                &harness.pool()?,
+                machine,
+                ReleaseReason::Requested,
+                state.clock.now(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("release failed"), "{error}");
+        assert!(matches!(saved()?.state, MachineState::Joined { .. }));
+        assert!(!link.allows_member(&joined));
+        assert!(enroll(&winner).await.is_err());
+        assert!(enroll(&other).await.is_err());
+        assert!(!link.allows_member(&joined));
+        harness.stop().await;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn join_saved_after_the_caller_leaves_keeps_its_address_and_pool_access() {
+    use crate::config::Config;
+    use crate::daemon::fleet_api::LinkDetail;
+    use crate::daemon::fleet_link::Grant;
+    use crate::fleet::roster::{Roster, RosterState};
+    use crate::pool::JoinedMachine;
+    use iroh::SecretKey;
+    use tokio::sync::oneshot;
+
+    let dir = scratch_dir().unwrap();
+    simulate(async {
+        let mut harness = scenario(
+            Weather {
+                joins: false,
+                ..Weather::CALM
+            },
+            1,
+            dir.path(),
+        )
+        .await?;
+        assert!(harness.add_job().await?);
+        assert!(
+            harness
+                .drive(Duration::from_secs(60), |h| {
+                    Ok(h.store
+                        .pool_machines(&pool_name())
+                        .map_err(text)?
+                        .iter()
+                        .any(|m| matches!(m.state, MachineState::Booting { .. })))
+                })
+                .await?
+        );
+        let mut machine = harness
+            .store
+            .pool_machines(&pool_name())
+            .map_err(text)?
+            .remove(0);
+        let MachineState::Booting { lease } = machine.state else {
+            return Err("machine did not boot".into());
+        };
+        let state = &harness.state;
+        let link = state.fleet_link.as_ref().ok_or("missing link")?;
+        let config = Config::parse("[fleet]\nenabled=true\n[fleet.iroh]\nrelays='disabled'\n")
+            .map_err(text)?;
+        link.allow_fleet(
+            &state.home,
+            state.machine.identity.machine,
+            config.fleet_settings().ok_or("fleet disabled")?,
+            BTreeSet::new(),
+        )
+        .await
+        .map_err(text)?;
+        let endpoint = SecretKey::generate().public();
+        let id = MachineId::new();
+        let admission = link.admit_member(state, endpoint, id).await.map_err(text)?;
+        let joined = JoinedMachine {
+            machine: id,
+            endpoint,
+            address: admission.address().clone(),
+            joined_at: state.clock.now(),
+            setup: None,
+        };
+        machine.state = MachineState::Joined {
+            lease,
+            joined: joined.clone(),
+        };
+        let slot = machine.slot;
+        let (reply, caller) = oneshot::channel();
+        state
+            .store
+            .cast(StoreMsg::JoinPoolMachine {
+                machine: Box::new(machine),
+                admission: Box::new(admission),
+                reply: reply.into(),
+            })
+            .map_err(text)?;
+        drop(caller);
+        let permanent = SecretKey::generate().public();
+        let active = RosterState::Active { relay_url: None };
+        link.edit_roster(state, permanent, active.clone())
+            .await
+            .map_err(text)?;
+        let mut remote = Roster::default();
+        remote
+            .edit(permanent, MachineId::new(), endpoint, active)
+            .map_err(text)?;
+        assert!(
+            link.merge_roster(state, permanent, remote)
+                .await
+                .map_err(text)?
+                .removed(endpoint)
+        );
+        let saved = harness
+            .store
+            .pool_machine(slot)
+            .map_err(text)?
+            .ok_or("machine missing")?;
+        assert_eq!(saved.state.joined(), Some(&joined));
+        assert!(link.peers(LinkDetail::Basic).iter().any(
+            |peer| peer.endpoint == endpoint && peer.grant == Grant::PoolMember { machine: id }
+        ));
+        assert_eq!(
+            link.restore_pool_member(&joined).await.map_err(text)?,
+            joined.address
+        );
+        harness.stop().await;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn a_machine_that_never_joins_frees_its_slot_when_its_boot_grace_ends() {
     let dir = tempfile::tempdir().unwrap();
     simulate(async {

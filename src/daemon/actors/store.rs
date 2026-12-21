@@ -787,6 +787,12 @@ pub(crate) enum StoreMsg {
         machine: Box<crate::pool::PoolMachine>,
         reply: RpcReplyPort<Result<(), AppError>>,
     },
+    /// Activate the prepared link only when the join reaches disk
+    JoinPoolMachine {
+        machine: Box<crate::pool::PoolMachine>,
+        admission: Box<crate::daemon::fleet_link::PoolAdmission>,
+        reply: RpcReplyPort<Result<(), AppError>>,
+    },
     /// What runs or waits on this temporary machine
     TemporaryActivity {
         reply: RpcReplyPort<Result<crate::store::StoredActivity, AppError>>,
@@ -1314,6 +1320,7 @@ impl StoreMsg {
             | Self::InsertPoolMachine { .. }
             | Self::ReleasePool { .. }
             | Self::UpdatePoolMachine { .. }
+            | Self::JoinPoolMachine { .. }
             | Self::EndJobOfReleasedMachine { .. }
             | Self::InsertService { .. }
             | Self::SetServiceWorker { .. }
@@ -2220,6 +2227,17 @@ impl StoreWorker {
             }
             StoreMsg::UpdatePoolMachine { machine, reply } => {
                 send_reply(reply, state.update_pool_machine(&machine));
+            }
+            StoreMsg::JoinPoolMachine {
+                machine,
+                admission,
+                reply,
+            } => {
+                // a caller timeout does not cancel a store write
+                let result = state
+                    .update_pool_machine(&machine)
+                    .map(|()| admission.commit());
+                send_reply(reply, result);
             }
             StoreMsg::TemporaryActivity { reply } => send_reply(reply, state.temporary_activity()),
             StoreMsg::JobsOfReleasedMachine { machine, reply } => {

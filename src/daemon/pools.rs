@@ -9,7 +9,6 @@
 //! See `docs/temporary-machines.md`
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -134,18 +133,6 @@ pub(super) async fn member_endpoints(
         );
     }
     Ok(endpoints)
-}
-
-/// Allow a joined machine's endpoint on the link as a pool member, and
-/// return where this daemon's Fleet reaches it
-async fn admit_member(
-    link: &FleetLink,
-    endpoint: iroh::EndpointId,
-    machine: crate::machine::MachineId,
-) -> Result<crate::fleet::address::MachineAddress, AppError> {
-    link.grant_pool_member(endpoint, machine).await?;
-    link.forward_to(endpoint, SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
 }
 
 fn configured(state: &AppState) -> Result<&PoolsConfig, AppError> {
@@ -546,7 +533,7 @@ fn out_of_reach(pool: &Pool, reach: &PoolReach, kill: Duration) -> PoolError {
 /// The machine proves it is the one this coordinator asked for with the
 /// single-use token from its boot data, which binds the link's endpoint id to
 /// its lease, and gets its settings and the pool's variables back. A retry
-/// from the same endpoint gets the same answer; any other endpoint is refused
+/// from the same endpoint gets the same answer while its grant is active
 pub(super) async fn join(
     State(state): State<AppState>,
     Extension(peer): Extension<LinkPeer>,
@@ -610,11 +597,13 @@ pub(super) async fn join(
                     request.machine
                 )));
             }
-            let address = admit_member(&link, peer.endpoint, request.machine).await?;
+            let admission = link
+                .admit_member(&state, peer.endpoint, request.machine)
+                .await?;
             let joined = JoinedMachine {
                 machine: request.machine,
                 endpoint: peer.endpoint,
-                address: address.clone(),
+                address: admission.address().clone(),
                 joined_at: state.clock.now(),
                 setup: None,
             };
@@ -622,19 +611,26 @@ pub(super) async fn join(
                 lease: lease.clone(),
                 joined,
             };
-            if let Err(error) = save_machine(&state, &machine).await {
-                link.revoke(peer.endpoint);
-                return Err(error);
-            }
-            if let Some(fleet) = state.fleet.handle() {
-                fleet.add_explicit(address).await;
-            }
-            info!(pool = %pool.name, machine = %machine.name, "temporary machine joined");
+            let name = machine.name.clone();
+            call(&state.store, |reply| StoreMsg::JoinPoolMachine {
+                machine: Box::new(machine),
+                admission: Box::new(admission),
+                reply,
+            })
+            .await?;
+            info!(pool = %pool.name, machine = %name, "temporary machine joined");
         }
         MachineState::Joined { lease, joined }
             if lease.lease == request.lease
                 && joined.machine == request.machine
-                && joined.endpoint == peer.endpoint => {}
+                && joined.endpoint == peer.endpoint =>
+        {
+            // cleanup can fail after revocation while the stored row still says
+            // joined. Only reconciliation can confirm the lease is running
+            if !link.allows_member(joined) {
+                return Err(refused(format!("pool machine {slot} has no active grant")));
+            }
+        }
         MachineState::Requested => {
             return Err(refused(format!(
                 "pool machine {slot} has no lease recorded yet; retry"
@@ -657,6 +653,38 @@ pub(super) async fn join(
         env,
         setup,
     }))
+}
+
+/// Restore the route after a restart when cloudlease confirms a running lease
+async fn restore_member(
+    state: &AppState,
+    link: &FleetLink,
+    joined: &mut JoinedMachine,
+) -> Result<(), AppError> {
+    let _guard = state.locks.pool_endpoints.lock(joined.endpoint).await;
+    let address = link.restore_pool_member(joined).await?;
+    if address == joined.address {
+        return Ok(());
+    }
+    if let Some(fleet) = state.fleet.handle() {
+        fleet.remove_explicit(&joined.address).await;
+        fleet.add_explicit(address.clone()).await;
+    }
+    joined.address = address;
+    Ok(())
+}
+
+/// Revoke a member and remove its route after any pending registration
+pub(super) async fn retire_member(state: &AppState, joined: &JoinedMachine) {
+    let _guard = state.locks.pool_endpoints.lock(joined.endpoint).await;
+    if let Some(link) = &state.fleet_link
+        && link.allows_member(joined)
+    {
+        link.revoke(joined.endpoint);
+    }
+    if let Some(fleet) = state.fleet.handle() {
+        fleet.remove_explicit(&joined.address).await;
+    }
 }
 
 /// `POST /v1/cluster/pool/setup` over the Fleet link: a joined machine says
@@ -1213,7 +1241,18 @@ impl<C: Cloudlease> Pass<'_, C> {
             self.release_lease(&mut machine, ReleaseReason::SetupFailed)
                 .await;
         }
-        self.sync_link(&mut machine).await?;
+        if let MachineState::Joined { joined, .. } = &mut machine.state
+            && lease.is_some_and(|lease| lease.state == LeaseState::Running)
+            && let Some(link) = &self.state.fleet_link
+        {
+            restore_member(self.state, link, joined).await?;
+        } else if let MachineState::Releasing {
+            joined: Some(joined),
+            ..
+        } = &machine.state
+        {
+            retire_member(self.state, joined).await;
+        }
         if machine != before {
             save_machine(self.state, &machine).await?;
         }
@@ -1289,31 +1328,6 @@ impl<C: Cloudlease> Pass<'_, C> {
         Ok(())
     }
 
-    /// Serve a joined machine on the link under its bound endpoint id, again
-    /// after a coordinator restart, and stop serving any other
-    async fn sync_link(&self, machine: &mut PoolMachine) -> Result<(), AppError> {
-        let Some(link) = &self.state.fleet_link else {
-            return Ok(());
-        };
-        let MachineState::Joined { joined, .. } = &mut machine.state else {
-            if let Some(joined) = machine.state.joined() {
-                link.revoke(joined.endpoint);
-            }
-            return Ok(());
-        };
-
-        let address = admit_member(link, joined.endpoint, joined.machine).await?;
-        if address == joined.address {
-            return Ok(());
-        }
-        if let Some(fleet) = self.state.fleet.handle() {
-            fleet.remove_explicit(&joined.address).await;
-            fleet.add_explicit(address.clone()).await;
-        }
-        joined.address = address;
-        Ok(())
-    }
-
     /// Ask cloudlease to release a machine's lease; a failed call is retried
     /// next pass, since the machine stays booting or joined
     async fn release_lease(&self, machine: &mut PoolMachine, reason: ReleaseReason) {
@@ -1348,11 +1362,8 @@ impl<C: Cloudlease> Pass<'_, C> {
         let lease = machine.state.lease().cloned();
         let joined = machine.state.joined().cloned();
         if let Some(joined) = &joined {
-            if let Some(link) = &self.state.fleet_link {
-                link.revoke(joined.endpoint);
-            }
+            retire_member(self.state, joined).await;
             if let Some(fleet) = self.state.fleet.handle() {
-                fleet.remove_explicit(&joined.address).await;
                 fleet.forget_machine(joined.machine).await;
             }
             let released = MachineReleased {

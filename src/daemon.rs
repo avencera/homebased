@@ -157,6 +157,8 @@ pub(crate) struct DaemonLocks {
     pub(crate) cancellation_intents: KeyedLocks<TaskId>,
     /// Joins of temporary machines, by pool slot
     pub(crate) pool_joins: KeyedLocks<crate::pool::SlotId>,
+    /// A pool endpoint stays reserved through the store write and route registration
+    pub(crate) pool_endpoints: KeyedLocks<iroh::EndpointId>,
     /// A coordinator's bundle making, by pool, since a pool's mirror takes
     /// one fetch at a time
     pub(crate) pool_bundles: KeyedLocks<crate::pool::PoolName>,
