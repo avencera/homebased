@@ -558,6 +558,52 @@ fn hold(peak: f64, held_gib: u64, behind: &[JobId]) -> MemoryHold {
 }
 
 #[test]
+fn a_pinned_hold_leaves_the_other_gpu_free_but_its_launch_can_prevent_a_stop() {
+    const GIB: u64 = 1 << 30;
+    let mut machine = Machine::new(&["gpu1", "gpu0"]);
+    let gpu0 = machine.resource("gpu0");
+    let (victim, task) = machine.running("gpu0", Priority::Low, HELD, executing(t0()));
+    let pinned = machine.queued(Priority::Medium, Target::Pinned(gpu0), YIELD);
+    let later = machine.queued(Priority::Medium, Target::Any, RESTART);
+    machine.set_peak(victim, Some(1.0));
+    machine.set_peak(pinned, Some(3.0));
+    machine.set_hold_room(pinned);
+    machine.set_peak(later, Some(1.0));
+    let pass = |used: u64, now| {
+        decide(&Snapshot {
+            memory: Some(Room::new(4 * GIB, used * GIB, GIB)),
+            ..machine.snapshot(now)
+        })
+    };
+
+    // the hold protects room from tasks, but the other GPU can use it
+    let tight = pass(1, t0());
+    assert_eq!(tight.memory_holds[&pinned], hold(3.0, 2, &[victim]));
+    assert_eq!(
+        tight.launches,
+        [Launch {
+            job: later,
+            resource: machine.resource("gpu1")
+        }]
+    );
+    assert_eq!(tight.preemption, None);
+    // exactly enough after the other launch and the victim's stop
+    let fit = pass(0, t0());
+    assert_eq!(
+        fit.preemption,
+        Some(Preempt {
+            job: victim,
+            resource: gpu0,
+            task,
+            cause: StopCause::Restart,
+        })
+    );
+    let held = pass(0, at(i64::try_from(HOLD_AFTER.as_secs()).unwrap()));
+    assert_eq!(held.preemption, None);
+    assert_eq!(held.memory_holds, fit.memory_holds);
+}
+
+#[test]
 fn the_job_next_for_a_busy_gpu_holds_what_the_run_ahead_will_not_free() {
     // the 11-20 Vesuvius shape: a 28 GiB trace queued behind a 4 GiB predict
     let mut machine = Machine::new(&["gpu0"]);

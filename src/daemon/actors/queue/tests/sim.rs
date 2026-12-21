@@ -130,6 +130,8 @@ struct World {
     jobs: Vec<JobId>,
     resources: Vec<(ResourceId, String)>,
     workers: Vec<Worker>,
+    /// A scripted sweep that must leave its orphan in place
+    fail_cleanup: Option<TaskId>,
     /// Tasks the current daemon life watches, as its task actors would, in
     /// the order it began watching them
     watched: Vec<TaskId>,
@@ -310,7 +312,10 @@ impl RunProcesses for SimProcesses {
                 .worker(row.id)
                 .is_some_and(|worker| worker.life == (Life::Gone { orphans: true }));
             // a sweep fails more often when a dead worker left processes behind
-            let result = if (orphans && world.rng.chance(30)) || world.rng.chance(4) {
+            let result = if world.fail_cleanup == Some(row.id)
+                || (orphans && world.rng.chance(30))
+                || world.rng.chance(4)
+            {
                 Err(CleanupFailure::ProcessGroupUnconfirmed)
             } else {
                 Ok(())
@@ -394,6 +399,7 @@ impl Sim {
             jobs: Vec::new(),
             resources,
             workers: Vec::new(),
+            fail_cleanup: None,
             watched: Vec::new(),
             next_pid: 1000,
             trace: Vec::new(),
@@ -1309,6 +1315,75 @@ fn a_cancel_while_down_and_a_lost_worker_recover() {
         sim.shutdown().await;
         outcome
     });
+}
+
+#[tokio::test(start_paused = true)]
+async fn attention_keeps_a_cancelled_workers_gpu_across_restart() -> Result<(), String> {
+    let mut sim = Sim::new(0).await?;
+    let pinned = Submission {
+        priority: "medium",
+        mode: "yield",
+        hold: false,
+        steps: 1,
+        pin: true,
+    };
+    sim.submit_with(pinned)?;
+    sim.run_until("first child starts", |sim| Ok(sim.running(0)))
+        .await?;
+    sim.shutdown().await;
+    {
+        let mut world = lock(&sim.world);
+        let stopped = world
+            .store
+            .cancel_job(
+                world.machine,
+                OperationId::new(),
+                world.jobs[0],
+                world.store.now(),
+            )
+            .map_err(text)?;
+        let JobCancel::Stopping { task, .. } = stopped else {
+            return Err(format!("unexpected cancel result {stopped:?}"));
+        };
+        world.worker(task).ok_or("missing worker")?.life = Life::Gone { orphans: true };
+        world.fail_cleanup = Some(task);
+    }
+    sim.submit_with(pinned)?;
+    sim.start().await?;
+    sim.watch_pass().await?;
+    // let the sweep finish without the drain's automatic attention release
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        sim.outcome(0)?,
+        ("cancelled".into(), vec![JobEventKind::JobCancelled])
+    );
+    sim.shutdown().await;
+    sim.start().await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    {
+        let world = lock(&sim.world);
+        let events = world.store.job_events(world.jobs[0]).map_err(text)?;
+        assert_eq!(
+            events.last().map(|e| e.event),
+            Some(JobEventKind::JobAttention)
+        );
+        assert_eq!(world.workers.len(), 1);
+        assert!(world.workers[0].occupies());
+    }
+    assert_eq!(sim.outcome(1)?, ("queued".into(), vec![]));
+    sim.release_attention(true)?;
+    sim.drain().await?;
+    assert_eq!(
+        sim.outcome(1)?,
+        ("succeeded".into(), vec![JobEventKind::JobSucceeded])
+    );
+    sim.check_events()?;
+    sim.check_outbox(true)?;
+    sim.shutdown().await;
+    let world = lock(&sim.world);
+    assert_eq!(world.children, 2);
+    assert!(world.violations.is_empty(), "{:?}", world.trace);
+    Ok(())
 }
 
 #[test]

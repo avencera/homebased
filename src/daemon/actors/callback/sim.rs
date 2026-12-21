@@ -109,9 +109,9 @@ struct World {
     received: BTreeMap<(usize, u64), u32>,
     /// The daemon life of each event's last knock
     knocked_in: BTreeMap<(usize, u64), u32>,
-    /// Knocks in flight per task and daemon life; an aborted worker's knock
+    /// Knocks in flight per thread and daemon life; an aborted worker's knock
     /// stays counted under its ended life until the runtime drops it
-    knocking: BTreeMap<(usize, u32), u32>,
+    knocking: BTreeMap<(Uuid, u32), u32>,
     violations: Vec<String>,
     trace: Vec<String>,
 }
@@ -145,7 +145,8 @@ impl Knocking {
                 guard.life
             ));
         }
-        let count = guard.knocking.entry((task, life)).or_default();
+        let thread = guard.tasks[task].thread;
+        let count = guard.knocking.entry((thread.0, life)).or_default();
         *count += 1;
         if *count > 1 {
             guard.violate(format!("two knocks on task#{task}'s thread at once"));
@@ -172,7 +173,8 @@ impl Knocking {
 impl Drop for Knocking {
     fn drop(&mut self) {
         let mut world = lock(&self.world);
-        if let Some(count) = world.knocking.get_mut(&(self.task, self.life)) {
+        let thread = world.tasks[self.task].thread;
+        if let Some(count) = world.knocking.get_mut(&(thread.0, self.life)) {
             *count = count.saturating_sub(1);
         }
     }
@@ -543,12 +545,13 @@ async fn spawn_callback(
 /// callback that passes the Codex check
 fn route(
     index: usize,
+    thread: usize,
     origin: MachineId,
     execution: MachineId,
     cwd: &Path,
 ) -> Result<OriginRoute, String> {
     let n = u128::try_from(index).map_err(text)?;
-    let thread = Uuid::from_u128(0x0100_0000_0000_7000_8000_0000_0000_0000 + n);
+    let thread = Uuid::from_u128(0x0100_0000_0000_7000_8000_0000_0000_0000 + thread as u128);
     let spec: crate::spec::NormalizedSpec = serde_json::from_value(serde_json::json!({
         "api_version": 1,
         "thread": thread,
@@ -699,9 +702,8 @@ fn check_end(world: &mut World, fallback: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn simulate(seed: u64) -> Result<(), String> {
-    let dir = scratch_dir()?;
-    let home = Home::resolve(Some(dir.path().join("state"))).map_err(text)?;
+fn fixture(dir: &Path, seed: u64, threads: &[usize]) -> Result<(Home, Clock, Shared), String> {
+    let home = Home::resolve(Some(dir.join("state"))).map_err(text)?;
     home.ensure().map_err(text)?;
     let start = chrono::Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap();
     let clock = Clock::following_tokio(start);
@@ -712,8 +714,8 @@ async fn simulate(seed: u64) -> Result<(), String> {
     let execution =
         MachineId::from_uuid(Uuid::from_u128(0x0400_0000_0000_7000_8000_0000_0000_0002));
     let mut tasks = Vec::new();
-    for index in 0..TASKS {
-        let route = route(index, origin, execution, dir.path())?;
+    for (index, &thread) in threads.iter().enumerate() {
+        let route = route(index, thread, origin, execution, dir)?;
         store.insert_origin_route(&route).map_err(text)?;
         tasks.push(route);
     }
@@ -721,7 +723,7 @@ async fn simulate(seed: u64) -> Result<(), String> {
         rng: Rng::new(seed),
         store,
         tasks,
-        accepted: vec![0; TASKS],
+        accepted: vec![0; threads.len()],
         faults: true,
         life: 0,
         spent: BTreeMap::new(),
@@ -731,6 +733,36 @@ async fn simulate(seed: u64) -> Result<(), String> {
         violations: Vec::new(),
         trace: Vec::new(),
     }));
+    Ok((home, clock, shared))
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_tasks_cannot_knock_on_one_thread_at_once() -> Result<(), String> {
+    let dir = scratch_dir()?;
+    let (home, clock, shared) = fixture(dir.path(), 0, &[0, 0])?;
+    {
+        let mut world = lock(&shared);
+        world.faults = false;
+        for index in 0..2 {
+            let event = next_event(&world.tasks[index], 1, true)?;
+            world.store.accept_inbound_event(&event).map_err(text)?;
+            world.accepted[index] = 1;
+        }
+    }
+    let daemon = Daemon::start(&shared, &home, clock).await?;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    daemon.stop().await;
+    let mut world = lock(&shared);
+    check_end(&mut world, "")?;
+    assert!(world.violations.is_empty(), "{:?}", world.trace);
+    assert_eq!(world.received, BTreeMap::from([((0, 1), 1), ((1, 1), 1)]));
+    Ok(())
+}
+
+async fn simulate(seed: u64) -> Result<(), String> {
+    let dir = scratch_dir()?;
+    let threads: [usize; TASKS] = std::array::from_fn(|index| index);
+    let (home, clock, shared) = fixture(dir.path(), seed, &threads)?;
     let mut daemon = Daemon::start(&shared, &home, clock).await?;
     for step in 0..STEPS {
         let (pause, roll) = {
@@ -866,7 +898,7 @@ impl SendUnderWay {
         home.ensure().map_err(text)?;
         let machine =
             MachineId::from_uuid(Uuid::from_u128(0x0400_0000_0000_7000_8000_0000_0000_0001));
-        let route = route(0, machine, machine, dir.path())?;
+        let route = route(0, 0, machine, machine, dir.path())?;
         let mut store = Store::open(&home.db_path()).map_err(text)?;
         store.insert_origin_route(&route).map_err(text)?;
         store
