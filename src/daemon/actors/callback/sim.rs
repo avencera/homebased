@@ -55,7 +55,7 @@ use crate::submission::{CallbackContext, OriginRoute, RequestId, SubmissionState
 use crate::test_support::sim::{Rng, run_seeds, scratch_dir, seeds};
 
 const TEST: &str = "daemon::actors::callback::sim::origin_thread_delivery_simulation";
-const TASKS: usize = 4;
+const TASK_THREADS: [usize; 4] = [0, 0, 1, 2];
 const STEPS: usize = 150;
 /// Attempts an event may spend before it settles as failed
 const BUDGET: u32 = 3;
@@ -258,7 +258,9 @@ async fn knock(
             37 => Answer::Broken,
             _ => Answer::Took,
         };
-        let latency = if world.faults && world.rng.chance(5) {
+        let latency = if !world.faults {
+            Duration::from_secs(1)
+        } else if world.rng.chance(5) {
             Duration::from_secs(world.rng.range(10..40))
         } else {
             Duration::from_millis(world.rng.below(1500))
@@ -759,10 +761,68 @@ async fn two_tasks_cannot_knock_on_one_thread_at_once() -> Result<(), String> {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn stop_while_waiting_for_a_shared_thread_spends_no_attempt() -> Result<(), String> {
+    let dir = scratch_dir()?;
+    let (home, clock, shared) = fixture(dir.path(), 0, &[0, 0])?;
+    let enqueue = |index: usize| -> Result<TaskId, String> {
+        let mut world = lock(&shared);
+        let event = next_event(&world.tasks[index], 1, true)?;
+        world.store.accept_inbound_event(&event).map_err(text)?;
+        world.accepted[index] = 1;
+        Ok(event.task)
+    };
+    lock(&shared).faults = false;
+    enqueue(0)?;
+    let daemon = Daemon::start(&shared, &home, clock).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lock(&shared).knocked_in.contains_key(&(0, 1)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(text)?;
+    let id = enqueue(1)?;
+    daemon
+        .callback
+        .cast(CallbackMsg::DispatchInbox { id })
+        .map_err(text)?;
+    // on this single-thread runtime the worker creates its directory and
+    // polls the thread lock in the same turn, before it can reserve an attempt
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !home.task_dir(id).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(text)?;
+    assert!(lock(&shared).received.is_empty());
+    daemon.stop().await;
+    {
+        let mut world = lock(&shared);
+        assert_eq!(world.received, BTreeMap::from([((0, 1), 1)]));
+        assert_eq!(world.knocked_in, BTreeMap::from([((0, 1), 0)]));
+        let inbox = world.store.inbound_events(id).map_err(text)?;
+        assert!(matches!(
+            inbox[0].delivery,
+            DeliveryState::PendingDelivery { attempts: 0, .. }
+        ));
+        assert!(world.violations.is_empty(), "{:?}", world.trace);
+        world.life += 1;
+    }
+    let restarted = Daemon::start(&shared, &home, clock).await?;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    restarted.stop().await;
+    let mut world = lock(&shared);
+    check_end(&mut world, "")?;
+    assert!(world.violations.is_empty(), "{:?}", world.trace);
+    assert_eq!(world.received, BTreeMap::from([((0, 1), 1), ((1, 1), 1)]));
+    Ok(())
+}
+
 async fn simulate(seed: u64) -> Result<(), String> {
     let dir = scratch_dir()?;
-    let threads: [usize; TASKS] = std::array::from_fn(|index| index);
-    let (home, clock, shared) = fixture(dir.path(), seed, &threads)?;
+    let (home, clock, shared) = fixture(dir.path(), seed, &TASK_THREADS)?;
     let mut daemon = Daemon::start(&shared, &home, clock).await?;
     for step in 0..STEPS {
         let (pause, roll) = {
@@ -794,7 +854,8 @@ async fn simulate(seed: u64) -> Result<(), String> {
             }
             6..48 => {
                 let mut world = lock(&shared);
-                let index = usize::try_from(world.rng.below(TASKS as u64)).map_err(text)?;
+                let index =
+                    usize::try_from(world.rng.below(TASK_THREADS.len() as u64)).map_err(text)?;
                 accept(&mut world, index, &daemon.callback)?;
             }
             _ => {}
