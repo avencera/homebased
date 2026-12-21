@@ -1000,6 +1000,7 @@ mod tests {
             [[fleet.machines]]
             address = "http://10.0.0.20:7677"
             iroh = "{dual_peer}"
+            transports = ["iroh", "http"]
             "#
         ))
         .unwrap();
@@ -1025,5 +1026,21 @@ mod tests {
             "http://10.0.0.20:7677".parse().unwrap()
         );
         assert_eq!(configured[0].link, None);
+        assert_eq!(configured[0].position, 1);
+
+        roster
+            .edit(
+                local,
+                actor,
+                dual_peer,
+                RosterState::Active { relay_url: None },
+            )
+            .unwrap();
+        let (restored, link_only) = configured_addresses(settings, &forwarders, &roster);
+        assert!(link_only.is_empty());
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].address, forwarders[&dual_peer]);
+        assert_eq!(restored[0].link, Some(dual_peer));
+        assert_eq!(restored[1].address, configured[0].address);
     }
 }

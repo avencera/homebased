@@ -1631,6 +1631,118 @@ fn a_pool_whose_run_cloudlease_lost_ends_and_fails_its_waiting_jobs() {
 }
 
 #[test]
+fn join_saved_after_the_caller_leaves_keeps_its_address_and_pool_access() {
+    use crate::config::Config;
+    use crate::daemon::fleet_api::LinkDetail;
+    use crate::daemon::fleet_link::Grant;
+    use crate::fleet::roster::{Roster, RosterState};
+    use crate::pool::JoinedMachine;
+    use iroh::SecretKey;
+    use tokio::sync::oneshot;
+
+    let dir = scratch_dir().unwrap();
+    simulate(async {
+        let mut harness = scenario(
+            Weather {
+                joins: false,
+                ..Weather::CALM
+            },
+            1,
+            dir.path(),
+        )
+        .await?;
+        assert!(harness.add_job().await?);
+        assert!(
+            harness
+                .drive(Duration::from_secs(60), |h| {
+                    Ok(h.store
+                        .pool_machines(&pool_name())
+                        .map_err(text)?
+                        .iter()
+                        .any(|m| matches!(m.state, MachineState::Booting { .. })))
+                })
+                .await?
+        );
+        let mut machine = harness
+            .store
+            .pool_machines(&pool_name())
+            .map_err(text)?
+            .remove(0);
+        let MachineState::Booting { lease } = machine.state else {
+            return Err("machine did not boot".into());
+        };
+        let state = &harness.state;
+        let link = state.fleet_link.as_ref().ok_or("missing link")?;
+        let config = Config::parse("[fleet]\nenabled=true\n[fleet.iroh]\nrelays='disabled'\n")
+            .map_err(text)?;
+        link.allow_fleet(
+            &state.home,
+            state.machine.identity.machine,
+            config.fleet_settings().ok_or("fleet disabled")?,
+            BTreeSet::new(),
+        )
+        .await
+        .map_err(text)?;
+        let endpoint = SecretKey::generate().public();
+        let id = MachineId::new();
+        let admission = link.admit_member(state, endpoint, id).await.map_err(text)?;
+        let joined = JoinedMachine {
+            machine: id,
+            endpoint,
+            address: admission.address().clone(),
+            joined_at: state.clock.now(),
+            setup: None,
+        };
+        machine.state = MachineState::Joined {
+            lease,
+            joined: joined.clone(),
+        };
+        let slot = machine.slot;
+        let (reply, caller) = oneshot::channel();
+        state
+            .store
+            .cast(StoreMsg::JoinPoolMachine {
+                machine: Box::new(machine),
+                admission: Box::new(admission),
+                reply: reply.into(),
+            })
+            .map_err(text)?;
+        drop(caller);
+        let permanent = SecretKey::generate().public();
+        let active = RosterState::Active { relay_url: None };
+        link.edit_roster(state, permanent, active.clone())
+            .await
+            .map_err(text)?;
+        let mut remote = Roster::default();
+        remote
+            .edit(permanent, MachineId::new(), endpoint, active)
+            .map_err(text)?;
+        assert!(
+            link.merge_roster(state, permanent, remote)
+                .await
+                .map_err(text)?
+                .removed(endpoint)
+        );
+        let saved = harness
+            .store
+            .pool_machine(slot)
+            .map_err(text)?
+            .ok_or("machine missing")?;
+        assert_eq!(saved.state.joined(), Some(&joined));
+        assert!(link.peers(LinkDetail::Basic).iter().any(
+            |peer| peer.endpoint == endpoint && peer.grant == Grant::PoolMember { machine: id }
+        ));
+        assert_eq!(
+            link.restore_pool_member(&joined).await.map_err(text)?,
+            joined.address
+        );
+        harness.stop().await;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn a_machine_that_never_joins_frees_its_slot_when_its_boot_grace_ends() {
     let dir = tempfile::tempdir().unwrap();
     simulate(async {

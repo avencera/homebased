@@ -9,7 +9,6 @@
 //! See `docs/temporary-machines.md`
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -134,18 +133,6 @@ pub(super) async fn member_endpoints(
         );
     }
     Ok(endpoints)
-}
-
-/// Allow a joined machine's endpoint on the link as a pool member, and
-/// return where this daemon's Fleet reaches it
-async fn admit_member(
-    link: &FleetLink,
-    endpoint: iroh::EndpointId,
-    machine: crate::machine::MachineId,
-) -> Result<crate::fleet::address::MachineAddress, AppError> {
-    link.grant_pool_member(endpoint, machine).await?;
-    link.forward_to(endpoint, SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
 }
 
 fn configured(state: &AppState) -> Result<&PoolsConfig, AppError> {
@@ -602,7 +589,7 @@ pub(super) async fn join(
         None => None,
     };
 
-    match &machine.state {
+    match &mut machine.state {
         MachineState::Booting { lease } if lease.lease == request.lease => {
             if !claims_new_machine(&state, slot, request.machine).await? {
                 return Err(refused(format!(
@@ -610,11 +597,13 @@ pub(super) async fn join(
                     request.machine
                 )));
             }
-            let address = admit_member(&link, peer.endpoint, request.machine).await?;
+            let admission = link
+                .admit_member(&state, peer.endpoint, request.machine)
+                .await?;
             let joined = JoinedMachine {
                 machine: request.machine,
                 endpoint: peer.endpoint,
-                address: address.clone(),
+                address: admission.address().clone(),
                 joined_at: state.clock.now(),
                 setup: None,
             };
@@ -622,19 +611,25 @@ pub(super) async fn join(
                 lease: lease.clone(),
                 joined,
             };
-            if let Err(error) = save_machine(&state, &machine).await {
-                link.revoke(peer.endpoint);
-                return Err(error);
-            }
-            if let Some(fleet) = state.fleet.handle() {
-                fleet.add_explicit(address).await;
-            }
-            info!(pool = %pool.name, machine = %machine.name, "temporary machine joined");
+            let name = machine.name.clone();
+            call(&state.store, |reply| StoreMsg::JoinPoolMachine {
+                machine: Box::new(machine),
+                admission: Box::new(admission),
+                reply,
+            })
+            .await?;
+            info!(pool = %pool.name, machine = %name, "temporary machine joined");
         }
         MachineState::Joined { lease, joined }
             if lease.lease == request.lease
                 && joined.machine == request.machine
-                && joined.endpoint == peer.endpoint => {}
+                && joined.endpoint == peer.endpoint =>
+        {
+            // a retry can precede the first reconciliation after restart
+            if restore_member(&state, &link, joined).await? {
+                save_machine(&state, &machine).await?;
+            }
+        }
         MachineState::Requested => {
             return Err(refused(format!(
                 "pool machine {slot} has no lease recorded yet; retry"
@@ -657,6 +652,24 @@ pub(super) async fn join(
         env,
         setup,
     }))
+}
+
+/// Restore the route after a restart and report whether its saved address changed
+async fn restore_member(
+    state: &AppState,
+    link: &FleetLink,
+    joined: &mut JoinedMachine,
+) -> Result<bool, AppError> {
+    let address = link.restore_pool_member(joined).await?;
+    if address == joined.address {
+        return Ok(false);
+    }
+    if let Some(fleet) = state.fleet.handle() {
+        fleet.remove_explicit(&joined.address).await;
+        fleet.add_explicit(address.clone()).await;
+    }
+    joined.address = address;
+    Ok(true)
 }
 
 /// `POST /v1/cluster/pool/setup` over the Fleet link: a joined machine says
@@ -1302,15 +1315,7 @@ impl<C: Cloudlease> Pass<'_, C> {
             return Ok(());
         };
 
-        let address = admit_member(link, joined.endpoint, joined.machine).await?;
-        if address == joined.address {
-            return Ok(());
-        }
-        if let Some(fleet) = self.state.fleet.handle() {
-            fleet.remove_explicit(&joined.address).await;
-            fleet.add_explicit(address.clone()).await;
-        }
-        joined.address = address;
+        restore_member(self.state, link, joined).await?;
         Ok(())
     }
 

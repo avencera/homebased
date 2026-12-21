@@ -471,10 +471,18 @@ async fn remove(
 ) -> Result<Json<ChangeBody>, AppError> {
     check_version(body.api_version)?;
     let fleet = enabled(&state)?;
-    let changed = match fleet
+    let removal = fleet
         .removal(body.machine_or_address, body.local_only)
-        .await?
+        .await?;
+    // a previous revoke may already have cleared the UUID and address
+    // bindings before the directory sync failed
+    if !body.local_only
+        && !matches!(removal, Removal::Revoke(_))
+        && let Some(link) = &state.fleet_link
     {
+        link.sync_pending_removal().await?;
+    }
+    let changed = match removal {
         Removal::Revoke(id) => {
             link(&state)?
                 .edit_roster(&state, id, RosterState::Removed)

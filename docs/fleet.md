@@ -113,7 +113,16 @@ with cluster protocol 12 or later exchange rosters. Older peers still work
 with their own configuration. Pool members and plain HTTP callers cannot sync.
 A coordinator reserves pool endpoint IDs across restarts. If a roster lists
 one as a permanent peer, the coordinator marks that entry removed. The pool
-still controls the machine's temporary access.
+still controls the machine's temporary access. A new machine gets pool access
+only after the coordinator saves its join. A cancelled join that never reaches
+the store leaves no access grant.
+
+Each roster edit advances a logical clock by one. A peer rejects the entire
+update if its highest clock is more than 4,294,967,295 ticks ahead of the
+local clock before sync. This limit also applies to a new peer with a clock
+of zero. The local clock can grow past the old 64-bit limit. Values through
+the 64-bit range stay JSON numbers. Larger values use an array of 32-bit
+words, least significant first, and require updated peers.
 
 `fleet remove` accepts a name, machine UUID, endpoint ID or HTTP URL. When
 the target has a known iroh ID, removal revokes its link across the Fleet.
@@ -122,7 +131,9 @@ uses the old machine's name, specify the machine UUID or endpoint ID.
 Use the endpoint ID for a peer that has never answered. Use `--local-only`
 to forget a cached machine or explicit HTTP address on this daemon alone.
 A later probe can find it again. Removing an iroh peer does not disable
-independent HTTP access or discovery.
+independent HTTP access or discovery. If the daemon reports a directory
+sync error after removal, the link is already revoked. Retry with the same
+machine UUID or HTTP URL to finish saving the removal.
 
 The daemon stores membership in `fleet-roster.json` in its state directory.
 `fleet roster` shows active entries and permanent removal records. A removed

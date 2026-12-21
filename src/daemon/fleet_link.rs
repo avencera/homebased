@@ -21,7 +21,7 @@
 //! connection both ends keep, so they never close each other's in turn
 
 mod roster;
-pub(crate) use roster::SYNC_PATH;
+pub(crate) use roster::{PoolAdmission, SYNC_PATH};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

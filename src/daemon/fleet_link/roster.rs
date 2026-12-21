@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use iroh::{EndpointAddr, EndpointId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, warn};
 
-use super::{Allowed, FLEET_REDIAL, FleetLink, Grant};
+use super::{AbortOnDrop, Allowed, FLEET_REDIAL, FleetLink, Grant};
 use crate::config::{FleetMachine, FleetSettings};
 use crate::daemon::AppState;
 use crate::error::AppError;
@@ -16,8 +17,10 @@ use crate::fleet::address::MachineAddress;
 use crate::fleet::http::ClusterClient;
 use crate::fleet::iroh::LinkAddr;
 use crate::fleet::roster::{Roster, RosterState, SaveOutcome};
+use crate::fleet::runtime::FleetHandle;
 use crate::home::Home;
 use crate::machine::MachineId;
+use crate::pool::JoinedMachine;
 
 pub(crate) const SYNC_PATH: &str = "/v1/fleet/roster/sync";
 
@@ -27,21 +30,37 @@ pub(super) struct Membership {
     commands: mpsc::UnboundedSender<MembershipCmd>,
 }
 
+type SyncDir = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
 struct MembershipState {
     roster: Roster,
     pool: BTreeSet<EndpointId>,
-    dir_sync_pending: bool,
+    dir_sync_pending: Option<PathBuf>,
+    sync_dir: SyncDir,
+}
+
+impl MembershipState {
+    fn sync_pending(&mut self) -> Result<(), AppError> {
+        if let Some(path) = &self.dir_sync_pending {
+            (self.sync_dir)(path)?;
+            self.dir_sync_pending = None;
+        }
+        Ok(())
+    }
 }
 
 enum MembershipCmd {
     Snapshot {
         reply: oneshot::Sender<Roster>,
     },
-    GrantPool {
+    SyncPending {
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    ReservePool {
         link: FleetLink,
         endpoint: EndpointId,
-        machine: MachineId,
-        reply: oneshot::Sender<Result<(), AppError>>,
+        fleet: Option<FleetHandle>,
+        reply: oneshot::Sender<Result<oneshot::Sender<MachineAddress>, AppError>>,
     },
     Edit {
         link: FleetLink,
@@ -69,22 +88,35 @@ async fn run_membership(
             MembershipCmd::Snapshot { reply } => {
                 let _ = reply.send(current.roster.clone());
             }
-            MembershipCmd::GrantPool {
+            MembershipCmd::SyncPending { reply } => {
+                let _ = reply.send(current.sync_pending());
+            }
+            MembershipCmd::ReservePool {
                 link,
                 endpoint,
-                machine,
+                fleet,
                 reply,
             } => {
-                let result = if link.grant_of(endpoint) == Some(Grant::Peer) {
-                    Err(AppError::Permission {
-                        message: "a permanent peer cannot join a pool".into(),
-                    })
-                } else {
+                if reply.is_closed() {
+                    continue;
+                }
+                if link.grant_of(endpoint).is_some() || current.pool.contains(&endpoint) {
+                    let _ = reply.send(Err(AppError::Permission {
+                        message: "endpoint already belongs to a peer or pool".into(),
+                    }));
+                    continue;
+                }
+                // keep roster edits behind the actual store outcome. A dropped
+                // request or rejected write closes the channel without a grant
+                let (commit, saved) = oneshot::channel();
+                if reply.send(Ok(commit)).is_ok()
+                    && let Ok(address) = saved.await
+                {
                     current.pool.insert(endpoint);
-                    link.grant(endpoint, Grant::PoolMember { machine });
-                    Ok(())
-                };
-                let _ = reply.send(result);
+                    if let Some(fleet) = fleet {
+                        fleet.add_explicit(address).await;
+                    }
+                }
             }
             MembershipCmd::Edit {
                 link,
@@ -136,15 +168,10 @@ async fn apply_roster_change(
     current: &mut MembershipState,
     change: impl FnOnce(&mut Roster, &BTreeSet<EndpointId>) -> Result<(), AppError>,
 ) -> Result<Roster, AppError> {
-    apply_roster_change_with(
-        link,
-        state,
-        settings,
-        current,
-        change,
-        Roster::save,
-        |path| Roster::sync_parent_dir(path).map_err(Into::into),
-    )
+    let sync_dir = Arc::clone(&current.sync_dir);
+    apply_roster_change_with(link, state, settings, current, change, |roster, path| {
+        roster.save_with_dir_sync(path, &*sync_dir)
+    })
     .await
 }
 
@@ -155,7 +182,6 @@ async fn apply_roster_change_with(
     current: &mut MembershipState,
     change: impl FnOnce(&mut Roster, &BTreeSet<EndpointId>) -> Result<(), AppError>,
     save: impl FnOnce(&Roster, &Path) -> Result<SaveOutcome, AppError>,
-    sync_dir: impl FnOnce(&Path) -> Result<(), AppError>,
 ) -> Result<Roster, AppError> {
     let mut next = current.roster.clone();
     change(&mut next, &current.pool)?;
@@ -169,15 +195,44 @@ async fn apply_roster_change_with(
         link.dial_fleet(state, &next);
         current.roster = next.clone();
         if let Some(err) = sync_err {
-            current.dir_sync_pending = true;
+            current.dir_sync_pending = Some(state.home.fleet_roster_path());
             return Err(err);
         }
-        current.dir_sync_pending = false;
-    } else if current.dir_sync_pending {
-        sync_dir(&state.home.fleet_roster_path())?;
-        current.dir_sync_pending = false;
+        current.dir_sync_pending = None;
+    } else {
+        current.sync_pending()?;
     }
     Ok(next)
+}
+
+/// A reserved endpoint and listener with no access until the join is stored
+#[must_use]
+pub(crate) struct PoolAdmission {
+    link: FleetLink,
+    endpoint: EndpointId,
+    commit: Option<oneshot::Sender<MachineAddress>>,
+    machine: MachineId,
+    forwarder: (MachineAddress, AbortOnDrop),
+}
+
+impl PoolAdmission {
+    pub(crate) fn address(&self) -> &MachineAddress {
+        &self.forwarder.0
+    }
+
+    pub(crate) fn commit(self) {
+        let address = self.address().clone();
+        let mut member = Allowed::new(Grant::PoolMember {
+            machine: self.machine,
+        });
+        member.forwarder = Some(self.forwarder);
+        self.link.0.allowed.send_modify(|allowed| {
+            allowed.insert(self.endpoint, member);
+        });
+        if let Some(commit) = self.commit {
+            let _ = commit.send(address);
+        }
+    }
 }
 
 impl FleetLink {
@@ -187,6 +242,18 @@ impl FleetLink {
         actor: MachineId,
         settings: &FleetSettings,
         pool: BTreeSet<EndpointId>,
+    ) -> Result<(Roster, BTreeMap<EndpointId, MachineAddress>), AppError> {
+        self.allow_fleet_with_sync(home, actor, settings, pool, Roster::sync_parent_dir)
+            .await
+    }
+
+    pub(super) async fn allow_fleet_with_sync(
+        &self,
+        home: &Home,
+        actor: MachineId,
+        settings: &FleetSettings,
+        pool: BTreeSet<EndpointId>,
+        sync_dir: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
     ) -> Result<(Roster, BTreeMap<EndpointId, MachineAddress>), AppError> {
         let path = home.fleet_roster_path();
         let mut roster = Roster::load(&path)?;
@@ -218,7 +285,8 @@ impl FleetLink {
             MembershipState {
                 roster: roster.clone(),
                 pool,
-                dir_sync_pending: false,
+                dir_sync_pending: None,
+                sync_dir: Arc::new(sync_dir),
             },
             rx,
         ));
@@ -312,26 +380,71 @@ impl FleetLink {
         }
     }
 
-    pub(crate) async fn grant_pool_member(
+    pub(crate) async fn admit_member(
         &self,
+        state: &AppState,
         endpoint: EndpointId,
         machine: MachineId,
-    ) -> Result<(), AppError> {
-        if let Some(membership) = self.0.roster.get() {
+    ) -> Result<PoolAdmission, AppError> {
+        let commit = if let Some(membership) = self.0.roster.get() {
             let (reply, rx) = oneshot::channel();
             membership
                 .commands
-                .send(MembershipCmd::GrantPool {
+                .send(MembershipCmd::ReservePool {
                     link: self.clone(),
                     endpoint,
-                    machine,
+                    fleet: state.fleet.handle().cloned(),
                     reply,
                 })
                 .map_err(|_| Self::stopped())?;
-            return rx.await.map_err(|_| Self::stopped())?;
-        }
-        self.grant(endpoint, Grant::PoolMember { machine });
-        Ok(())
+            Some(rx.await.map_err(|_| Self::stopped())??)
+        } else if let Some(fleet) = state.fleet.handle().cloned() {
+            // a temporary coordinator has a directory but no permanent roster
+            let (commit, saved) = oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok(address) = saved.await {
+                    fleet.add_explicit(address).await;
+                }
+            });
+            Some(commit)
+        } else {
+            None
+        };
+        let forwarder = self
+            .bind_forwarder(endpoint, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await?;
+        Ok(PoolAdmission {
+            link: self.clone(),
+            endpoint,
+            commit,
+            machine,
+            forwarder,
+        })
+    }
+
+    /// Restore access for an already stored member reserved at startup
+    pub(crate) async fn restore_pool_member(
+        &self,
+        joined: &JoinedMachine,
+    ) -> Result<MachineAddress, AppError> {
+        let grant = Grant::PoolMember {
+            machine: joined.machine,
+        };
+        self.grant(joined.endpoint, grant);
+        self.forward_to(joined.endpoint, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+    }
+
+    pub(crate) async fn sync_pending_removal(&self) -> Result<(), AppError> {
+        let Some(membership) = self.0.roster.get() else {
+            return Ok(());
+        };
+        let (reply, rx) = oneshot::channel();
+        membership
+            .commands
+            .send(MembershipCmd::SyncPending { reply })
+            .map_err(|_| Self::stopped())?;
+        rx.await.map_err(|_| Self::stopped())?
     }
 
     pub(crate) async fn roster(&self) -> Result<Roster, AppError> {
@@ -503,7 +616,8 @@ mod tests {
         let mut current = MembershipState {
             roster: Roster::default(),
             pool: BTreeSet::new(),
-            dir_sync_pending: false,
+            dir_sync_pending: None,
+            sync_dir: Arc::new(Roster::sync_parent_dir),
         };
 
         // seed peer_a cleanly so it holds a live Grant::Peer
@@ -527,13 +641,12 @@ mod tests {
             &mut current,
             |next, _| next.edit(link.id(), actor, peer_a, RosterState::Removed),
             |_, _| Err(io::Error::other("rename failed").into()),
-            |_| Ok(()),
         )
         .await;
         assert!(pre_err.is_err());
         assert_eq!(link.grant_of(peer_a), Some(Grant::Peer));
         assert!(!current.roster.removed(peer_a));
-        assert!(!current.dir_sync_pending);
+        assert!(current.dir_sync_pending.is_none());
         assert!(
             !Roster::load(&base.home.fleet_roster_path())
                 .unwrap()
@@ -551,13 +664,12 @@ mod tests {
             |roster, path| {
                 roster.save_with_dir_sync(path, |_| Err(io::Error::other("dir sync failed")))
             },
-            |_| Ok(()),
         )
         .await;
         assert!(post_err.is_err());
         assert_eq!(link.grant_of(peer_a), None);
         assert!(current.roster.removed(peer_a));
-        assert!(current.dir_sync_pending);
+        assert!(current.dir_sync_pending.is_some());
         assert!(
             Roster::load(&base.home.fleet_roster_path())
                 .unwrap()
@@ -566,31 +678,21 @@ mod tests {
 
         // retrying the same roster must not report success until the pending dir sync succeeds
         let same_roster = current.roster.clone();
-        let retry_err = apply_roster_change_with(
-            &link,
-            &base,
-            &settings,
-            &mut current,
-            |next, _| next.merge(link.id(), same_roster.clone()),
-            Roster::save,
-            |_| Err(io::Error::other("dir sync still failing").into()),
-        )
+        current.sync_dir = Arc::new(|_| Err(io::Error::other("dir sync still failing")));
+        let retry_err = apply_roster_change(&link, &base, &settings, &mut current, |next, _| {
+            next.merge(link.id(), same_roster.clone())
+        })
         .await;
         assert!(retry_err.is_err());
-        assert!(current.dir_sync_pending);
+        assert!(current.dir_sync_pending.is_some());
 
-        let retry_ok = apply_roster_change_with(
-            &link,
-            &base,
-            &settings,
-            &mut current,
-            |next, _| next.merge(link.id(), same_roster.clone()),
-            Roster::save,
-            |path| Roster::sync_parent_dir(path).map_err(Into::into),
-        )
+        current.sync_dir = Arc::new(Roster::sync_parent_dir);
+        let retry_ok = apply_roster_change(&link, &base, &settings, &mut current, |next, _| {
+            next.merge(link.id(), same_roster.clone())
+        })
         .await;
         assert!(retry_ok.is_ok());
-        assert!(!current.dir_sync_pending);
+        assert!(current.dir_sync_pending.is_none());
 
         // a later edit must not resurrect peer_a from stale memory
         apply_roster_change(&link, &base, &settings, &mut current, |next, _| {
