@@ -542,7 +542,20 @@ fn renewal_lasts_while_output_flows_and_a_stalled_job_fails_with_its_machine() {
     // machine again under the id its lease is bound to
     let lease = ticking.unwrap();
     let member = machine_key(&machines.daemons[&lease.lease_id]);
-    origin.restart();
+    origin.stop();
+    // simulate a stale permanent grant saved before pool ownership was enforced
+    let endpoint = member.public().to_string();
+    let stale = json!({
+        (endpoint.clone()): {
+            "state": {"active": {"relay_url": null}},
+            "version": {"lamport": 1, "actor": origin.machine_id()},
+            "updated_at": "2026-01-01T00:00:00Z"
+        }
+    });
+    fs::write(origin.home.join("fleet-roster.json"), stale.to_string()).unwrap();
+    origin.spawn();
+    let roster = cli(&origin, thread, &["fleet", "roster"]);
+    assert_eq!(roster["roster"][&endpoint]["state"], "removed");
     let probe = get("/v1/cluster/machine?api_version=1");
     assert!(
         wait_until(Duration::from_secs(20), || {

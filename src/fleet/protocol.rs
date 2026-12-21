@@ -21,7 +21,7 @@ impl fmt::Display for ClusterProtocolVersion {
 }
 
 /// Version this build speaks by default
-pub const CLUSTER_PROTOCOL_VERSION: ClusterProtocolVersion = ClusterProtocolVersion(11);
+pub const CLUSTER_PROTOCOL_VERSION: ClusterProtocolVersion = ClusterProtocolVersion(12);
 
 /// First version whose origins parse `JOB_GPU_IDLE`; a queue sends the event
 /// only to origins that submitted at this version or later
@@ -56,6 +56,9 @@ pub const HOLD_ROOM_PROTOCOL: ClusterProtocolVersion = ClusterProtocolVersion(10
 /// events; a queue strips the field for origins that submitted before it
 pub const HOST_MEMORY_PROTOCOL: ClusterProtocolVersion = ClusterProtocolVersion(11);
 
+/// First version that exchanges the permanent iroh peer roster
+pub const ROSTER_SYNC_PROTOCOL: ClusterProtocolVersion = ClusterProtocolVersion(12);
+
 /// Range this build accepts
 ///
 /// Version 3 differs only in lacking `JOB_GPU_IDLE` and the `gpu_idle` queue
@@ -63,8 +66,8 @@ pub const HOST_MEMORY_PROTOCOL: ClusterProtocolVersion = ClusterProtocolVersion(
 /// only in lacking CI jobs, version 6 only in lacking the `preempt` queue
 /// command and `preempt.hold`, version 7 only in lacking `mem_peak` and
 /// submit `placement`, version 8 only in lacking message `active_turn`,
-/// version 9 only in lacking `hold_room`, and version 10 only in lacking
-/// `host_memory` on GPU summaries, so peers on earlier releases keep working
+/// version 9 only in lacking `hold_room`, version 10 only in lacking
+/// `host_memory` on GPU summaries, and version 11 only in lacking roster sync
 pub const SUPPORTED_PROTOCOLS: ProtocolRange = ProtocolRange {
     min: ClusterProtocolVersion(3),
     max: CLUSTER_PROTOCOL_VERSION,

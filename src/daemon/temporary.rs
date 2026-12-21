@@ -24,7 +24,6 @@ use tracing::{info, warn};
 
 use super::AppState;
 use super::actors::{StoreMsg, call};
-use super::fleet_link::Grant;
 use super::pools::{JOIN_PATH, SETUP_PATH};
 use super::queue_api::forward;
 use crate::config::TemporaryConfig;
@@ -210,7 +209,7 @@ async fn dial_coordinator(
         message: "a temporary machine needs [fleet.iroh] to reach its coordinator".into(),
     })?;
     let hub = config.hub.endpoint_addr();
-    link.grant(hub.id, Grant::Peer);
+    link.grant_coordinator(hub.id);
     let address = link.forward_to(hub.id, config.link_listen).await?;
     // a machine reconnects promptly so it delivers what it owes while its
     // lease still runs

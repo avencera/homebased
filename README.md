@@ -80,6 +80,7 @@ homebased task run --after "$build" -- ./deploy.sh
 ```
 
 Run it on another machine with `--machine <name>` once [Fleet](docs/fleet.md) is set up.
+Use `homebased fleet add --iroh <endpoint-id>` and `homebased fleet remove <name>` to manage the [shared iroh roster](docs/fleet.md#shared-iroh-roster). If machines share a name, use the machine UUID or endpoint ID for removal. Offline peers catch up when they reconnect.
 
 Keep a dev server running for the agent:
 

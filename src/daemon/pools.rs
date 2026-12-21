@@ -8,7 +8,7 @@
 //! CI queue's; this loop only makes and removes the machines it places on.
 //! See `docs/temporary-machines.md`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
+use ractor::ActorRef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
@@ -24,7 +25,7 @@ use tracing::{debug, info, warn};
 use super::AppState;
 use super::actors::{StoreMsg, call};
 use super::dependencies::held_ci_routes;
-use super::fleet_link::{FleetLink, Grant, LinkPeer};
+use super::fleet_link::{FleetLink, LinkPeer};
 use super::fleet_view::Scope;
 use crate::config::PoolsConfig;
 use crate::domain::API_VERSION;
@@ -84,7 +85,7 @@ const CREATE_BACKOFF_PASSES: u32 = 4;
 
 /// What an endpoint with no grant may call on a coordinator: the join only
 pub(super) fn enrollment_routes() -> Router<AppState> {
-    Router::new().route(JOIN_PATH, post(join))
+    super::fleet_api::sync_routes().route(JOIN_PATH, post(join))
 }
 
 /// What a joined temporary machine may call on its coordinator: join again,
@@ -114,6 +115,27 @@ pub(super) fn member_routes(state: &AppState) -> Router<AppState> {
     )
 }
 
+/// Reserve locally recorded pool identities before opening permanent peer access,
+/// even when cloudlease is unavailable or the coordinator is disabled
+pub(super) async fn member_endpoints(
+    store: &ActorRef<StoreMsg>,
+) -> Result<BTreeSet<iroh::EndpointId>, AppError> {
+    let mut endpoints = BTreeSet::new();
+    for pool in call(store, |reply| StoreMsg::Pools { reply }).await? {
+        let machines = call(store, |reply| StoreMsg::PoolMachines {
+            pool: pool.name,
+            reply,
+        })
+        .await?;
+        endpoints.extend(
+            machines
+                .iter()
+                .filter_map(|machine| machine.state.joined().map(|joined| joined.endpoint)),
+        );
+    }
+    Ok(endpoints)
+}
+
 /// Allow a joined machine's endpoint on the link as a pool member, and
 /// return where this daemon's Fleet reaches it
 async fn admit_member(
@@ -121,7 +143,7 @@ async fn admit_member(
     endpoint: iroh::EndpointId,
     machine: crate::machine::MachineId,
 ) -> Result<crate::fleet::address::MachineAddress, AppError> {
-    link.grant(endpoint, Grant::PoolMember { machine });
+    link.grant_pool_member(endpoint, machine).await?;
     link.forward_to(endpoint, SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
 }

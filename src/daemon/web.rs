@@ -254,6 +254,7 @@ pub fn router(state: AppState, bind: SocketAddr) -> Router {
         None => api::read_routes(),
     };
     routes
+        .merge(super::fleet_api::sync_routes())
         .merge(
             api::control_routes()
                 .merge(super::queue_api::control_routes())

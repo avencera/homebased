@@ -75,6 +75,7 @@ use crate::fleet::FleetState;
 use crate::fleet::address::MachineAddress;
 use crate::fleet::directory::LocalMachine;
 use crate::fleet::protocol::SUPPORTED_PROTOCOLS;
+use crate::fleet::roster::Roster;
 use crate::fleet::runtime::{FleetRuntime, FleetStart, RuntimeTimings};
 use crate::home::{Home, LockMode, chmod_600, flock_exclusive};
 use crate::machine::LocalIdentity;
@@ -390,11 +391,19 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     };
     // the Fleet's directory starts with the link's forwarders among its
     // configured addresses, so they exist first
-    let link_forwarders = match (&link, config.fleet_settings()) {
-        (Some(link), Some(settings)) => link.allow_fleet(settings).await?,
-        _ => BTreeMap::new(),
+    let (roster, link_forwarders) = match (&link, config.fleet_settings()) {
+        (Some(link), Some(settings)) if config.temporary.is_none() => {
+            link.allow_fleet(
+                &home,
+                machine.identity.machine,
+                settings,
+                pools::member_endpoints(&store).await?,
+            )
+            .await?
+        }
+        _ => (Roster::default(), BTreeMap::new()),
     };
-    let fleet_runtime = start_fleet(&home, &config, &machine, web_addr, link_forwarders);
+    let fleet_runtime = start_fleet(&home, &config, &machine, web_addr, link_forwarders, &roster);
     let fleet = fleet_runtime
         .as_ref()
         .map_or(FleetState::Disabled, |runtime| {
@@ -491,10 +500,17 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     }
     loops.spawn_required("scheduled_messages", scheduled_messages::run(state.clone()));
     if let Some(link) = link.clone() {
+        if let Some(fleet) = state.fleet.handle()
+            && config.temporary.is_none()
+        {
+            let probes = fleet.roster_probes();
+            let (link, state) = (link.clone(), state.clone());
+            loops.spawn_until_shutdown("roster_sync", async move {
+                link.sync_probes(state, probes).await
+            });
+        }
+        link.dial_fleet(&state, &roster);
         loops.spawn_until_shutdown("fleet_link", fleet_link::serve(state.clone(), link));
-    }
-    if let (Some(link), Some(settings)) = (&link, config.fleet_settings()) {
-        link.dial_fleet(&state, settings);
     }
     if let Some(temporary) = config.temporary.clone() {
         loops.spawn_may_finish("temporary", temporary::run(state.clone(), temporary));
@@ -621,6 +637,7 @@ fn start_fleet(
     machine: &LocalMachine,
     listener: Option<SocketAddr>,
     link_forwarders: BTreeMap<iroh::EndpointId, MachineAddress>,
+    roster: &Roster,
 ) -> Option<FleetRuntime> {
     let settings = config.fleet_settings()?;
     if listener.is_none() {
@@ -640,7 +657,7 @@ fn start_fleet(
         dashboard_url: config.dashboard.https_url.clone(),
         timings: RuntimeTimings::default(),
     };
-    FleetRuntime::start(start)
+    FleetRuntime::start_with_roster(start, roster)
         .map_err(|err| warn!("fleet disabled for this run: {err}"))
         .ok()
 }

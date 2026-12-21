@@ -369,6 +369,41 @@ impl From<NameError> for AppError {
     }
 }
 
+/// A selector accepted by the local fleet remove command
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum RemoveTarget {
+    Address(MachineAddress),
+    Machine(MachineId),
+    Endpoint(EndpointId),
+    Name(MachineName),
+}
+
+/// Removal must also account for retired machines whose names were reused
+pub(crate) fn resolve_removal_name<'a>(
+    name: MachineName,
+    local: (MachineId, &'a MachineName),
+    peers: impl Iterator<Item = (MachineId, &'a MachineName)>,
+) -> Result<MachineId, NameError> {
+    let machines: Vec<_> = std::iter::once(local)
+        .chain(peers)
+        .filter_map(|(machine, candidate)| (candidate == &name).then_some(machine))
+        .collect();
+    match machines.as_slice() {
+        [] => Err(NameError::Unknown(name)),
+        [machine] => Ok(*machine),
+        _ => Err(NameError::Duplicate { name, machines }),
+    }
+}
+
+/// One action resolved against a single directory snapshot
+pub(crate) enum Removal {
+    Revoke(EndpointId),
+    Forget(MachineId),
+    DropExplicit(MachineAddress),
+    Unknown,
+}
+
 /// Peer directory keyed by stable machine UUID.
 #[derive(Debug, Clone)]
 pub struct PeerDirectory {
@@ -398,8 +433,7 @@ impl PeerDirectory {
         &self.local
     }
 
-    /// Replace the configured address set. `config.toml` is the source of
-    /// truth, so addresses absent from the new set lose the configured source.
+    /// Replace the configured addresses and live roster forwarders
     /// A machine confirmed at an endpoint in `link_only` is routed only over
     /// its link, never at a discovered or cached HTTP address
     pub fn set_configured(
@@ -407,6 +441,13 @@ impl PeerDirectory {
         addresses: &[ConfiguredAddress],
         link_only: BTreeSet<EndpointId>,
     ) {
+        // retired forwarder ports must never become cached HTTP routes
+        self.addresses.retain(|address, record| {
+            record.link.is_none()
+                || addresses
+                    .iter()
+                    .any(|next| next.link == record.link && next.address == *address)
+        });
         for record in self.addresses.values_mut() {
             record.configured = None;
             record.link = None;
@@ -420,6 +461,74 @@ impl PeerDirectory {
             record.link = configured.link;
         }
         self.link_only = link_only;
+    }
+
+    pub(crate) fn removal(
+        &self,
+        target: RemoveTarget,
+        local_only: bool,
+    ) -> Result<Removal, AppError> {
+        let machine = match target {
+            RemoveTarget::Endpoint(id) if !local_only => return Ok(Removal::Revoke(id)),
+            RemoveTarget::Endpoint(id) => {
+                return Ok(self
+                    .machines
+                    .iter()
+                    .find(|(_, peer)| peer.link == Some(id))
+                    .map_or(Removal::Unknown, |(&machine, _)| Removal::Forget(machine)));
+            }
+            RemoveTarget::Address(address) => {
+                if !local_only && let Some(record) = self.addresses.get(&address) {
+                    let link = record.link.or_else(|| match record.binding {
+                        AddressBinding::Machine { machine, .. } => {
+                            self.machines.get(&machine)?.link
+                        }
+                        _ => None,
+                    });
+                    if let Some(id) = link {
+                        return Ok(Removal::Revoke(id));
+                    }
+                }
+                return Ok(Removal::DropExplicit(address));
+            }
+            RemoveTarget::Machine(machine) => machine,
+            RemoveTarget::Name(name) => resolve_removal_name(
+                name,
+                (self.local.identity.machine, &self.local.name),
+                self.machines
+                    .iter()
+                    .map(|(&id, peer)| (id, &peer.header.name)),
+            )?,
+        };
+        if machine == self.local.identity.machine {
+            return Err(AppError::Usage {
+                message: "cannot remove the local machine".into(),
+            });
+        }
+        if !local_only && let Some(id) = self.machines.get(&machine).and_then(|peer| peer.link) {
+            return Ok(Removal::Revoke(id));
+        }
+        Ok(Removal::Forget(machine))
+    }
+
+    pub(crate) fn link_at(&self, address: &MachineAddress) -> Option<EndpointId> {
+        self.addresses.get(address)?.link
+    }
+
+    pub(crate) fn forget_removed(&mut self, roster: &crate::fleet::roster::Roster) {
+        let retired: Vec<_> = self
+            .machines
+            .iter()
+            .filter_map(|(&machine, record)| {
+                record
+                    .link
+                    .filter(|&id| roster.removed(id))
+                    .map(|_| machine)
+            })
+            .collect();
+        for machine in retired {
+            self.forget_machine(machine);
+        }
     }
 
     /// Add an explicit address. Returns `false` when it was already explicit.
@@ -967,7 +1076,7 @@ mod tests {
 
     use super::{
         AddressBinding, ConfiguredAddress, LocalMachine, NameError, NameTarget, PeerDirectory,
-        Reachability, RouteError, Sighting, SightingProvider,
+        Reachability, Removal, RemoveTarget, RouteError, Sighting, SightingProvider,
     };
     use crate::fleet::address::{AddressSource, MachineAddress};
     use crate::fleet::advertisement::{
@@ -1022,6 +1131,7 @@ mod tests {
                 addresses: Vec::new(),
                 dashboard_url: None,
                 t3_environment: None,
+                roster_digest: None,
             },
             version: CLUSTER_PROTOCOL_VERSION,
         }
@@ -1387,6 +1497,40 @@ mod tests {
         assert_eq!(
             dir.resolve_name(&MachineName::parse("main").unwrap(), now),
             Ok(NameTarget::Local)
+        );
+    }
+
+    #[test]
+    fn removal_rejects_a_name_shared_by_a_retired_peer_and_its_replacement() {
+        let now = Utc::now();
+        let mut dir = PeerDirectory::new(local());
+        let (old, new) = (MachineId::new(), MachineId::new());
+        let name = MachineName::parse("worker").unwrap();
+        let retired = iroh::SecretKey::generate().public();
+        let replacement = iroh::SecretKey::generate().public();
+        for (machine, endpoint, url, seen) in [
+            (
+                old,
+                retired,
+                "http://127.0.0.1:31001",
+                now - Duration::hours(1),
+            ),
+            (new, replacement, "http://127.0.0.1:31002", now),
+        ] {
+            let address = addr(url);
+            dir.addresses.entry(address.clone()).or_default().link = Some(endpoint);
+            dir.record_probe(&address, &probed(machine, BootId::new(), "worker"), seen);
+        }
+        assert_eq!(dir.resolve_name(&name, now), Ok(NameTarget::Peer(new)));
+        for local_only in [false, true] {
+            assert!(matches!(
+                dir.removal(RemoveTarget::Name(name.clone()), local_only),
+                Err(crate::error::AppError::DuplicateMachineName { machines, .. })
+                    if machines.len() == 2 && machines.contains(&old) && machines.contains(&new)
+            ));
+        }
+        assert!(
+            matches!(dir.removal(RemoveTarget::Machine(old), false), Ok(Removal::Revoke(id)) if id == retired)
         );
     }
 

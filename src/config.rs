@@ -253,8 +253,8 @@ pub struct FleetSettings {
 }
 
 impl FleetSettings {
-    /// Endpoint ids this daemon serves the whole Fleet API over the link:
-    /// `[fleet.iroh] peers` and the `iroh` id of every declared machine
+    /// Configured endpoints before roster additions and removals
+    /// Includes `[fleet.iroh] peers` and the `iroh` id of every declared machine
     #[must_use]
     pub fn link_peers(&self) -> BTreeSet<iroh::EndpointId> {
         let declared = self
