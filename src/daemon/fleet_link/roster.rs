@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::path::Path;
 
 use iroh::{EndpointAddr, EndpointId};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -14,7 +15,7 @@ use crate::error::AppError;
 use crate::fleet::address::MachineAddress;
 use crate::fleet::http::ClusterClient;
 use crate::fleet::iroh::LinkAddr;
-use crate::fleet::roster::{Roster, RosterState};
+use crate::fleet::roster::{Roster, RosterState, SaveOutcome};
 use crate::home::Home;
 use crate::machine::MachineId;
 
@@ -134,17 +135,31 @@ async fn apply_roster_change(
     current: &mut MembershipState,
     change: impl FnOnce(&mut Roster, &BTreeSet<EndpointId>) -> Result<(), AppError>,
 ) -> Result<Roster, AppError> {
+    apply_roster_change_with(link, state, settings, current, change, Roster::save).await
+}
+
+async fn apply_roster_change_with(
+    link: &FleetLink,
+    state: &AppState,
+    settings: &FleetSettings,
+    current: &mut MembershipState,
+    change: impl FnOnce(&mut Roster, &BTreeSet<EndpointId>) -> Result<(), AppError>,
+    save: impl FnOnce(&Roster, &Path) -> Result<SaveOutcome, AppError>,
+) -> Result<Roster, AppError> {
     let mut next = current.roster.clone();
     change(&mut next, &current.pool)?;
     if next != current.roster {
-        let forwarders = link
-            .reconcile_roster(&state.home, settings, &next, &current.pool)
+        let (forwarders, sync_err) = link
+            .reconcile_roster_with(&state.home, settings, &next, &current.pool, save)
             .await?;
         if let Some(fleet) = state.fleet.handle() {
             fleet.reconcile_links(settings, &forwarders, &next).await;
         }
         link.dial_fleet(state, &next);
         current.roster = next.clone();
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
     }
     Ok(next)
 }
@@ -165,9 +180,12 @@ impl FleetLink {
             }
         }
         roster.exclude_pool_members(self.id(), actor, &pool)?;
-        let forwarders = self
-            .reconcile_roster(home, settings, &roster, &pool)
+        let (forwarders, sync_err) = self
+            .reconcile_roster_with(home, settings, &roster, &pool, Roster::save)
             .await?;
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
         let (commands, rx) = mpsc::unbounded_channel();
         let membership = Membership {
             settings: settings.clone(),
@@ -190,13 +208,14 @@ impl FleetLink {
         Ok((roster, forwarders))
     }
 
-    async fn reconcile_roster(
+    async fn reconcile_roster_with(
         &self,
         home: &Home,
         settings: &FleetSettings,
         roster: &Roster,
         pool: &BTreeSet<EndpointId>,
-    ) -> Result<BTreeMap<EndpointId, MachineAddress>, AppError> {
+        save: impl FnOnce(&Roster, &Path) -> Result<SaveOutcome, AppError>,
+    ) -> Result<(BTreeMap<EndpointId, MachineAddress>, Option<AppError>), AppError> {
         let active: BTreeSet<_> = roster.peers(self.id()).map(|(id, _)| id).collect();
         // extra inbound grants stay local and never start a dialer
         let inbound = settings
@@ -205,8 +224,8 @@ impl FleetLink {
             .flat_map(|config| config.peers.iter().copied())
             .filter(|&id| id != self.id() && !pool.contains(&id) && !roster.removed(id));
         let wanted: BTreeSet<_> = active.iter().copied().chain(inbound).collect();
-        // prepare listeners before committing, so a bind or save error leaves
-        // the previous grants and durable roster intact
+        // prepare listeners before committing, so a bind or pre-rename save error
+        // leaves the previous grants and durable roster intact
         let mut prepared = BTreeMap::new();
         for &id in &wanted {
             if self.grant_of(id).is_none() {
@@ -218,7 +237,11 @@ impl FleetLink {
                 prepared.insert(id, peer);
             }
         }
-        roster.save(&home.fleet_roster_path())?;
+        let sync_err = match save(roster, &home.fleet_roster_path())? {
+            SaveOutcome::Synced => None,
+            // rename already replaced the file on disk, so grants and memory must follow
+            SaveOutcome::ReplacedWithoutDirSync(err) => Some(err),
+        };
         let mut forwarders = BTreeMap::new();
         self.0.allowed.send_modify(|allowed| {
             allowed.retain(|id, peer| peer.grant != Grant::Peer || wanted.contains(id));
@@ -234,7 +257,7 @@ impl FleetLink {
                 }
             }
         });
-        Ok(forwarders)
+        Ok((forwarders, sync_err))
     }
 
     pub(crate) fn dial_fleet(&self, state: &AppState, roster: &Roster) {
@@ -425,5 +448,122 @@ impl FleetLink {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use iroh::SecretKey;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::config::{Config, IrohConfig};
+    use crate::fleet::iroh::LinkRelays;
+
+    #[tokio::test]
+    async fn post_rename_dir_sync_error_still_revokes_grants_and_updates_memory() {
+        let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempdir().unwrap();
+        let (base, _shutdown, supervisor) = super::super::tests::test_state(dir.path()).await;
+        let config = IrohConfig {
+            port: 0,
+            peers: Default::default(),
+            relays: LinkRelays::Disabled,
+        };
+        let link = FleetLink::start(&base.home, &config, false).await.unwrap();
+        let settings = Config::parse("[fleet]\nenabled=true\n[fleet.iroh]\nrelays='disabled'\n")
+            .unwrap()
+            .fleet_settings()
+            .unwrap()
+            .clone();
+        let peer_a = SecretKey::generate().public();
+        let peer_b = SecretKey::generate().public();
+        let actor = base.machine.identity.machine;
+        let mut current = MembershipState {
+            roster: Roster::default(),
+            pool: BTreeSet::new(),
+        };
+
+        // seed peer_a cleanly so it holds a live Grant::Peer
+        apply_roster_change(&link, &base, &settings, &mut current, |next, _| {
+            next.edit(
+                link.id(),
+                actor,
+                peer_a,
+                RosterState::Active { relay_url: None },
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(link.grant_of(peer_a), Some(Grant::Peer));
+
+        // a pre-rename save failure leaves grants, memory, and disk unchanged
+        let pre_err = apply_roster_change_with(
+            &link,
+            &base,
+            &settings,
+            &mut current,
+            |next, _| next.edit(link.id(), actor, peer_a, RosterState::Removed),
+            |_, _| Err(io::Error::other("rename failed").into()),
+        )
+        .await;
+        assert!(pre_err.is_err());
+        assert_eq!(link.grant_of(peer_a), Some(Grant::Peer));
+        assert!(!current.roster.removed(peer_a));
+        assert!(
+            !Roster::load(&base.home.fleet_roster_path())
+                .unwrap()
+                .removed(peer_a)
+        );
+
+        // a post-rename directory sync failure returns Err yet revokes live access
+        // and updates memory to match disk
+        let post_err = apply_roster_change_with(
+            &link,
+            &base,
+            &settings,
+            &mut current,
+            |next, _| next.edit(link.id(), actor, peer_a, RosterState::Removed),
+            |roster, path| {
+                roster.save_with_dir_sync(path, |_| Err(io::Error::other("dir sync failed")))
+            },
+        )
+        .await;
+        assert!(post_err.is_err());
+        assert_eq!(link.grant_of(peer_a), None);
+        assert!(current.roster.removed(peer_a));
+        assert!(
+            Roster::load(&base.home.fleet_roster_path())
+                .unwrap()
+                .removed(peer_a)
+        );
+
+        // a later edit must not resurrect peer_a from stale memory
+        apply_roster_change(&link, &base, &settings, &mut current, |next, _| {
+            next.edit(
+                link.id(),
+                actor,
+                peer_b,
+                RosterState::Active { relay_url: None },
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(link.grant_of(peer_a), None);
+        assert_eq!(link.grant_of(peer_b), Some(Grant::Peer));
+        assert!(current.roster.removed(peer_a));
+        assert!(
+            Roster::load(&base.home.fleet_roster_path())
+                .unwrap()
+                .removed(peer_a)
+        );
+
+        link.close().await;
+        base.supervisor.stop(None);
+        supervisor.await.unwrap();
     }
 }

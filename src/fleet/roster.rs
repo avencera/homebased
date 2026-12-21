@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -14,6 +14,17 @@ use tracing::warn;
 use crate::error::AppError;
 use crate::fleet::iroh::LinkAddr;
 use crate::machine::{MachineId, write_synced};
+
+/// Highest Lamport clock accepted locally and over sync
+const MAX_LAMPORT: u64 = u64::MAX - 1;
+
+/// Outcome of replacing the roster file on disk
+pub(crate) enum SaveOutcome {
+    /// File replaced and parent directory synced
+    Synced,
+    /// File replaced on disk, but syncing the parent directory failed
+    ReplacedWithoutDirSync(AppError),
+}
 
 /// A removal retains its stamp indefinitely, including across restarts
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +65,15 @@ impl Roster {
         }
     }
 
-    pub(crate) fn save(&self, path: &Path) -> Result<(), AppError> {
+    pub(crate) fn save(&self, path: &Path) -> Result<SaveOutcome, AppError> {
+        self.save_with_dir_sync(path, |parent| fs::File::open(parent)?.sync_all())
+    }
+
+    pub(crate) fn save_with_dir_sync(
+        &self,
+        path: &Path,
+        sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<SaveOutcome, AppError> {
         let bytes = serde_json::to_vec(self)?;
         let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::now_v7()));
         if let Err(err) = write_synced(&tmp, &bytes) {
@@ -70,8 +89,10 @@ impl Roster {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        match sync_dir(parent) {
+            Ok(()) => Ok(SaveOutcome::Synced),
+            Err(err) => Ok(SaveOutcome::ReplacedWithoutDirSync(err.into())),
+        }
     }
 
     pub(crate) fn seed(&mut self, actor: MachineId, link: &LinkAddr) {
@@ -141,9 +162,12 @@ impl Roster {
             .map(|entry| entry.version.lamport)
             .max()
             .unwrap_or(0);
-        let lamport = latest.checked_add(1).ok_or_else(|| AppError::Internal {
-            message: "fleet roster clock exhausted".into(),
-        })?;
+        let lamport = latest
+            .checked_add(1)
+            .filter(|&next| next <= MAX_LAMPORT)
+            .ok_or_else(|| AppError::Internal {
+                message: "fleet roster clock exhausted".into(),
+            })?;
         self.0.insert(
             id,
             RosterEntry {
@@ -159,7 +183,7 @@ impl Roster {
         if remote
             .0
             .values()
-            .any(|entry| entry.version.lamport == u64::MAX)
+            .any(|entry| entry.version.lamport > MAX_LAMPORT)
         {
             return Err(AppError::Usage {
                 message: "remote fleet roster clock exhausted".into(),
@@ -318,5 +342,83 @@ mod tests {
             .edit(local, actor, existing, RosterState::Removed)
             .unwrap();
         assert!(roster.removed(existing));
+    }
+
+    #[test]
+    fn local_edit_and_remote_merge_enforce_the_same_clock_ceiling() {
+        let local = SecretKey::generate().public();
+        let peer_b = SecretKey::generate().public();
+        let target = SecretKey::generate().public();
+        let actor_a = MachineId::new();
+        let actor_b = MachineId::new();
+
+        // a merge at MAX_LAMPORT - 1 leaves room for one syncable edit at MAX_LAMPORT
+        let mut seed = Roster::default();
+        seed.0.insert(
+            target,
+            RosterEntry {
+                state: RosterState::Active { relay_url: None },
+                version: RosterStamp {
+                    lamport: MAX_LAMPORT - 1,
+                    actor: actor_a,
+                },
+                updated_at: Utc::now(),
+            },
+        );
+        let mut a = Roster::default();
+        a.merge(local, seed).unwrap();
+        a.edit(local, actor_a, target, RosterState::Removed)
+            .unwrap();
+        assert_eq!(a.0[&target].version.lamport, MAX_LAMPORT);
+
+        // every peer accepts the resulting roster so the removal spreads
+        let mut b = Roster::default();
+        b.merge(peer_b, a.clone()).unwrap();
+        assert!(b.removed(target));
+
+        // once at MAX_LAMPORT, another edit fails cleanly instead of producing u64::MAX
+        let before = b.clone();
+        assert!(
+            b.edit(
+                peer_b,
+                actor_b,
+                target,
+                RosterState::Active { relay_url: None }
+            )
+            .is_err()
+        );
+        assert_eq!(b, before);
+    }
+
+    #[test]
+    fn save_distinguishes_pre_rename_and_post_rename_sync_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet-roster.json");
+        let local = SecretKey::generate().public();
+        let peer = SecretKey::generate().public();
+        let actor = MachineId::new();
+
+        let mut initial = Roster::default();
+        initial
+            .edit(local, actor, peer, RosterState::Active { relay_url: None })
+            .unwrap();
+        assert!(matches!(initial.save(&path).unwrap(), SaveOutcome::Synced));
+
+        let mut removed = initial.clone();
+        removed
+            .edit(local, actor, peer, RosterState::Removed)
+            .unwrap();
+
+        // pre-rename failure returns Err and leaves the existing file untouched
+        let missing = dir.path().join("missing-dir").join("fleet-roster.json");
+        assert!(removed.save(&missing).is_err());
+        assert_eq!(Roster::load(&path).unwrap(), initial);
+
+        // post-rename directory sync failure reports ReplacedWithoutDirSync with new file on disk
+        let outcome = removed
+            .save_with_dir_sync(&path, |_| Err(io::Error::other("dir sync failed")))
+            .unwrap();
+        assert!(matches!(outcome, SaveOutcome::ReplacedWithoutDirSync(_)));
+        assert_eq!(Roster::load(&path).unwrap(), removed);
     }
 }

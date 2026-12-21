@@ -1337,7 +1337,7 @@ mod tests {
 
     mod roster_sync;
 
-    async fn test_state(
+    pub(super) async fn test_state(
         dir: &std::path::Path,
     ) -> (
         crate::daemon::AppState,
