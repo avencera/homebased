@@ -33,7 +33,7 @@ libc = "0.2.189"
 mdns-sd = "0.21.4"
 mime_guess = "2"
 nix = { version = "0.31.3", features = ["fs", "hostname", "process", "signal", "user"] }
-num-bigint = { version = "0.4.8", features = ["serde"] }
+num-bigint = "0.4.8"
 ractor = "0.16.5"
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "socks", "stream"] }

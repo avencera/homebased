@@ -26,6 +26,7 @@ use crate::fleet::roster::{Roster, RosterState};
 use crate::fleet::runtime::{FleetRuntime, FleetStart, RuntimeTimings};
 use crate::home::Home;
 use crate::machine::{LocalIdentity, MachineId, MachineName};
+use crate::pool::JoinedMachine;
 
 struct Node {
     state: AppState,
@@ -320,8 +321,56 @@ async fn uuid_removal_retries_directory_sync_after_forgetting_the_link() {
     supervisor.await.unwrap();
 }
 
+async fn release_during_registration(node: &Node) {
+    let endpoint = SecretKey::generate().public();
+    let machine = MachineId::new();
+    let admission = node
+        .link
+        .admit_member(&node.state, endpoint, machine)
+        .await
+        .unwrap();
+    let joined = JoinedMachine {
+        machine,
+        endpoint,
+        address: admission.address().clone(),
+        joined_at: node.state.clock.now(),
+        setup: None,
+    };
+    admission.commit();
+    // on the current-thread runtime the route task has not run yet
+    let mut release = Box::pin(pools::retire_member(&node.state, &joined));
+    tokio::select! {
+        biased;
+        () = &mut release => panic!("release overtook route registration"),
+        () = std::future::ready(()) => {}
+    }
+    release.await;
+    assert_eq!(node.link.grant_of(endpoint), None);
+    let mut peers = crate::fleet::directory::PeerDirectory::load(
+        node.state.machine.clone(),
+        &node.state.home.fleet_peers_path(),
+    )
+    .unwrap();
+    assert!(!peers.remove_explicit(&joined.address));
+}
+
 #[tokio::test]
-async fn pool_join_without_a_permanent_roster_registers_its_route() {
+async fn pool_release_waits_for_route_registration_with_a_permanent_roster() {
+    let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+        .lock()
+        .await;
+    let dir = tempdir().unwrap();
+    let (base, _shutdown, supervisor) = super::test_state(dir.path()).await;
+    let mut node = Node::new(&base, "coordinator", &MemoryLookup::new()).await;
+    let runtime = node.start(&[]).await;
+    release_during_registration(&node).await;
+    node.shutdown(runtime).await;
+    base.supervisor.stop(None);
+    supervisor.await.unwrap();
+}
+
+#[tokio::test]
+async fn pool_join_and_release_without_a_permanent_roster_update_the_route() {
     let _guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
         .lock()
         .await;
@@ -365,6 +414,7 @@ async fn pool_join_without_a_permanent_roster_registers_its_route() {
         node.link.grant_of(endpoint),
         Some(Grant::PoolMember { machine })
     );
+    release_during_registration(&node).await;
     node.shutdown(runtime).await;
     base.supervisor.stop(None);
     supervisor.await.unwrap();
@@ -585,7 +635,7 @@ async fn winning_seed_without_a_relay_preserves_the_local_dial_address_after_res
         },
     );
     let node = Node::new(&base, "relayed", &MemoryLookup::new()).await;
-    local.merge(node.id(), remote.clone()).unwrap();
+    local.merge(node.id(), remote.clone());
     assert_eq!(local, remote);
     local.save(&node.state.home.fleet_roster_path()).unwrap();
     let (restored, _) = node

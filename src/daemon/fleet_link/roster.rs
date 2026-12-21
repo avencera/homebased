@@ -12,6 +12,8 @@ use tracing::{debug, warn};
 use super::{AbortOnDrop, Allowed, FLEET_REDIAL, FleetLink, Grant};
 use crate::config::{FleetMachine, FleetSettings};
 use crate::daemon::AppState;
+use crate::daemon::keyed_locks::KeyedGuard;
+use crate::daemon::pools;
 use crate::error::AppError;
 use crate::fleet::address::MachineAddress;
 use crate::fleet::http::ClusterClient;
@@ -60,7 +62,7 @@ enum MembershipCmd {
         link: FleetLink,
         endpoint: EndpointId,
         fleet: Option<FleetHandle>,
-        reply: oneshot::Sender<Result<oneshot::Sender<MachineAddress>, AppError>>,
+        reply: oneshot::Sender<Result<oneshot::Sender<PoolRoute>, AppError>>,
     },
     Edit {
         link: FleetLink,
@@ -110,12 +112,10 @@ async fn run_membership(
                 // request or rejected write closes the channel without a grant
                 let (commit, saved) = oneshot::channel();
                 if reply.send(Ok(commit)).is_ok()
-                    && let Ok(address) = saved.await
+                    && let Ok(route) = saved.await
                 {
                     current.pool.insert(endpoint);
-                    if let Some(fleet) = fleet {
-                        fleet.add_explicit(address).await;
-                    }
+                    route.register(fleet).await;
                 }
             }
             MembershipCmd::Edit {
@@ -151,7 +151,7 @@ async fn run_membership(
                                 message: "roster sync requires a permanent peer".into(),
                             });
                         }
-                        next.merge(link.id(), remote)?;
+                        next.merge(link.id(), remote);
                         next.exclude_pool_members(link.id(), state.machine.identity.machine, pool)
                     })
                     .await;
@@ -205,12 +205,28 @@ async fn apply_roster_change_with(
     Ok(next)
 }
 
+// release takes this same key before removing the route, even if the caller
+// timed out and the store finished the join on its own
+struct PoolRoute {
+    address: MachineAddress,
+    _guard: KeyedGuard<EndpointId>,
+}
+
+impl PoolRoute {
+    async fn register(self, fleet: Option<FleetHandle>) {
+        if let Some(fleet) = fleet {
+            fleet.add_explicit(self.address).await;
+        }
+    }
+}
+
 /// A reserved endpoint and listener with no access until the join is stored
 #[must_use]
 pub(crate) struct PoolAdmission {
     link: FleetLink,
     endpoint: EndpointId,
-    commit: Option<oneshot::Sender<MachineAddress>>,
+    guard: KeyedGuard<EndpointId>,
+    commit: oneshot::Sender<PoolRoute>,
     machine: MachineId,
     forwarder: (MachineAddress, AbortOnDrop),
 }
@@ -229,9 +245,10 @@ impl PoolAdmission {
         self.link.0.allowed.send_modify(|allowed| {
             allowed.insert(self.endpoint, member);
         });
-        if let Some(commit) = self.commit {
-            let _ = commit.send(address);
-        }
+        let _ = self.commit.send(PoolRoute {
+            address,
+            _guard: self.guard,
+        });
     }
 }
 
@@ -386,6 +403,7 @@ impl FleetLink {
         endpoint: EndpointId,
         machine: MachineId,
     ) -> Result<PoolAdmission, AppError> {
+        let guard = state.locks.pool_endpoints.lock(endpoint).await;
         let commit = if let Some(membership) = self.0.roster.get() {
             let (reply, rx) = oneshot::channel();
             membership
@@ -397,18 +415,26 @@ impl FleetLink {
                     reply,
                 })
                 .map_err(|_| Self::stopped())?;
-            Some(rx.await.map_err(|_| Self::stopped())??)
-        } else if let Some(fleet) = state.fleet.handle().cloned() {
-            // a temporary coordinator has a directory but no permanent roster
-            let (commit, saved) = oneshot::channel();
+            rx.await.map_err(|_| Self::stopped())??
+        } else {
+            // without a roster worker, the store owns the reservations across restarts
+            if self.grant_of(endpoint).is_some()
+                || pools::member_endpoints(&state.store)
+                    .await?
+                    .contains(&endpoint)
+            {
+                return Err(AppError::Permission {
+                    message: "endpoint already belongs to a peer or pool".into(),
+                });
+            }
+            let fleet = state.fleet.handle().cloned();
+            let (commit, saved) = oneshot::channel::<PoolRoute>();
             tokio::spawn(async move {
-                if let Ok(address) = saved.await {
-                    fleet.add_explicit(address).await;
+                if let Ok(route) = saved.await {
+                    route.register(fleet).await;
                 }
             });
-            Some(commit)
-        } else {
-            None
+            commit
         };
         let forwarder = self
             .bind_forwarder(endpoint, SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -416,10 +442,18 @@ impl FleetLink {
         Ok(PoolAdmission {
             link: self.clone(),
             endpoint,
+            guard,
             commit,
             machine,
             forwarder,
         })
+    }
+
+    pub(crate) fn allows_member(&self, joined: &JoinedMachine) -> bool {
+        self.grant_of(joined.endpoint)
+            == Some(Grant::PoolMember {
+                machine: joined.machine,
+            })
     }
 
     /// Restore access for an already stored member reserved at startup
@@ -430,6 +464,14 @@ impl FleetLink {
         let grant = Grant::PoolMember {
             machine: joined.machine,
         };
+        if self
+            .grant_of(joined.endpoint)
+            .is_some_and(|current| current != grant)
+        {
+            return Err(AppError::Permission {
+                message: "endpoint already belongs to a peer or pool".into(),
+            });
+        }
         self.grant(joined.endpoint, grant);
         self.forward_to(joined.endpoint, SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
@@ -680,7 +722,8 @@ mod tests {
         let same_roster = current.roster.clone();
         current.sync_dir = Arc::new(|_| Err(io::Error::other("dir sync still failing")));
         let retry_err = apply_roster_change(&link, &base, &settings, &mut current, |next, _| {
-            next.merge(link.id(), same_roster.clone())
+            next.merge(link.id(), same_roster.clone());
+            Ok(())
         })
         .await;
         assert!(retry_err.is_err());
@@ -688,7 +731,8 @@ mod tests {
 
         current.sync_dir = Arc::new(Roster::sync_parent_dir);
         let retry_ok = apply_roster_change(&link, &base, &settings, &mut current, |next, _| {
-            next.merge(link.id(), same_roster.clone())
+            next.merge(link.id(), same_roster.clone());
+            Ok(())
         })
         .await;
         assert!(retry_ok.is_ok());
