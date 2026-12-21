@@ -30,6 +30,7 @@ pub(super) struct Membership {
 struct MembershipState {
     roster: Roster,
     pool: BTreeSet<EndpointId>,
+    dir_sync_pending: bool,
 }
 
 enum MembershipCmd {
@@ -135,7 +136,16 @@ async fn apply_roster_change(
     current: &mut MembershipState,
     change: impl FnOnce(&mut Roster, &BTreeSet<EndpointId>) -> Result<(), AppError>,
 ) -> Result<Roster, AppError> {
-    apply_roster_change_with(link, state, settings, current, change, Roster::save).await
+    apply_roster_change_with(
+        link,
+        state,
+        settings,
+        current,
+        change,
+        Roster::save,
+        |path| Roster::sync_parent_dir(path).map_err(Into::into),
+    )
+    .await
 }
 
 async fn apply_roster_change_with(
@@ -145,6 +155,7 @@ async fn apply_roster_change_with(
     current: &mut MembershipState,
     change: impl FnOnce(&mut Roster, &BTreeSet<EndpointId>) -> Result<(), AppError>,
     save: impl FnOnce(&Roster, &Path) -> Result<SaveOutcome, AppError>,
+    sync_dir: impl FnOnce(&Path) -> Result<(), AppError>,
 ) -> Result<Roster, AppError> {
     let mut next = current.roster.clone();
     change(&mut next, &current.pool)?;
@@ -158,8 +169,13 @@ async fn apply_roster_change_with(
         link.dial_fleet(state, &next);
         current.roster = next.clone();
         if let Some(err) = sync_err {
+            current.dir_sync_pending = true;
             return Err(err);
         }
+        current.dir_sync_pending = false;
+    } else if current.dir_sync_pending {
+        sync_dir(&state.home.fleet_roster_path())?;
+        current.dir_sync_pending = false;
     }
     Ok(next)
 }
@@ -202,6 +218,7 @@ impl FleetLink {
             MembershipState {
                 roster: roster.clone(),
                 pool,
+                dir_sync_pending: false,
             },
             rx,
         ));
@@ -486,6 +503,7 @@ mod tests {
         let mut current = MembershipState {
             roster: Roster::default(),
             pool: BTreeSet::new(),
+            dir_sync_pending: false,
         };
 
         // seed peer_a cleanly so it holds a live Grant::Peer
@@ -509,11 +527,13 @@ mod tests {
             &mut current,
             |next, _| next.edit(link.id(), actor, peer_a, RosterState::Removed),
             |_, _| Err(io::Error::other("rename failed").into()),
+            |_| Ok(()),
         )
         .await;
         assert!(pre_err.is_err());
         assert_eq!(link.grant_of(peer_a), Some(Grant::Peer));
         assert!(!current.roster.removed(peer_a));
+        assert!(!current.dir_sync_pending);
         assert!(
             !Roster::load(&base.home.fleet_roster_path())
                 .unwrap()
@@ -531,16 +551,46 @@ mod tests {
             |roster, path| {
                 roster.save_with_dir_sync(path, |_| Err(io::Error::other("dir sync failed")))
             },
+            |_| Ok(()),
         )
         .await;
         assert!(post_err.is_err());
         assert_eq!(link.grant_of(peer_a), None);
         assert!(current.roster.removed(peer_a));
+        assert!(current.dir_sync_pending);
         assert!(
             Roster::load(&base.home.fleet_roster_path())
                 .unwrap()
                 .removed(peer_a)
         );
+
+        // retrying the same roster must not report success until the pending dir sync succeeds
+        let same_roster = current.roster.clone();
+        let retry_err = apply_roster_change_with(
+            &link,
+            &base,
+            &settings,
+            &mut current,
+            |next, _| next.merge(link.id(), same_roster.clone()),
+            Roster::save,
+            |_| Err(io::Error::other("dir sync still failing").into()),
+        )
+        .await;
+        assert!(retry_err.is_err());
+        assert!(current.dir_sync_pending);
+
+        let retry_ok = apply_roster_change_with(
+            &link,
+            &base,
+            &settings,
+            &mut current,
+            |next, _| next.merge(link.id(), same_roster.clone()),
+            Roster::save,
+            |path| Roster::sync_parent_dir(path).map_err(Into::into),
+        )
+        .await;
+        assert!(retry_ok.is_ok());
+        assert!(!current.dir_sync_pending);
 
         // a later edit must not resurrect peer_a from stale memory
         apply_roster_change(&link, &base, &settings, &mut current, |next, _| {

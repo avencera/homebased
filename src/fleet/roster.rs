@@ -66,7 +66,15 @@ impl Roster {
     }
 
     pub(crate) fn save(&self, path: &Path) -> Result<SaveOutcome, AppError> {
-        self.save_with_dir_sync(path, |parent| fs::File::open(parent)?.sync_all())
+        self.save_with_dir_sync(path, Self::sync_parent_dir)
+    }
+
+    pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        fs::File::open(parent)?.sync_all()
     }
 
     pub(crate) fn save_with_dir_sync(
@@ -85,11 +93,7 @@ impl Roster {
             return Err(err.into());
         }
         // flush the parent directory so an acknowledged removal survives power loss
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        match sync_dir(parent) {
+        match sync_dir(path) {
             Ok(()) => Ok(SaveOutcome::Synced),
             Err(err) => Ok(SaveOutcome::ReplacedWithoutDirSync(err.into())),
         }
