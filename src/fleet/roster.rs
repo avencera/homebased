@@ -57,8 +57,20 @@ impl Roster {
     pub(crate) fn save(&self, path: &Path) -> Result<(), AppError> {
         let bytes = serde_json::to_vec(self)?;
         let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::now_v7()));
-        write_synced(&tmp, &bytes)?;
-        fs::rename(tmp, path)?;
+        if let Err(err) = write_synced(&tmp, &bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        // flush the parent directory so an acknowledged removal survives power loss
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        fs::File::open(parent)?.sync_all()?;
         Ok(())
     }
 
@@ -143,7 +155,16 @@ impl Roster {
         Ok(())
     }
 
-    pub(crate) fn merge(&mut self, local: EndpointId, remote: Self) {
+    pub(crate) fn merge(&mut self, local: EndpointId, remote: Self) -> Result<(), AppError> {
+        if remote
+            .0
+            .values()
+            .any(|entry| entry.version.lamport == u64::MAX)
+        {
+            return Err(AppError::Usage {
+                message: "remote fleet roster clock exhausted".into(),
+            });
+        }
         for (id, incoming) in remote.0 {
             if id == local && incoming.state == RosterState::Removed {
                 continue;
@@ -156,6 +177,7 @@ impl Roster {
                 self.0.insert(id, incoming);
             }
         }
+        Ok(())
     }
 
     // equal stamps identify the same write; wall clocks play no part
@@ -190,8 +212,8 @@ mod tests {
         b.edit(local, high, peer, RosterState::Removed).unwrap();
         b.0.get_mut(&peer).unwrap().updated_at = DateTime::UNIX_EPOCH;
         let before = a.clone();
-        a.merge(local, b.clone());
-        b.merge(local, before);
+        a.merge(local, b.clone()).unwrap();
+        b.merge(local, before).unwrap();
         assert_eq!(a, b);
         assert!(a.removed(peer));
         assert_eq!(a.digest(), b.digest());
@@ -218,14 +240,14 @@ mod tests {
         removed.save(&path).unwrap();
         let mut woke = Roster::load(&path).unwrap();
         woke.seed(actor, &peer);
-        woke.merge(local, old);
+        woke.merge(local, old).unwrap();
         assert_eq!(woke, removed);
         assert!(woke.removed(peer.id));
         let other = SecretKey::generate().public();
         removed
             .edit(local, actor, other, RosterState::Removed)
             .unwrap();
-        woke.merge(local, removed.clone());
+        woke.merge(local, removed.clone()).unwrap();
         woke.edit(
             local,
             MachineId::new(),
@@ -234,7 +256,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(woke.0[&peer.id].version.lamport, 3);
-        removed.merge(local, woke);
+        removed.merge(local, woke).unwrap();
         assert_eq!(removed.peers(local).next(), Some((peer.id, &None)));
     }
 
@@ -253,12 +275,48 @@ mod tests {
         remote
             .edit(other, actor, local, RosterState::Active { relay_url: None })
             .unwrap();
-        roster.merge(local, remote.clone());
+        roster.merge(local, remote.clone()).unwrap();
         assert_eq!(roster.peers(local).count(), 0);
         remote
             .edit(other, actor, local, RosterState::Removed)
             .unwrap();
-        roster.merge(local, remote);
+        roster.merge(local, remote).unwrap();
         assert!(!roster.removed(local));
+    }
+
+    #[test]
+    fn merge_rejects_exhausted_remote_clock_without_mutating_local_roster() {
+        let local = SecretKey::generate().public();
+        let existing = SecretKey::generate().public();
+        let poisoned = SecretKey::generate().public();
+        let actor = MachineId::new();
+        let mut roster = Roster::default();
+        roster
+            .edit(
+                local,
+                actor,
+                existing,
+                RosterState::Active { relay_url: None },
+            )
+            .unwrap();
+        let before = roster.clone();
+        let mut remote = Roster::default();
+        remote.0.insert(
+            poisoned,
+            RosterEntry {
+                state: RosterState::Active { relay_url: None },
+                version: RosterStamp {
+                    lamport: u64::MAX,
+                    actor,
+                },
+                updated_at: Utc::now(),
+            },
+        );
+        assert!(roster.merge(local, remote).is_err());
+        assert_eq!(roster, before);
+        roster
+            .edit(local, actor, existing, RosterState::Removed)
+            .unwrap();
+        assert!(roster.removed(existing));
     }
 }

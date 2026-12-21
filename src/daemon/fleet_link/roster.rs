@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
 use iroh::{EndpointAddr, EndpointId};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, warn};
 
 use super::{Allowed, FLEET_REDIAL, FleetLink, Grant};
@@ -22,13 +22,131 @@ pub(crate) const SYNC_PATH: &str = "/v1/fleet/roster/sync";
 
 pub(super) struct Membership {
     settings: FleetSettings,
-    // pool admission and roster changes must agree on who owns an endpoint
-    current: Mutex<MembershipState>,
+    // one task owns roster and pool membership so the daemon holds no lock
+    commands: mpsc::UnboundedSender<MembershipCmd>,
 }
 
 struct MembershipState {
     roster: Roster,
     pool: BTreeSet<EndpointId>,
+}
+
+enum MembershipCmd {
+    Snapshot {
+        reply: oneshot::Sender<Roster>,
+    },
+    GrantPool {
+        link: FleetLink,
+        endpoint: EndpointId,
+        machine: MachineId,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    Edit {
+        link: FleetLink,
+        state: AppState,
+        endpoint: EndpointId,
+        entry: RosterState,
+        reply: oneshot::Sender<Result<Roster, AppError>>,
+    },
+    Merge {
+        link: FleetLink,
+        state: AppState,
+        from: EndpointId,
+        remote: Roster,
+        reply: oneshot::Sender<Result<Roster, AppError>>,
+    },
+}
+
+async fn run_membership(
+    settings: FleetSettings,
+    mut current: MembershipState,
+    mut rx: mpsc::UnboundedReceiver<MembershipCmd>,
+) {
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            MembershipCmd::Snapshot { reply } => {
+                let _ = reply.send(current.roster.clone());
+            }
+            MembershipCmd::GrantPool {
+                link,
+                endpoint,
+                machine,
+                reply,
+            } => {
+                let result = if link.grant_of(endpoint) == Some(Grant::Peer) {
+                    Err(AppError::Permission {
+                        message: "a permanent peer cannot join a pool".into(),
+                    })
+                } else {
+                    current.pool.insert(endpoint);
+                    link.grant(endpoint, Grant::PoolMember { machine });
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            MembershipCmd::Edit {
+                link,
+                state,
+                endpoint,
+                entry,
+                reply,
+            } => {
+                let result =
+                    apply_roster_change(&link, &state, &settings, &mut current, |next, pool| {
+                        if pool.contains(&endpoint) {
+                            return Err(AppError::Usage {
+                                message: "pool membership is managed by the pool".into(),
+                            });
+                        }
+                        next.edit(link.id(), state.machine.identity.machine, endpoint, entry)
+                    })
+                    .await;
+                let _ = reply.send(result);
+            }
+            MembershipCmd::Merge {
+                link,
+                state,
+                from,
+                remote,
+                reply,
+            } => {
+                let result =
+                    apply_roster_change(&link, &state, &settings, &mut current, |next, pool| {
+                        if link.grant_of(from) != Some(Grant::Peer) {
+                            return Err(AppError::Permission {
+                                message: "roster sync requires a permanent peer".into(),
+                            });
+                        }
+                        next.merge(link.id(), remote)?;
+                        next.exclude_pool_members(link.id(), state.machine.identity.machine, pool)
+                    })
+                    .await;
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+async fn apply_roster_change(
+    link: &FleetLink,
+    state: &AppState,
+    settings: &FleetSettings,
+    current: &mut MembershipState,
+    change: impl FnOnce(&mut Roster, &BTreeSet<EndpointId>) -> Result<(), AppError>,
+) -> Result<Roster, AppError> {
+    let mut next = current.roster.clone();
+    change(&mut next, &current.pool)?;
+    if next != current.roster {
+        let forwarders = link
+            .reconcile_roster(&state.home, settings, &next, &current.pool)
+            .await?;
+        if let Some(fleet) = state.fleet.handle() {
+            fleet.reconcile_links(settings, &forwarders, &next).await;
+        }
+        link.dial_fleet(state, &next);
+        current.roster = next.clone();
+    }
+    Ok(next)
 }
 
 impl FleetLink {
@@ -50,12 +168,10 @@ impl FleetLink {
         let forwarders = self
             .reconcile_roster(home, settings, &roster, &pool)
             .await?;
+        let (commands, rx) = mpsc::unbounded_channel();
         let membership = Membership {
             settings: settings.clone(),
-            current: Mutex::new(MembershipState {
-                roster: roster.clone(),
-                pool,
-            }),
+            commands,
         };
         self.0
             .roster
@@ -63,6 +179,14 @@ impl FleetLink {
             .map_err(|_| AppError::Internal {
                 message: "fleet roster already started".into(),
             })?;
+        tokio::spawn(run_membership(
+            settings.clone(),
+            MembershipState {
+                roster: roster.clone(),
+                pool,
+            },
+            rx,
+        ));
         Ok((roster, forwarders))
     }
 
@@ -142,50 +266,41 @@ impl FleetLink {
         })
     }
 
+    fn stopped() -> AppError {
+        AppError::Internal {
+            message: "fleet roster worker stopped".into(),
+        }
+    }
+
     pub(crate) async fn grant_pool_member(
         &self,
         endpoint: EndpointId,
         machine: MachineId,
     ) -> Result<(), AppError> {
         if let Some(membership) = self.0.roster.get() {
-            let mut current = membership.current.lock().await;
-            if self.grant_of(endpoint) == Some(Grant::Peer) {
-                return Err(AppError::Permission {
-                    message: "a permanent peer cannot join a pool".into(),
-                });
-            }
-            current.pool.insert(endpoint);
+            let (reply, rx) = oneshot::channel();
+            membership
+                .commands
+                .send(MembershipCmd::GrantPool {
+                    link: self.clone(),
+                    endpoint,
+                    machine,
+                    reply,
+                })
+                .map_err(|_| Self::stopped())?;
+            return rx.await.map_err(|_| Self::stopped())?;
         }
         self.grant(endpoint, Grant::PoolMember { machine });
         Ok(())
     }
 
     pub(crate) async fn roster(&self) -> Result<Roster, AppError> {
-        Ok(self.membership()?.current.lock().await.roster.clone())
-    }
-
-    async fn update_roster(
-        &self,
-        state: &AppState,
-        change: impl FnOnce(&mut Roster, &BTreeSet<EndpointId>) -> Result<(), AppError>,
-    ) -> Result<Roster, AppError> {
-        let membership = self.membership()?;
-        let mut current = membership.current.lock().await;
-        let mut next = current.roster.clone();
-        change(&mut next, &current.pool)?;
-        if next != current.roster {
-            let forwarders = self
-                .reconcile_roster(&state.home, &membership.settings, &next, &current.pool)
-                .await?;
-            if let Some(fleet) = state.fleet.handle() {
-                fleet
-                    .reconcile_links(&membership.settings, &forwarders, &next)
-                    .await;
-            }
-            self.dial_fleet(state, &next);
-            current.roster = next.clone();
-        }
-        Ok(next)
+        let (reply, rx) = oneshot::channel();
+        self.membership()?
+            .commands
+            .send(MembershipCmd::Snapshot { reply })
+            .map_err(|_| Self::stopped())?;
+        rx.await.map_err(|_| Self::stopped())
     }
 
     pub(crate) async fn edit_roster(
@@ -194,15 +309,18 @@ impl FleetLink {
         endpoint: EndpointId,
         entry: RosterState,
     ) -> Result<(), AppError> {
-        self.update_roster(state, |next, pool| {
-            if pool.contains(&endpoint) {
-                return Err(AppError::Usage {
-                    message: "pool membership is managed by the pool".into(),
-                });
-            }
-            next.edit(self.id(), state.machine.identity.machine, endpoint, entry)
-        })
-        .await?;
+        let (reply, rx) = oneshot::channel();
+        self.membership()?
+            .commands
+            .send(MembershipCmd::Edit {
+                link: self.clone(),
+                state: state.clone(),
+                endpoint,
+                entry,
+                reply,
+            })
+            .map_err(|_| Self::stopped())?;
+        rx.await.map_err(|_| Self::stopped())??;
         let connected: Vec<_> = self
             .0
             .allowed
@@ -224,16 +342,18 @@ impl FleetLink {
         from: EndpointId,
         remote: Roster,
     ) -> Result<Roster, AppError> {
-        self.update_roster(state, |next, pool| {
-            if self.grant_of(from) != Some(Grant::Peer) {
-                return Err(AppError::Permission {
-                    message: "roster sync requires a permanent peer".into(),
-                });
-            }
-            next.merge(self.id(), remote);
-            next.exclude_pool_members(self.id(), state.machine.identity.machine, pool)
-        })
-        .await
+        let (reply, rx) = oneshot::channel();
+        self.membership()?
+            .commands
+            .send(MembershipCmd::Merge {
+                link: self.clone(),
+                state: state.clone(),
+                from,
+                remote,
+                reply,
+            })
+            .map_err(|_| Self::stopped())?;
+        rx.await.map_err(|_| Self::stopped())?
     }
 
     pub(super) fn probe_peer(&self, state: &AppState, endpoint: EndpointId) {

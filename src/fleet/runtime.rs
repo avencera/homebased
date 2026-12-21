@@ -228,13 +228,10 @@ fn configured_addresses(
     let mut declared = BTreeSet::new();
     for machine in &settings.machines {
         if let Some(link) = machine.iroh() {
-            if roster.removed(link.id) {
-                continue;
-            }
             declared.insert(link.id);
-        }
-        if let (None, Some(link)) = (machine.http_address(), machine.iroh()) {
-            link_only.insert(link.id);
+            if machine.http_address().is_none() && !roster.removed(link.id) {
+                link_only.insert(link.id);
+            }
         }
         for (position, transport) in machine.transports().iter().enumerate() {
             let address = match transport {
@@ -244,6 +241,9 @@ fn configured_addresses(
                     link: None,
                 },
                 MachineTransport::Iroh(link) => {
+                    if roster.removed(link.id) {
+                        continue;
+                    }
                     let Some(forwarder) = link_forwarders.get(&link.id) else {
                         continue;
                     };
@@ -258,7 +258,7 @@ fn configured_addresses(
         }
     }
     for (&id, address) in link_forwarders {
-        if !declared.contains(&id) {
+        if !roster.removed(id) && !declared.contains(&id) {
             link_only.insert(id);
             configured.push(ConfiguredAddress {
                 address: address.clone(),
@@ -976,5 +976,54 @@ mod tests {
                 .observe(clean, clean, &local.identity),
             LocalRecoveryVerdict::Inconclusive
         );
+    }
+
+    #[test]
+    fn tombstoned_iroh_keeps_configured_http_and_excludes_forwarder() {
+        use super::configured_addresses;
+        use crate::config::Config;
+        use crate::fleet::roster::{Roster, RosterState};
+        use iroh::SecretKey;
+        use std::collections::BTreeMap;
+
+        let local = SecretKey::generate().public();
+        let dual_peer = SecretKey::generate().public();
+        let stray_peer = SecretKey::generate().public();
+        let config = Config::parse(&format!(
+            r#"
+            [fleet]
+            enabled = true
+
+            [fleet.iroh]
+            relays = "n0"
+
+            [[fleet.machines]]
+            address = "http://10.0.0.20:7677"
+            iroh = "{dual_peer}"
+            "#
+        ))
+        .unwrap();
+        let settings = config.fleet_settings().unwrap();
+        let mut roster = Roster::default();
+        let actor = MachineId::new();
+        roster
+            .edit(local, actor, dual_peer, RosterState::Removed)
+            .unwrap();
+        roster
+            .edit(local, actor, stray_peer, RosterState::Removed)
+            .unwrap();
+        let forwarders = BTreeMap::from([
+            (dual_peer, "http://127.0.0.1:41001".parse().unwrap()),
+            (stray_peer, "http://127.0.0.1:41002".parse().unwrap()),
+        ]);
+
+        let (configured, link_only) = configured_addresses(settings, &forwarders, &roster);
+        assert!(link_only.is_empty());
+        assert_eq!(configured.len(), 1);
+        assert_eq!(
+            configured[0].address,
+            "http://10.0.0.20:7677".parse().unwrap()
+        );
+        assert_eq!(configured[0].link, None);
     }
 }

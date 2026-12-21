@@ -391,7 +391,7 @@ async fn winning_seed_without_a_relay_preserves_the_local_dial_address_after_res
         },
     );
     let node = Node::new(&base, "relayed", &MemoryLookup::new()).await;
-    local.merge(node.id(), remote.clone());
+    local.merge(node.id(), remote.clone()).unwrap();
     assert_eq!(local, remote);
     local.save(&node.state.home.fleet_roster_path()).unwrap();
     let (restored, _) = node
