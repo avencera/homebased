@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn a_compaction_resumes_the_queue_too() {
+    fn a_compaction_leaves_the_queue_held() {
         let server = FakeT3Server::start(
             Some(2),
             vec![ticket(), dispatched(), ticket(), dispatched()],
@@ -359,6 +359,8 @@ mod tests {
         hold_event(&state(&fixture), 1);
 
         assert_eq!(compact_thread(&fixture.env, session(), "idle"), woken());
-        assert_eq!(commands(&server)[1]["type"], "queue.resume");
+        let sent = commands(&server);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["text"], "/compact");
     }
 }

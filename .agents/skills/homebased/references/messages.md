@@ -62,7 +62,7 @@ Messages to a thread running a turn **queue** by default (start a new turn after
 
 - Idle threads start a turn immediately either way.
 - `--worker` always steers; standalone Codex (`codex queue`) always queues.
-- T3 holds a thread's queue after a run fails or is stopped. The next homebased message or event to that thread resumes it, unless a held message was typed by a person or the active run is being stopped; then the person must send a message or press Send now.
+- T3 holds a thread's queue after a run fails or is stopped. The next homebased message or event to that thread resumes it, except while the active run is still being stopped (a later one resumes it) or when a person typed a held message (they must send a message or press Send now).
 
 ## Source, conversation, and delivery
 

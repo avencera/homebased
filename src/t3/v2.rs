@@ -992,7 +992,6 @@ pub(super) async fn start_turn(
 /// [`TurnStart::AfterActive`] it waits behind that run
 pub(super) async fn compact(
     client: &ClientHandle,
-    state: &Path,
     thread_id: &str,
     key: &str,
     start: TurnStart,
@@ -1000,9 +999,8 @@ pub(super) async fn compact(
     let command_id = deterministic_id("homebased-t3-compact-command", thread_id, key);
     let message_id = deterministic_id("homebased-t3-compact-message", thread_id, key);
     let payload = dispatch_payload(thread_id, &command_id, &message_id, COMPACT_COMMAND, start);
-    dispatch(client, &payload, None).await?;
-    held::release(client, state, thread_id).await;
-    Ok(())
+    // no `held::release`: compacting an idle thread must not restart work someone stopped
+    dispatch(client, &payload, None).await
 }
 
 /// Settle `thread_id` unless a run after `run` has started
