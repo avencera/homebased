@@ -42,6 +42,7 @@
 
 mod client;
 mod git;
+mod held;
 mod hold;
 mod launch;
 mod rpc;
@@ -388,6 +389,7 @@ pub(crate) fn wake_thread_checked(
         async move {
             v2::start_turn(
                 &client,
+                &state,
                 archived,
                 &thread,
                 &text,
@@ -740,8 +742,8 @@ pub(crate) fn has_recorded_session(env: &T3Env, thread: ProviderThread) -> Resul
 /// lapses. T3 compacts a Codex thread through Codex's own `thread/compact/start`
 pub(crate) fn compact_thread(env: &T3Env, thread: ProviderThread, key: &str) -> WakeOutcome {
     let key = key.to_owned();
-    with_owner(env, thread, move |client, _, t3_thread| async move {
-        v2::compact(&client, &t3_thread, &key, TurnStart::Auto).await
+    with_owner(env, thread, move |client, state, t3_thread| async move {
+        v2::compact(&client, &state, &t3_thread, &key, TurnStart::Auto).await
     })
     .unwrap_or_else(|failure| WakeOutcome::Unavailable(failure.to_string()))
 }
@@ -794,8 +796,8 @@ pub(crate) fn request_compaction(
     let key = behind_run
         .as_ref()
         .map_or_else(|| idle_key.to_string(), |run| format!("after run {run}"));
-    let outcome = with_t3_thread(env, t3_thread, move |client, _, t3_thread| async move {
-        v2::compact(&client, &t3_thread, &key, TurnStart::AfterActive).await
+    let outcome = with_t3_thread(env, t3_thread, move |client, state, t3_thread| async move {
+        v2::compact(&client, &state, &t3_thread, &key, TurnStart::AfterActive).await
     })
     .unwrap_or_else(|failure| WakeOutcome::Unavailable(failure.to_string()));
 

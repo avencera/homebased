@@ -68,6 +68,10 @@
 //!   run is active, which T3 refuses (`Orchestrator.ts`), while one with
 //!   `queue_after_active` and no intent waits behind that run and starts as a
 //!   compaction turn once it ends; checked against T3 Code `v0.1.9`
+//! - The client WebSocket replaces a dispatch's `createdBy` with `user` but
+//!   keeps its `creationSource`, so T3 takes homebased's messages for a
+//!   person's and holds them after a failed or stopped run. See [`held`];
+//!   checked against T3 Code `0.1.17`
 
 use std::path::Path;
 use std::time::Duration;
@@ -78,6 +82,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::client::ClientHandle;
+use super::held;
 use super::rpc::Exit;
 use super::state::with_db;
 use super::{
@@ -947,9 +952,11 @@ fn message_from_row(
 /// Send `text` to `thread_id` as a message that T3 starts, steers, or queues
 ///
 /// An archived thread is unarchived first. V2 would run the turn while the
-/// thread stays archived, where nobody sees it
+/// thread stays archived, where nobody sees it. Once T3 has the message, a queue
+/// that holds only unattended messages is resumed; see [`held`]
 pub(super) async fn start_turn(
     client: &ClientHandle,
+    state: &Path,
     archived: bool,
     thread_id: &str,
     text: &str,
@@ -970,9 +977,11 @@ pub(super) async fn start_turn(
     }
 
     let command_id = deterministic_id("homebased-t3-command", thread_id, text);
-    let message_id = deterministic_id("homebased-t3-message", thread_id, text);
+    let message_id = held::message_id(thread_id, text);
     let payload = dispatch_payload(thread_id, &command_id, &message_id, text, start);
-    dispatch(client, &payload, before_send).await
+    dispatch(client, &payload, before_send).await?;
+    held::release(client, state, thread_id).await;
+    Ok(())
 }
 
 /// Send a `/compact` turn, keyed by `key`
@@ -983,6 +992,7 @@ pub(super) async fn start_turn(
 /// [`TurnStart::AfterActive`] it waits behind that run
 pub(super) async fn compact(
     client: &ClientHandle,
+    state: &Path,
     thread_id: &str,
     key: &str,
     start: TurnStart,
@@ -990,7 +1000,9 @@ pub(super) async fn compact(
     let command_id = deterministic_id("homebased-t3-compact-command", thread_id, key);
     let message_id = deterministic_id("homebased-t3-compact-message", thread_id, key);
     let payload = dispatch_payload(thread_id, &command_id, &message_id, COMPACT_COMMAND, start);
-    dispatch(client, &payload, None).await
+    dispatch(client, &payload, None).await?;
+    held::release(client, state, thread_id).await;
+    Ok(())
 }
 
 /// Settle `thread_id` unless a run after `run` has started
