@@ -83,7 +83,7 @@ impl MeanTotal {
 
     fn mean(&self) -> Option<f64> {
         let ms = self.coverage.total_ms();
-        (ms > 0).then(|| self.weighted / ms as f64)
+        (ms > 0).then_some(self.weighted / ms as f64)
     }
 }
 
