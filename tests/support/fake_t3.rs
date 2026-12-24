@@ -412,6 +412,7 @@ pub const STATE_TABLES: &str = "
         provider TEXT NOT NULL DEFAULT 'codex',
         status TEXT NOT NULL,
         requested_at TEXT NOT NULL DEFAULT '2026-10-02T20:00:00Z',
+        completed_at TEXT,
         payload_json TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runtime_requests (
@@ -426,7 +427,9 @@ pub const STATE_TABLES: &str = "
     CREATE TABLE IF NOT EXISTS orchestration_v2_projection_turn_items (
         item_id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL,
+        run_id TEXT,
         type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'completed',
         payload_json TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS orchestration_v2_projection_messages (

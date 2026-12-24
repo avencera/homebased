@@ -1041,7 +1041,7 @@ mod tests {
         SUBAGENTS_SQL, Session, T3State, T3View, THREAD_MARKS_SQL, THREAD_PROVIDERS_SQL,
         THREAD_SQL, THREAD_SUBAGENTS_SQL, load, view,
     };
-    use crate::t3::held::{HELD_SQL, STOPPING_SQL};
+    use crate::t3::held::{HELD_SQL, HELD_THREADS_SQL, LATEST_RUN_SQL, STOPPING_SQL};
     use crate::t3::hold::LEFTOVER_SQL;
     use crate::t3::snapshot::{T3Snapshot, Tables};
     use crate::t3::test_support::V2State;
@@ -1524,6 +1524,14 @@ mod tests {
             (
                 HELD_SQL,
                 "SEARCH r USING INDEX orchestration_v2_projection_runs_thread_status_idx (thread_id=? AND status=?)",
+            ),
+            (
+                HELD_THREADS_SQL,
+                "SEARCH r USING INDEX orchestration_v2_projection_runs_recovery_idx (status=?)",
+            ),
+            (
+                LATEST_RUN_SQL,
+                "SEARCH r USING INDEX orchestration_v2_projection_runs_last_executed_idx (thread_id=?)",
             ),
             (
                 STOPPING_SQL,

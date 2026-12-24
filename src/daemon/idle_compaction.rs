@@ -8,9 +8,10 @@
 //! tasks, and an interactive thread waiting on the user alike. A terminal
 //! session has no T3 thread to send `/compact` to, so it compacts itself
 //!
-//! The same loop then finishes child-thread reports and their settles, checks
-//! every `homebased thread watch`, and stops the services whose owner's T3
-//! thread is done
+//! The same loop first resumes held T3 queues whose thread has moved on; see
+//! [`resume_finished_queues`]. It then finishes child-thread reports and their
+//! settles, checks every `homebased thread watch`, and stops the services whose
+//! owner's T3 thread is done
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,7 +30,9 @@ use super::thread_api::local_sources;
 use super::thread_api::watch_scan::{self, WatchMemory};
 use crate::callback::stale_context::ContextUse;
 use crate::domain::ThreadId;
-use crate::t3::{Freshness, WakeOutcome, compact_thread};
+use crate::t3::{
+    Freshness, ResumeMemory, T3Env, WakeOutcome, compact_thread, resume_finished_queues,
+};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -62,11 +65,14 @@ pub(super) async fn run(state: AppState) {
     let mut watches = WatchMemory::new(quiet);
     let mut owners = OwnerMemory::default();
     let mut children = ChildScanMemory::default();
+    let mut resumed = ResumeMemory::default();
     let log = state.home.compaction_log_path();
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
+        // first, so a thread with work to resume is not compacted as idle
+        resumed = resume_queues(resumed).await;
         // before the idle compactions, so no compaction adds a run ahead of a
         // child's settle, and before the watches, so a child it settles ends
         // its watch this scan
@@ -98,6 +104,21 @@ pub(super) async fn run(state: AppState) {
         watch_scan::scan(&state, &mut watches, Utc::now()).await;
         service_api::scan(&state, &mut owners).await;
     }
+}
+
+/// Resume held T3 queues off the async runtime, handing `memory` back
+async fn resume_queues(mut memory: ResumeMemory) -> ResumeMemory {
+    let scanned = tokio::task::spawn_blocking(move || {
+        if let Err(error) = resume_finished_queues(&T3Env::from_env(), &mut memory) {
+            warn!("held T3 queue scan: {error}");
+        }
+        memory
+    })
+    .await;
+    scanned.unwrap_or_else(|error| {
+        warn!("held T3 queue scan join: {error}");
+        ResumeMemory::default()
+    })
 }
 
 /// Start one compaction per idle period of each thread `index` finds due,

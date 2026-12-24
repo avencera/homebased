@@ -12,17 +12,52 @@
 //! `queue.resume` (`commandId`, `threadId`) ends every hold in a thread, a
 //! person's included, so it is sent only when no held message is a person's.
 //! Checked against T3 Code `0.1.17`
+//!
+//! A send resumes the queue at once with [`release`]. The daemon's scan covers
+//! a queue that no later send comes for: [`release_finished`] applies T3's own
+//! rule, so a queue resumes once the thread's latest run completes
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::Row;
+use rusqlite::{OptionalExtension, Row};
 use serde_json::json;
 use uuid::Uuid;
 
 use super::client::ClientHandle;
 use super::state::with_db;
 use super::v2::dispatch;
-use super::{COMPACT_COMMAND, deterministic_id};
+use super::{ApiFailure, COMPACT_COMMAND, deterministic_id};
+
+// the status list repeats the condition of T3's partial run recovery index, so
+// SQLite reads only the few queued runs, not every run. `CROSS JOIN` keeps it
+// from starting at the thread table, which has far more rows
+pub(super) const HELD_THREADS_SQL: &str = "
+    SELECT DISTINCT r.thread_id
+    FROM orchestration_v2_projection_runs r
+    CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+    WHERE r.status = 'queued'
+      AND r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+      AND json_extract(r.payload_json, '$.queueHeld') IS 1
+      AND t.archived_at IS NULL AND t.deleted_at IS NULL";
+
+// the latest run by T3's `latestExecutedRun`, in the order of its partial index
+// of executed runs, and whether it completed without a stop. A compaction is
+// skipped: it says nothing about the failure or stop before it
+pub(super) const LATEST_RUN_SQL: &str = "
+    SELECT r.run_id,
+           r.status = 'completed' AND NOT EXISTS (
+               SELECT 1 FROM orchestration_v2_projection_turn_items i
+               WHERE i.thread_id = r.thread_id AND i.run_id = r.run_id
+                 AND i.type = 'run_interrupt_request' AND i.status <> 'cancelled')
+    FROM orchestration_v2_projection_runs r
+    LEFT JOIN orchestration_v2_projection_messages m
+      ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+    WHERE r.thread_id = ?1 AND r.status <> 'queued'
+      AND NOT (r.status = 'cancelled' AND json_extract(r.payload_json, '$.startedAt') IS NULL)
+      AND coalesce(lower(trim(json_extract(m.payload_json, '$.text'))), '') <> '/compact'
+    ORDER BY (r.completed_at IS NULL) DESC, r.completed_at DESC, r.ordinal DESC, r.run_id DESC
+    LIMIT 1";
 
 pub(super) const HELD_SQL: &str = "
     SELECT m.message_id,
@@ -132,13 +167,7 @@ pub(super) async fn release(client: &ClientHandle, state: &Path, thread: &str) {
             return;
         }
     }
-    // a fresh id each time: T3 replays a repeated command without ending a new hold
-    let payload = json!({
-        "type": "queue.resume",
-        "commandId": Uuid::now_v7().to_string(),
-        "threadId": thread,
-    });
-    match dispatch(client, &payload, None).await {
+    match resume(client, thread).await {
         Ok(()) => tracing::info!(
             thread,
             "Resumed a T3 queue that held only unattended messages"
@@ -147,6 +176,98 @@ pub(super) async fn release(client: &ClientHandle, state: &Path, thread: &str) {
             tracing::warn!(thread, detail = %failure.detail(), "held T3 queue was not resumed");
         }
     }
+}
+
+async fn resume(client: &ClientHandle, thread: &str) -> Result<(), ApiFailure> {
+    // a fresh id each time: T3 replays a repeated command without ending a new hold
+    let payload = json!({
+        "type": "queue.resume",
+        "commandId": Uuid::now_v7().to_string(),
+        "threadId": thread,
+    });
+    dispatch(client, &payload, None).await
+}
+
+/// Completed run each held thread's queue was last resumed after
+///
+/// T3 may hold a resumed queue again, or refuse to resume it, without a new
+/// run. One try for each completed run keeps the scan from repeating itself
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ResumeMemory(HashMap<String, String>);
+
+/// A held queue whose thread has moved on
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FinishedQueue {
+    thread: String,
+    run: String,
+}
+
+/// Held queues to resume: only unattended messages, in a thread whose latest
+/// run completed, and not tried since that run
+pub(super) fn finished(
+    state: &Path,
+    memory: &mut ResumeMemory,
+) -> Result<Vec<FinishedQueue>, String> {
+    let threads: Vec<String> = with_db(state, |db| {
+        db.prepare_cached(HELD_THREADS_SQL)
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<_, _>>()
+            })
+            .map_err(|error| format!("T3 held threads cannot be read: {error}"))
+    })?;
+    memory.0.retain(|thread, _| threads.contains(thread));
+
+    let mut queues = Vec::new();
+    for thread in threads {
+        let latest: Option<(String, bool)> = with_db(state, |db| {
+            db.prepare_cached(LATEST_RUN_SQL)
+                .and_then(|mut statement| {
+                    statement
+                        .query_row([&thread], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()
+                })
+                .map_err(|error| format!("latest T3 run cannot be read: {error}"))
+        })?;
+        let Some((run, true)) = latest else { continue };
+        if memory.0.get(&thread) == Some(&run) {
+            continue;
+        }
+        if HeldQueue::read(state, &thread)? == HeldQueue::Unattended {
+            queues.push(FinishedQueue { thread, run });
+        }
+    }
+    Ok(queues)
+}
+
+/// Resume each queue [`finished`] found, and return how many T3 resumed
+pub(super) async fn release_finished(
+    client: &ClientHandle,
+    queues: Vec<FinishedQueue>,
+    memory: &mut ResumeMemory,
+) -> usize {
+    let mut resumed = 0;
+    for FinishedQueue { thread, run } in queues {
+        match resume(client, &thread).await {
+            Ok(()) => {
+                tracing::info!(thread, "Resumed a held T3 queue after a completed run");
+                resumed += 1;
+            }
+            Err(failure) => {
+                tracing::warn!(thread, detail = %failure.detail(), "held T3 queue was not resumed");
+                // T3 may not have seen the command, so the next scan tries again
+                if matches!(
+                    failure,
+                    ApiFailure::Unavailable(_) | ApiFailure::Uncertain(_)
+                ) {
+                    continue;
+                }
+            }
+        }
+        memory.0.insert(thread, run);
+    }
+    resumed
 }
 
 #[cfg(test)]
@@ -158,7 +279,10 @@ mod tests {
         FakeResponse, FakeT3Server, Fixture, SESSION_ID, T3_THREAD_ID, V2State, dispatched,
         live_pid, ticket,
     };
-    use crate::t3::{ProviderThread, TurnStart, WakeOutcome, compact_thread, wake_thread_checked};
+    use crate::t3::{
+        ProviderThread, ResumeMemory, TurnStart, WakeOutcome, compact_thread,
+        resume_finished_queues, wake_thread_checked,
+    };
 
     const EVENT: &str = "HOMEBASED_EVENT {\"event\":\"TASK_SUCCEEDED\"}";
 
@@ -362,5 +486,138 @@ mod tests {
         let sent = commands(&server);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["text"], "/compact");
+    }
+
+    /// Add the executed run `id` of the thread, whose message is `text`
+    fn executed(state: &V2State, ordinal: i64, id: &str, status: &str, text: &str) {
+        let message = format!("message-{id}");
+        state.execute(
+            "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, payload_json)
+             VALUES (?1, ?2, ?3)",
+            [&message, T3_THREAD_ID, &json!({ "text": text }).to_string()],
+        );
+        let completed_at =
+            (status != "running").then(|| format!("2026-10-02T21:00:{ordinal:02}.000Z"));
+        let payload = json!({ "userMessageId": message, "startedAt": "2026-10-02T20:59:00.000Z" });
+        state.execute(
+            "INSERT INTO orchestration_v2_projection_runs
+             (run_id, thread_id, ordinal, status, completed_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                id,
+                T3_THREAD_ID,
+                ordinal,
+                status,
+                completed_at,
+                payload.to_string()
+            ],
+        );
+    }
+
+    /// Requests T3 got, of any kind, in one scan after `arrange` sets up the thread
+    fn scan_types(arrange: impl FnOnce(&V2State)) -> (usize, Vec<Value>, usize) {
+        let server = FakeT3Server::start(Some(2), vec![ticket(), dispatched()]);
+        let fixture = Fixture::empty(Some(&server), live_pid());
+        arrange(&state(&fixture));
+        let resumed = resume_finished_queues(&fixture.env, &mut ResumeMemory::default()).unwrap();
+        let types = commands(&server)
+            .iter()
+            .map(|command| command["type"].clone())
+            .collect();
+        (resumed, types, server.requests().len())
+    }
+
+    #[test]
+    fn a_scan_resumes_a_held_queue_once_the_latest_run_completed() {
+        // the held run is older than the completed one, which a send while idle started
+        let (resumed, types, _) = scan_types(|state| {
+            executed(state, 1, "failed", "failed", "work");
+            hold_event(state, 2);
+            executed(state, 3, "done", "completed", "more work");
+        });
+        assert_eq!((resumed, types), (1, vec![json!("queue.resume")]));
+    }
+
+    #[test]
+    fn a_scan_sends_nothing_while_the_queue_should_stay_held() {
+        for status in ["failed", "interrupted", "cancelled", "running"] {
+            let sent = scan_types(|state| {
+                executed(state, 1, "done", "completed", "work");
+                executed(state, 2, "last", status, "work");
+                hold_event(state, 3);
+            });
+            assert_eq!(sent, (0, vec![], 0), "{status}");
+        }
+
+        // a compaction after the failure does not show that the thread works again
+        let sent = scan_types(|state| {
+            executed(state, 1, "last", "failed", "work");
+            executed(state, 2, "compaction", "completed", "/compact");
+            hold_event(state, 3);
+        });
+        assert_eq!(sent, (0, vec![], 0), "compaction");
+
+        let sent = scan_types(|state| {
+            executed(state, 1, "stopped", "completed", "work");
+            state.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items
+                 VALUES ('stop', ?1, 'stopped', 'run_interrupt_request', 'completed')",
+                [T3_THREAD_ID],
+            );
+            hold_event(state, 2);
+        });
+        assert_eq!(sent, (0, vec![], 0), "stopped");
+
+        let sent = scan_types(|state| {
+            executed(state, 1, "done", "completed", "work");
+            hold_event(state, 2);
+            let person = json!({ "text": "wait", "createdBy": "user", "creationSource": "web" });
+            hold(state, 3, "typed-1", &person);
+        });
+        assert_eq!(sent, (0, vec![], 0), "a person's message");
+
+        let sent = scan_types(|state| {
+            executed(state, 1, "done", "completed", "work");
+            hold_event(state, 2);
+            state.execute(
+                "UPDATE orchestration_v2_projection_threads
+                 SET archived_at = '2026-10-02T22:00:00.000Z'",
+                [],
+            );
+        });
+        assert_eq!(sent, (0, vec![], 0), "archived");
+    }
+
+    #[test]
+    fn each_completed_run_resumes_a_queue_once() {
+        let lost = FakeResponse::WebSocket(Vec::new());
+        let server = FakeT3Server::start(
+            Some(2),
+            vec![
+                ticket(),
+                lost,
+                ticket(),
+                dispatched(),
+                ticket(),
+                dispatched(),
+            ],
+        );
+        let fixture = Fixture::empty(Some(&server), live_pid());
+        let state = state(&fixture);
+        executed(&state, 1, "first", "completed", "work");
+        hold_event(&state, 2);
+        let mut memory = ResumeMemory::default();
+        let mut scan = || resume_finished_queues(&fixture.env, &mut memory).unwrap();
+
+        // T3 may not have seen a command it did not answer
+        assert_eq!(scan(), 0);
+        assert_eq!(scan(), 1);
+        // the queue is still held, as if its next run had failed before it started
+        assert_eq!(scan(), 0);
+        assert_eq!(commands(&server).len(), 2);
+
+        executed(&state, 3, "second", "completed", "work");
+        assert_eq!(scan(), 1);
+        assert_eq!(commands(&server).len(), 3);
     }
 }

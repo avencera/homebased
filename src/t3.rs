@@ -54,6 +54,7 @@ pub(crate) use client::{
     ServerDescriptor, SessionMode, T3Client, install_daemon_client, open_scoped_client,
     run_on_client_runtime, with_client_blocking,
 };
+pub(crate) use held::ResumeMemory;
 pub(crate) use rpc::Exit;
 pub(crate) use snapshot::T3Snapshot;
 pub(crate) use state::{Freshness, T3State};
@@ -844,6 +845,37 @@ pub(crate) fn end_leftover_holds(env: &T3Env) -> Result<usize, String> {
         }
         Ok(holds.len())
     })?
+}
+
+/// Resume held T3 queues that hold only unattended messages and whose thread's
+/// latest run completed, and return how many T3 resumed
+///
+/// With nothing to resume this is one indexed read and no request. See [`held`]
+pub(crate) fn resume_finished_queues(
+    env: &T3Env,
+    memory: &mut ResumeMemory,
+) -> Result<usize, String> {
+    let state = state_path(&env.userdata());
+    if !state.is_file() {
+        return Ok(0);
+    }
+    let queues = held::finished(&state, memory)?;
+    if queues.is_empty() {
+        return Ok(0);
+    }
+
+    // a copy, so an unreachable T3 does not lose what was already tried
+    let mut tried = memory.clone();
+    let (tried, resumed) = with_client_blocking(env, move |client| async move {
+        client
+            .check_server()
+            .await
+            .map_err(|failure| failure.detail())?;
+        let resumed = held::release_finished(&client, queues, &mut tried).await;
+        Ok::<_, String>((tried, resumed))
+    })??;
+    *memory = tried;
+    Ok(resumed)
 }
 
 /// Open T3 thread that owns a Claude session or Codex thread

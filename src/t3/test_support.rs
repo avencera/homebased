@@ -416,6 +416,7 @@ impl V2State {
                 provider TEXT NOT NULL DEFAULT 'codex',
                 status TEXT NOT NULL,
                 requested_at TEXT NOT NULL DEFAULT '2026-10-02T20:00:00Z',
+                completed_at TEXT,
                 payload_json TEXT NOT NULL
              );
              CREATE TABLE orchestration_v2_projection_messages (

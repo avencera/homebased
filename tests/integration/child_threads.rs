@@ -775,3 +775,42 @@ fn a_detached_child_no_longer_owes_its_parent_a_report_and_keeps_its_own_childre
     assert_eq!(messages_to(&t3, PARENT.0).len(), 1);
     assert!(h.listed_children(PARENT).is_empty());
 }
+
+#[test]
+fn a_held_queue_resumes_after_a_later_run_completes_without_another_send() {
+    let (h, t3) = child_harness();
+    let db = h.t3_state();
+    set_run(&db, PARENT.0, "working", "running");
+    set_run(&db, PARENT.0, "held", "queued");
+    let message = json!({ "text": "root", "createdBy": "agent", "creationSource": "mcp" });
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, payload_json)
+         VALUES ('held-message', ?1, ?2)",
+        [PARENT.0, &message.to_string()],
+    )
+    .unwrap();
+    let held = json!({ "userMessageId": "held-message", "queueHeld": true });
+    db.execute(
+        "UPDATE orchestration_v2_projection_runs SET payload_json = ?1 WHERE run_id = 'held'",
+        [held.to_string()],
+    )
+    .unwrap();
+
+    // several scans pass while the thread is busy
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(t3.dispatched("queue.resume").is_empty());
+
+    set_run(&db, PARENT.0, "working", "completed");
+    assert!(
+        wait_until(Duration::from_secs(20), || !t3
+            .dispatched("queue.resume")
+            .is_empty()),
+        "the queue did not resume"
+    );
+
+    // the fake T3 keeps the queue held, and the daemon does not ask again
+    std::thread::sleep(Duration::from_secs(3));
+    let resumes = t3.dispatched("queue.resume");
+    assert_eq!(resumes.len(), 1, "{resumes:?}");
+    assert_eq!(resumes[0]["threadId"], PARENT.0);
+}
