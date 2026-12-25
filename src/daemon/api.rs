@@ -649,10 +649,22 @@ async fn list(
     State(state): State<AppState>,
     Query(query): Query<LocalListQuery>,
 ) -> Result<Json<TaskList>, AppError> {
-    let tasks = local_task_summaries(&state, TaskFilter::parse(query.filter)?, query.limit).await?;
+    // fetch one extra task when limited so callers know whether older matches were omitted
+    let fetch_limit = query.limit.map(|limit| limit.saturating_add(1));
+    let mut tasks =
+        local_task_summaries(&state, TaskFilter::parse(query.filter)?, fetch_limit).await?;
+    let has_more = query.limit.map(|limit| tasks.len() > limit);
+    if let Some(limit) = query.limit
+        && tasks.len() > limit
+    {
+        tasks.sort_by(newest_first);
+        tasks.truncate(limit);
+        tasks.sort_by_key(|task| task.id.0);
+    }
     Ok(Json(TaskList {
         api_version: API_VERSION,
         tasks,
+        has_more,
     }))
 }
 

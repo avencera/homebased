@@ -129,7 +129,7 @@ pub enum Command {
     },
     /// Show the GPU queue in serving order, the same as `resource jobs`
     Queue(resource::MachineArgs),
-    /// Hidden shorthand for `homebased resource job`
+    /// Manage GPU queue and CI jobs (shorthand for `homebased resource job`)
     #[command(hide = true)]
     Job {
         /// Job subcommand
@@ -484,27 +484,57 @@ mod tests {
             }
         ));
 
-        let cli = Cli::try_parse_from([
-            "homebased",
-            "task",
-            "list",
-            "--limit",
-            "15",
-            "--active",
-            "--running",
-        ])
-        .unwrap();
+        let cli = Cli::try_parse_from(["homebased", "task", "list", "--limit", "15", "--active"])
+            .unwrap();
         assert!(matches!(
             cli.command,
             Command::Task {
                 command: task::TaskCommand::List {
                     limit: Some(15),
                     active: true,
+                    running: false,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["homebased", "task", "list", "--running"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Task {
+                command: task::TaskCommand::List {
+                    active: false,
                     running: true,
                     ..
                 }
             }
         ));
+
+        // conflicting status filters and out-of-range limits fail at parse time
+        assert!(
+            Cli::try_parse_from(["homebased", "task", "list", "--active", "--running"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "homebased",
+                "task",
+                "list",
+                "--running",
+                "--status",
+                "failed"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "homebased",
+                "task",
+                "list",
+                "--limit",
+                "18446744073709551615"
+            ])
+            .is_err()
+        );
 
         let cli = Cli::try_parse_from(["homebased", "resource", "job", "list"]).unwrap();
         assert!(matches!(

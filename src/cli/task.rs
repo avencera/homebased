@@ -151,17 +151,22 @@ pub enum TaskCommand {
     /// List tasks.
     List {
         /// Filter by status, including `held`. Repeat or comma-separate.
-        #[arg(long, value_enum, value_delimiter = ',')]
+        #[arg(
+            long,
+            value_enum,
+            value_delimiter = ',',
+            conflicts_with_all = ["active", "running"]
+        )]
         status: Vec<TaskStatus>,
         /// Filter to non-terminal tasks (`held,queued,running`).
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["status", "running"])]
         active: bool,
         /// Filter to currently running tasks (`--status running`).
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["status", "active"])]
         running: bool,
-        /// Return at most N newest tasks.
+        /// Return at most N newest matching tasks (printed oldest first).
         #[arg(long, value_name = "N")]
-        limit: Option<usize>,
+        limit: Option<u32>,
         /// Filter by Codex thread id.
         #[arg(long)]
         thread: Option<ThreadId>,
@@ -354,7 +359,7 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> Result<ExitCode, AppError> 
             if running && !status.contains(&TaskStatus::Process(ProcessStatus::Running)) {
                 status.push(TaskStatus::Process(ProcessStatus::Running));
             }
-            list(ctx, status, thread, limit).await
+            list(ctx, status, thread, limit.map(|n| n as usize)).await
         }
         TaskCommand::Show { id } => show(ctx, id).await,
         TaskCommand::Log {
@@ -1004,13 +1009,28 @@ async fn list(
         .get(path.trim_end_matches('?').trim_end_matches('&'))
         .await?;
     // keep the newest `limit` tasks client-side too when talking to an older daemon
-    if let Some(limit) = limit
-        && let Some(tasks) = value.get_mut("tasks").and_then(Value::as_array_mut)
-        && tasks.len() > limit
-    {
-        let drop_count = tasks.len() - limit;
-        tasks.drain(..drop_count);
+    if let Some(limit) = limit {
+        let mut client_truncated = false;
+        if let Some(tasks) = value.get_mut("tasks").and_then(Value::as_array_mut)
+            && tasks.len() > limit
+        {
+            let drop_count = tasks.len() - limit;
+            tasks.drain(..drop_count);
+            client_truncated = true;
+        }
+        if let Some(obj) = value.as_object_mut() {
+            if client_truncated {
+                obj.insert("has_more".to_owned(), Value::Bool(true));
+            } else {
+                obj.entry("has_more".to_owned())
+                    .or_insert(Value::Bool(false));
+            }
+        }
     }
+    let has_more = value
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     match ctx.output {
         super::OutputMode::Quiet => {
             if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
@@ -1036,6 +1056,11 @@ async fn list(
                         println!("  {wait}");
                     }
                 }
+            }
+            if has_more && let Some(limit) = limit {
+                eprintln!(
+                    "showing newest {limit} matching tasks; omit --limit or pass a larger --limit to see older tasks"
+                );
             }
         }
     }

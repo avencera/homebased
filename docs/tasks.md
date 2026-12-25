@@ -241,12 +241,19 @@ queue on another machine. Name a job by its job id, not by a run's task id.
 ## Inspect and cancel
 
 ```sh
+homebased --json task list --active
+homebased --json task list --running --limit 20
 homebased --json task list --status running,queued
 homebased --json task show <id>
 homebased --json task followup <id> --message "The missing detail is X. Continue and report."
 homebased task log <id> --tail 200
 homebased --json task cancel <id>
 ```
+
+`task list` accepts `--active` (`held,queued,running`), `--running` (`running`),
+or `--status <list>` (mutually exclusive), plus `--limit <n>` to return only the
+newest `n` matching tasks (printed oldest first, with `has_more` in JSON and a
+stderr note in human output when older matches were omitted).
 
 `homebased cancel <id>` takes a task, GPU queue or CI job, or service id
 and does what `task cancel`, `resource job cancel`, or `service stop` does

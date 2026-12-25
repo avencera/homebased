@@ -12,7 +12,7 @@ homebased --json task list --status running,queued         # explicit status lis
 homebased --quiet task list --status running               # bare ids, one per line
 ```
 
-`--status` (repeatable or comma-separated): `held`, `queued`, `running`, `succeeded`, `failed`, `cancelled`, `lost`, `preempted`. `--active` expands to `held,queued,running`; `--running` expands to `running`; `--limit <n>` returns at most the `n` newest matching tasks. `held` covers tasks waiting on `after`, `wait_for_machine`, `mem_peak`, or a parked worker's continuation. A parked worker itself reads `succeeded` (exit 0) with a `chain` object showing `waiting`.
+`--status` (repeatable or comma-separated): `held`, `queued`, `running`, `succeeded`, `failed`, `cancelled`, `lost`, `preempted`. `--active` expands to `held,queued,running`; `--running` expands to `running` (the three filter flags are mutually exclusive). `--limit <n>` picks at most the `n` newest matching tasks, prints them oldest first, and sets `"has_more": true` (plus a stderr notice in plain-text mode) when older matches were omitted. `held` covers tasks waiting on `after`, `wait_for_machine`, `mem_peak`, or a parked worker's continuation. A parked worker itself reads `succeeded` (exit 0) with a `chain` object showing `waiting`.
 
 `task list` reads this machine only (including remote tasks held here), in creation order (UUID v7). Entry fields: `id`, `name`, `status`, `workload`, `thread`, `worker_thread` (omitted when unknown), `cwd`, `project_root`, `origin_machine`, `execution_machine`, `pid`, `callback`, `timeout_secs`, `check_timeout`, `exit_reason`, `cancel_requested_at`, `created_at`, `updated_at`, plus optional `after`, `chain`, `mem_peak`, `priority`, and `memory_wait`.
 

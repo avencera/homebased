@@ -319,6 +319,9 @@ pub struct TaskList {
     pub api_version: u32,
     /// Tasks in id order, which is creation order for UUID v7.
     pub tasks: Vec<TaskSummary>,
+    /// Whether `limit` omitted older tasks that pass the filter (present only when `limit` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
 }
 
 impl TaskList {
@@ -334,6 +337,7 @@ impl TaskList {
                 .iter()
                 .map(|row| TaskSummary::from_row(row, presentations.get(&row.id)))
                 .collect(),
+            has_more: None,
         }
     }
 }
