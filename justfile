@@ -93,6 +93,7 @@ fmt *args="":
 clippy:
     cargo clippy --all-targets -- -D warnings
 
+# Keep check coverage aligned with `.github/workflows/ci.yml`
 [group('ci')]
 [script('bash')]
 ci:

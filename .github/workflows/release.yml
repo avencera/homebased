@@ -31,8 +31,31 @@ jobs:
       - uses: actions/checkout@v7
       - uses: taiki-e/create-gh-release-action@eba8ea96c86cca8a37f1b56e94b4d13301fba651 # v1.11.0
 
+  # the binary embeds web/build/, which is platform-independent; build it once
+  # instead of repeating npm ci and vite build on every release runner
+  build-dashboard:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: web/.node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build dashboard
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-build
+          path: web/build
+          retention-days: 7
+          if-no-files-found: error
+
   upload-assets:
-    needs: create-release
+    needs: [create-release, build-dashboard]
     strategy:
       fail-fast: false
       matrix:
@@ -50,17 +73,10 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/download-artifact@v8
         with:
-          node-version-file: web/.node-version
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      # the binary embeds web/build/, so the dashboard must exist before cargo runs
-      - name: Build dashboard
-        working-directory: web
-        run: |
-          npm ci
-          npm run build
+          name: web-build
+          path: web/build
       # macOS keys privacy grants (TCC) to an ad-hoc binary by its hash, so each
       # release re-prompted; a stable certificate lets a grant survive updates.
       # A missing secret fails the release instead of shipping unsigned

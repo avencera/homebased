@@ -84,3 +84,6 @@ iroh-relay = { git = "https://github.com/avencera/iroh", rev = "7f9db23a1f0276c8
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
