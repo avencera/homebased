@@ -129,6 +129,13 @@ pub enum Command {
     },
     /// Show the GPU queue in serving order, the same as `resource jobs`
     Queue(resource::MachineArgs),
+    /// Hidden shorthand for `homebased resource job`
+    #[command(hide = true)]
+    Job {
+        /// Job subcommand
+        #[command(subcommand)]
+        command: resource::JobCommand,
+    },
     /// Cancel a task or a GPU queue or CI job, or stop a service, by its id
     ///
     /// The same as `task cancel`, `resource job cancel`, or `service stop`,
@@ -210,6 +217,7 @@ pub enum Command {
     /// child), which T3 reports done when its turn ends, cannot sleep: `--long`
     /// waits up to 115 minutes there, and long work belongs in a child thread.
     /// A Codex, Antigravity, or Cursor T3 subagent is refused with `subagent_cannot_wait`.
+    #[command(alias = "watch")]
     Wait(wait::WaitArgs),
     /// Prune the output of finished tasks, jobs, service runs, and idle CI
     /// slot clones now, as the daemon does on `retention.interval`
@@ -418,6 +426,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
         Command::Queue(machine) => {
             resource::run(&ctx, resource::ResourceCommand::Jobs(machine)).await
         }
+        Command::Job { command } => {
+            resource::run(&ctx, resource::ResourceCommand::Job { command }).await
+        }
         Command::Cancel { id } => cancel::run(&ctx, id).await,
         Command::Ci { command } => ci::run(&ctx, command).await,
         Command::Service { command } => service::run(&ctx, command).await,
@@ -447,4 +458,108 @@ fn version(ctx: &Ctx) -> Result<(), AppError> {
             "name": "homebased",
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_aliases_and_task_list_filters_parse() {
+        let id = "01a0ab97-a7aa-7463-a5b0-8d500e40e431";
+
+        let cli = Cli::try_parse_from(["homebased", "task", "logs", id, "--tail", "20"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Task {
+                command: task::TaskCommand::Log { tail: Some(20), .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["homebased", "task", "status", id]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Task {
+                command: task::TaskCommand::Show { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "homebased",
+            "task",
+            "list",
+            "--limit",
+            "15",
+            "--active",
+            "--running",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Task {
+                command: task::TaskCommand::List {
+                    limit: Some(15),
+                    active: true,
+                    running: true,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["homebased", "resource", "job", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Resource {
+                command: resource::ResourceCommand::Job {
+                    command: resource::JobCommand::List(_)
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["homebased", "resource", "queue"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Resource {
+                command: resource::ResourceCommand::Jobs(_)
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["homebased", "job", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job {
+                command: resource::JobCommand::List(_)
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["homebased", "job", "show", id]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job {
+                command: resource::JobCommand::Show { .. }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["homebased", "watch", "--long", id]).unwrap();
+        assert!(matches!(cli.command, Command::Wait(_)));
+
+        let cli = Cli::try_parse_from([
+            "homebased",
+            "message",
+            "send",
+            "--machine",
+            "forge",
+            "--to",
+            id,
+            "--message",
+            "hi",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Message {
+                command: message::MessageCommand::Send(_)
+            }
+        ));
+    }
 }

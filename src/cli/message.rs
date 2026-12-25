@@ -52,7 +52,7 @@ pub struct SendFlags {
     /// Destination thread on `--machine`: a Claude Code session or Codex
     /// thread UUID, or any T3 reference (`thread_<id>`, chip text, a
     /// `t3-thread://` link), which names the session T3 runs for it.
-    #[arg(long, conflicts_with_all = ["cwd", "task", "worker"])]
+    #[arg(long, alias = "to", conflicts_with_all = ["cwd", "task", "worker"])]
     thread: Option<String>,
     /// Destination working directory on the receiving machine. Selects Codex threads only.
     #[arg(long, conflicts_with_all = ["thread", "task", "worker"])]

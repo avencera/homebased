@@ -444,6 +444,82 @@ fn status_responds_while_callback_hangs() {
 }
 
 #[test]
+fn task_list_filters_limit_and_cli_aliases_work() {
+    let h = Harness::new();
+    let id1 = h.submit(&Harness::spec("claude", "fast"));
+    h.wait_status(&id1, "succeeded");
+    let id2 = h.submit(&Harness::spec("claude", "fast"));
+    h.wait_status(&id2, "succeeded");
+    let id3 = h.submit(&Harness::spec("claude", "fast"));
+    h.wait_status(&id3, "succeeded");
+
+    // --limit returns only the newest N tasks
+    let out = h
+        .cmd()
+        .args(["--json", "task", "list", "--limit", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<&str> = body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![id2.as_str(), id3.as_str()]);
+
+    // --active and --running exclude succeeded tasks
+    for flag in ["--active", "--running"] {
+        let out = h
+            .cmd()
+            .args(["--json", "task", "list", flag])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            body["tasks"].as_array().unwrap().is_empty(),
+            "{flag} returned finished tasks: {body}"
+        );
+    }
+
+    // `task status` aliases `task show` and `task logs` aliases `task log`
+    let status_out = h
+        .cmd()
+        .args(["--json", "task", "status", &id3])
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let detail: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(detail["id"], id3);
+    assert_eq!(detail["status"], "succeeded");
+
+    let logs_out = h
+        .cmd()
+        .args(["task", "logs", &id3, "--tail", "10"])
+        .output()
+        .unwrap();
+    assert!(
+        logs_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&logs_out.stderr)
+    );
+}
+
+#[test]
 fn sigterm_without_cancel_is_failed() {
     let h = Harness::new();
     let spec = Harness::spec("claude", "hold");

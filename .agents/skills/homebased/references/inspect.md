@@ -6,11 +6,13 @@ Inspection commands use the local daemon socket. Only `task report` (writes SQLi
 
 ```bash
 homebased --json task list --thread <thread-uuid>          # this thread's tasks
-homebased --json task list --status running,queued         # in flight
+homebased --json task list --active                        # in flight (held,queued,running)
+homebased --json task list --running --limit 20            # newest 20 running tasks
+homebased --json task list --status running,queued         # explicit status list
 homebased --quiet task list --status running               # bare ids, one per line
 ```
 
-`--status` (repeatable or comma-separated): `held`, `queued`, `running`, `succeeded`, `failed`, `cancelled`, `lost`, `preempted`. `held` covers tasks waiting on `after`, `wait_for_machine`, `mem_peak`, or a parked worker's continuation. A parked worker itself reads `succeeded` (exit 0) with a `chain` object showing `waiting`.
+`--status` (repeatable or comma-separated): `held`, `queued`, `running`, `succeeded`, `failed`, `cancelled`, `lost`, `preempted`. `--active` expands to `held,queued,running`; `--running` expands to `running`; `--limit <n>` returns at most the `n` newest matching tasks. `held` covers tasks waiting on `after`, `wait_for_machine`, `mem_peak`, or a parked worker's continuation. A parked worker itself reads `succeeded` (exit 0) with a `chain` object showing `waiting`.
 
 `task list` reads this machine only (including remote tasks held here), in creation order (UUID v7). Entry fields: `id`, `name`, `status`, `workload`, `thread`, `worker_thread` (omitted when unknown), `cwd`, `project_root`, `origin_machine`, `execution_machine`, `pid`, `callback`, `timeout_secs`, `check_timeout`, `exit_reason`, `cancel_requested_at`, `created_at`, `updated_at`, plus optional `after`, `chain`, `mem_peak`, `priority`, and `memory_wait`.
 
@@ -85,7 +87,7 @@ Served only when `--web-listen` / `HOMEBASED_WEB_LISTEN` is an `ip:port` ([setup
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /v1/status` | Daemon version, pid, socket, `web`, `in_flight` |
-| `GET /v1/tasks`, `GET /v1/tasks/<id>`, `GET /v1/tasks/<id>/log?tail=<n>` | Local tasks and log tail (`POST /v1/tasks` returns 405; socket-only) |
+| `GET /v1/tasks`, `GET /v1/tasks/<id>`, `GET /v1/tasks/<id>/log?tail=<n>` | Local tasks (`status`, `thread`, `limit`) and log tail (`POST /v1/tasks` returns 405; socket-only) |
 | `GET /v1/fleet/roster`, `GET /v1/fleet/tasks`, `GET /v1/fleet/queues` | Fleet roster, tasks (`status`, `thread`, `limit`, `machine` -> `has_more`, `machines`), and queues (`machine`) |
 | `GET /v1/usage?since=<RFC3339>&thread=<uuid>` | Same JSON as `task usage` |
 | `GET /v1/files/origin` | Content origin `port` and `https_port` |

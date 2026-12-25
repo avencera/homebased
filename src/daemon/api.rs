@@ -637,11 +637,19 @@ pub(crate) async fn memory_wait(
     call(&state.memory, |reply| MemoryMsg::TaskWait { task, reply }).await
 }
 
+#[derive(Debug, Deserialize)]
+struct LocalListQuery {
+    #[serde(flatten)]
+    filter: ListQuery,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
 async fn list(
     State(state): State<AppState>,
-    Query(query): Query<ListQuery>,
+    Query(query): Query<LocalListQuery>,
 ) -> Result<Json<TaskList>, AppError> {
-    let tasks = local_task_summaries(&state, TaskFilter::parse(query)?, None).await?;
+    let tasks = local_task_summaries(&state, TaskFilter::parse(query.filter)?, query.limit).await?;
     Ok(Json(TaskList {
         api_version: API_VERSION,
         tasks,
