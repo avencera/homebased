@@ -19,10 +19,20 @@ pub(crate) struct Listing {
     pub id: Uuid,
     pub project: String,
     pub owner: OwnerLabel,
-    pub control: Control,
-    pub occupied: bool,
-    pub automation: bool,
+    #[serde(flatten)]
+    pub availability: Availability,
     pub seconds_left: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum Availability {
+    Ready {
+        control: Control,
+        occupied: bool,
+        automation: bool,
+    },
+    Unavailable,
 }
 
 #[derive(Serialize, Deserialize)]

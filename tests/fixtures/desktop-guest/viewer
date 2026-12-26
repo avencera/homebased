@@ -29,6 +29,10 @@ pixel() {
     stride=$(od -An --endian=big -tu4 -j48 -N4 "$file")
     od -An -tu1 -j "$((header+colors*12+stride*850+4*160))" -N3 "$file" | xargs
 }
+# allow small channel errors when TigerVNC negotiates JPEG
+frame_matches() {
+    pixel | awk -v expected="$1" 'BEGIN {split(expected, rgb)} NF==3 {for(i=1;i<=3;i++) if ($i < rgb[i]-12 || $i > rgb[i]+12) exit 1; seen=1} END {if(!seen) exit 1}'
+}
 listeners() {
     ss -Hltn | awk '{print $4}' | sort
 }
@@ -63,13 +67,14 @@ ready() {
     operator
     for _ in {1..80}; do
         kill -0 "$client"
-        if [[ $(tail -1 "$work/modes") = "view-test $id $mode" ]] && [[ $(pixel) = "$expect" ]]; then
+        if [[ $(tail -1 "$work/modes") = "view-test $id $mode" ]] && frame_matches "$expect"; then
             server=$(pgrep -x x11vnc || :)
             if [[ $server =~ ^[1-9][0-9]*$ && $server != "${previous:-}" ]]; then break; fi
         fi
         sleep .5
     done
-    [[ $(pixel) = "$expect" && $server =~ ^[1-9][0-9]*$ && $server != "${previous:-}" ]]
+    frame_matches "$expect"
+    [[ $server =~ ^[1-9][0-9]*$ && $server != "${previous:-}" ]]
     grep -Fx "view-test $id $mode" "$work/modes" | tail -1
     grep -x "$server" "$(group_path "$id")/cgroup.procs"
     if [[ $status = human ]]; then
@@ -82,7 +87,7 @@ ready() {
     [[ -n $window ]]
     xdotool windowfocus "$window"
     no_extra
-    echo "native viewer pixel $expect, private socket removed, no additional TCP listener"
+    echo "native viewer pixel $(pixel), private socket removed, no additional TCP listener"
 }
 quit() {
     send quit
@@ -155,7 +160,7 @@ ready "$a" watch
 send "switch bad-id"
 sleep 1
 grep -F "unknown desktop ID" "$work/operator.log"
-[[ $(pixel) = "0 0 255" ]]
+frame_matches "0 0 255"
 send "switch $short_b"
 ready "$b" watch
 exercise
@@ -181,6 +186,15 @@ grep -F "already has a viewer" "$work/second-viewer"
 wait_state "$blue" human
 ready "$b" human
 state_is "$blue" human
+echo "a stalled neighbor must not break the active control session"
+kill -STOP "$helper"
+send "switch $short_a"
+homebased --json desktop list --host view-test >"$work/stalled"
+kill -CONT "$helper"
+jq -e --arg a "$a" --arg b "$b" 'any(.desktops[].desktop; .id==$a and .state=="unavailable" and (has("control")|not)) and any(.desktops[].desktop; .id==$b and .control=="human")' "$work/stalled"
+grep -F "desktop unavailable" "$work/operator.log"
+kill -0 "$client" "$previous"
+state_is "$blue" human
 action "$blue" "$b" '{"kind":"screenshot"}' | jq -e '.error=="paused"'
 action "$blue" "$b" '{"kind":"launch","mode":"interactive","program":{"executable":"/usr/bin/true"},"args":[]}' | jq -e '.error=="paused"'
 action "$blue" "$b" "$old" | jq -e '.error=="paused"'
@@ -197,37 +211,57 @@ send "switch $short_a"
 ready "$a" watch
 check_titles red-0-red-0 blue-1-test-5
 
-echo "hold the current xdotool action, queue another click and take control"
-screenshot "$red" "$a"
-long=$(printf '%0256d' 1)
-input "{\"kind\":\"type\",\"text\":\"$long\"}" >"$work/typing" &
-typing=$!
-for _ in {1..100}; do
-    driver=$(pgrep -P "$helper" -x xdotool || :)
-    if [[ $driver =~ ^[1-9][0-9]*$ ]]; then kill -STOP "$driver"; break; fi
-    sleep .03
+drop_control() {
+    local control_pid
+    control_pid=$(pgrep -P "$client" -x ssh | while read -r p; do if grep -azFxq desktop-bridge "/proc/$p/cmdline" && ! grep -azFxq -- '--stream' "/proc/$p/cmdline"; then echo "$p"; fi; done)
+    [[ $control_pid =~ ^[1-9][0-9]*$ ]]
+    kill -KILL "$control_pid"
+    if wait "$client"; then exit 1; fi
+    wait_state "$red" paused
+}
+for attempt in disconnect complete; do
+    echo "hold xdotool, queue a click and take control ($attempt)"
+    screenshot "$red" "$a"
+    long=$(printf '%0160d' 1)
+    input "{\"kind\":\"type\",\"text\":\"$long\"}" >"$work/typing" &
+    typing=$!
+    for _ in {1..100}; do
+        driver=$(pgrep -P "$helper" -x xdotool || :)
+        if [[ $driver =~ ^[1-9][0-9]*$ ]]; then kill -STOP "$driver"; break; fi
+        sleep .03
+    done
+    [[ -n $driver ]]
+    input "$click" >"$work/queued" &
+    queued=$!
+    sleep .5
+    kill -0 "$queued"
+    send take
+    wait "$queued"
+    jq -e '.error=="paused"' "$work/queued"
+    state_is "$red" transferring
+    action "$red" "$a" '{"kind":"screenshot"}' | jq -e '.error=="paused"'
+    if [[ $attempt = disconnect ]]; then
+        drop_control
+        kill -0 "$driver"
+    else
+        homebased --json desktop list --host view-test | jq -e --arg id "$a" 'any(.desktops[].desktop; .id==$id and .control=="transferring" and .occupied)'
+    fi
+    kill -CONT "$driver"
+    wait "$typing"
+    jq -e '.output.kind=="done"' "$work/typing"
+    if [[ $attempt = disconnect ]]; then
+        state_is "$red" paused
+        watch "$short_a"
+        ready "$a" watch
+        send release
+        ready "$a" watch
+        state_is "$red" agent
+    fi
 done
-[[ -n $driver ]]
-input "$click" >"$work/queued" &
-queued=$!
-sleep .5
-kill -0 "$queued"
-send take
-wait "$queued"
-jq -e '.error=="paused"' "$work/queued"
-state_is "$red" transferring
-action "$red" "$a" '{"kind":"screenshot"}' | jq -e '.error=="paused"'
-kill -CONT "$driver"
-wait "$typing"
-jq -e '.output.kind=="done"' "$work/typing"
 ready "$a" human
 held
 echo "drop control SSH with Shift and left button held"
-control_pid=$(pgrep -P "$client" -x ssh | while read -r p; do if ! grep -azFxq -- '--stream' "/proc/$p/cmdline"; then echo "$p"; fi; done)
-[[ $control_pid =~ ^[1-9][0-9]*$ ]]
-kill -KILL "$control_pid"
-if wait "$client"; then exit 1; fi
-wait_state "$red" paused
+drop_control
 released
 watch "$short_a"
 ready "$a" watch

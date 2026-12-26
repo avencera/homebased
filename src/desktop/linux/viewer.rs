@@ -1,13 +1,14 @@
 //! The SSH bridge upgrades only the local daemon socket. Control and RFB use separate pipes
 
 use super::{Handle, Peer, Phase, SocketCaller, now, protocol::*, unit::Service};
-use crate::desktop::view::{self, Listing, OwnerLabel, Reply, Request};
+use crate::desktop::view::{self, Availability, Listing, OwnerLabel, Reply, Request};
 use axum::{
     Extension,
     extract::ConnectInfo,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::future::join_all;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use std::time::Duration;
@@ -72,6 +73,28 @@ struct Target {
     owner: OwnerLabel,
     seconds_left: u64,
     service: Service,
+}
+
+impl Target {
+    async fn listing(self) -> Listing {
+        // retain unavailable IDs in the selection set so a suffix cannot change targets
+        let availability =
+            match timeout(Duration::from_secs(2), self.service.snapshot(self.id)).await {
+                Ok(Ok((access, occupied))) => Availability::Ready {
+                    control: access.control,
+                    automation: access.automation,
+                    occupied,
+                },
+                _ => Availability::Unavailable,
+            };
+        Listing {
+            id: self.id,
+            project: self.project,
+            owner: self.owner,
+            seconds_left: self.seconds_left,
+            availability,
+        }
+    }
 }
 
 impl Handle {
@@ -158,26 +181,8 @@ impl Session {
     async fn request(&mut self, request: Request) -> Result<Reply> {
         match request {
             Request::List => {
-                let mut rows = Vec::new();
-                for Target {
-                    id,
-                    project,
-                    owner,
-                    seconds_left,
-                    service,
-                } in self.handle.targets().await
-                {
-                    let access = service.probe(id).await?;
-                    rows.push(Listing {
-                        id,
-                        project,
-                        owner,
-                        seconds_left,
-                        control: access.control,
-                        automation: access.automation,
-                        occupied: access.viewer.is_some(),
-                    });
-                }
+                let targets = self.handle.targets().await;
+                let rows = join_all(targets.into_iter().map(Target::listing)).await;
                 Ok(Reply::List(rows))
             }
             Request::Watch(id) if self.attached.is_none() => {
@@ -205,7 +210,12 @@ impl Session {
             let request = timeout(Duration::from_secs(12), view::read(channel, 1024))
                 .await
                 .map_err(|_| Failure::Timeout)??;
-            let reply = match self.request(request).await {
+            // control uses one request per reply. Detect a lost SSH pipe even while draining
+            let result = tokio::select! {
+                _=channel.read_u8()=>return Err(Failure::Caller),
+                result=self.request(request)=>result,
+            };
+            let reply = match result {
                 Ok(r) => r,
                 Err(Failure::Automation) => Reply::Automation,
                 Err(Failure::Busy) => Reply::Busy,

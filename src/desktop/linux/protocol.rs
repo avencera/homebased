@@ -223,6 +223,7 @@ pub(crate) enum Output {
     Live {
         id: Uuid,
         access: Access,
+        occupied: bool,
     },
     Frame {
         frame: Uuid,

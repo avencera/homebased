@@ -418,7 +418,7 @@ impl Helper {
             self.reap()?;
             seat.check(self).await?;
             if queue.running.is_empty() {
-                seat.drained(self, &mut queue);
+                seat.drained(self, &mut queue)?;
                 if let Some((socket, action)) = queue.waiting.pop_front() {
                     if matches!(socket.try_read(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
                     {
@@ -473,7 +473,7 @@ impl Helper {
                             Ok(()) if queue.waiting.len()>=16=>queue.respond(socket,Err(Failure::Busy)),
                             Ok(())=>queue.waiting.push_back((socket,action)),
                         },
-                        Command::Probe=>queue.respond(socket,Ok(Output::Live{id:self.id,access})),
+                        Command::Probe=>queue.respond(socket,Ok(Output::Live{id:self.id,access,occupied:seat.occupied()})),
                         Command::Control(owner,op)=>seat.control(self,owner,op,socket,&mut queue).await?,
                         Command::Stream(ticket)=>seat.attach(ticket,socket,self).await?,
                         Command::Disconnected(ticket)=>{

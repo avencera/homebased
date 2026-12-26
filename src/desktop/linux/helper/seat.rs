@@ -83,16 +83,22 @@ pub(super) enum Seat {
     Agent(Option<Viewer>),
     Paused(Option<Viewer>),
     Draining { owner: Uuid, reply: UnixStream },
+    Cancelled,
     Switching(Viewer, Destination),
     Human(Viewer),
 }
 
 impl Seat {
+    // a reservation blocks competing viewers before a stream can renew idle time
+    pub(super) fn occupied(&self) -> bool {
+        !matches!(self, Self::Agent(None) | Self::Paused(None))
+    }
+
     fn viewer(&mut self) -> Option<&mut Viewer> {
         match self {
             Self::Agent(v) | Self::Paused(v) => v.as_mut(),
             Self::Human(v) | Self::Switching(v, _) => Some(v),
-            Self::Draining { .. } => None,
+            Self::Draining { .. } | Self::Cancelled => None,
         }
     }
 
@@ -100,6 +106,7 @@ impl Seat {
         let (control, viewer) = match self {
             Self::Agent(v) => (Control::Agent, v.as_ref()),
             Self::Paused(v) => (Control::Paused, v.as_ref()),
+            Self::Cancelled => (Control::Paused, None),
             Self::Human(v) => (Control::Human, Some(v)),
             Self::Switching(..) | Self::Draining { .. } => (Control::Transferring, None),
         };
@@ -111,6 +118,11 @@ impl Seat {
     }
 
     pub(super) async fn disconnect(&mut self, h: &mut Helper) -> Result<()> {
+        if matches!(self, Self::Draining { .. } | Self::Cancelled) {
+            // keep both sides blocked until the in-flight action has actually stopped
+            *self = Self::Cancelled;
+            return Ok(());
+        }
         if let Some(viewer) = self.viewer() {
             viewer.stop().await?;
         }
@@ -173,7 +185,7 @@ impl Seat {
         queue: &mut Queue,
     ) -> Result<()> {
         let response = match op {
-            Operation::Watch if matches!(self, Self::Agent(None) | Self::Paused(None)) => {
+            Operation::Watch if !self.occupied() => {
                 let v = Viewer::new(owner, h.id)?;
                 let ticket = v.ticket;
                 *self = if matches!(self, Self::Agent(_)) {
@@ -182,6 +194,10 @@ impl Seat {
                     Self::Paused(Some(v))
                 };
                 Ok(Output::Stream { ticket })
+            }
+            Operation::Lost if matches!(self, Self::Draining{owner:active,..} if *active==owner) => {
+                self.disconnect(h).await?;
+                Ok(Output::Done)
             }
             _ if !self.viewer().is_some_and(|v| v.owner == owner) => Err(Failure::Busy),
             Operation::Pulse if self.viewer().is_some_and(|v| v.child.is_some()) => {
@@ -232,7 +248,11 @@ impl Seat {
         Ok(Output::Stream { ticket })
     }
 
-    pub(super) fn drained(&mut self, h: &mut Helper, queue: &mut Queue) {
+    pub(super) fn drained(&mut self, h: &mut Helper, queue: &mut Queue) -> Result<()> {
+        if matches!(self, Self::Cancelled) {
+            h.screen.release()?;
+            *self = Self::Paused(None);
+        }
         if matches!(self, Self::Draining { .. })
             && let Self::Draining { owner, reply } = std::mem::replace(self, Self::Paused(None))
         {
@@ -242,5 +262,6 @@ impl Seat {
                 .and_then(|()| self.switch(h, owner, Destination::Human));
             queue.respond(reply, result);
         }
+        Ok(())
     }
 }

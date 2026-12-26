@@ -23,7 +23,7 @@ homebased desktop list --host forge
 homebased desktop watch --host forge <id>
 ```
 
-List shows ready desktops, project, owner, thread, control, remaining seconds, viewer and automation status. A manual session shows `manual` and no thread. Use the printed short ID or the full UUID. The client rejects ambiguous suffixes. Listing and watching do not create a desktop. Each desktop accepts one viewer. Keep the terminal open and check the full target and mode before you send input.
+List shows ready desktops, project, owner, thread, control, remaining seconds, viewer reservation and automation status. A reserved desktop is busy even during handoff. An unresponsive desktop stays in the list as unavailable. You can still use the other desktop. A manual session shows `manual` and no thread. Use the printed short ID or the full UUID. The client rejects ambiguous suffixes. Listing and watching do not create a desktop. Each desktop accepts one viewer. Keep the terminal open and check the full target and mode before you send input.
 
 | Terminal command | Result |
 | --- | --- |

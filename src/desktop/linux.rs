@@ -520,20 +520,24 @@ impl Coordinator {
             return Err(Failure::Invalid);
         };
         let key = token.key();
-        let state = self.state.try_lock().map_err(|_| Failure::Busy)?;
+        let state = self.state.lock().await;
         let binding = &state.registry.sessions[state.index(key)?];
+        if binding.boot != state.boot {
+            return Err(Failure::Session);
+        }
         let d = binding
             .desktop
             .as_ref()
             .filter(|d| d.id == id)
             .ok_or(Failure::Stale)?;
-        if binding.boot != state.boot || binding.valid_until <= now() || d.expires <= now() {
+        if binding.valid_until <= now() || d.expires <= now() {
             return Err(Failure::Expired);
         }
-        let Phase::Ready(service) = &d.phase else {
-            return Ok(Response::Stopping { id });
+        let service = match &d.phase {
+            Phase::Ready(service) => service.clone(),
+            Phase::Starting => return Err(Failure::Busy),
+            Phase::Stopping(_) => return Ok(Response::Stopping { id }),
         };
-        let service = service.clone();
         let idle = d.policy.idle;
         drop(state);
         let output = service.send(id, Command::Act(action)).await?;

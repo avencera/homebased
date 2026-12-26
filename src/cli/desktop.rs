@@ -1,7 +1,7 @@
 //! Unix operator client. The SSH destination is the only user argument passed to OpenSSH
 
 use super::{Ctx, OutputMode};
-use crate::desktop::view::{self, Listing, OwnerLabel, Reply, Request, Ticket};
+use crate::desktop::view::{self, Availability, Listing, OwnerLabel, Reply, Request, Ticket};
 use crate::error::AppError;
 use clap::Subcommand;
 use std::os::unix::fs::PermissionsExt;
@@ -74,15 +74,24 @@ fn select(rows: &[Listing], name: &str) -> io::Result<Uuid> {
     if matches.next().is_some() {
         return Err(io::Error::other("ambiguous desktop ID"));
     }
-    if row.occupied {
-        return Err(io::Error::other("desktop already has a viewer"));
+    match row.availability {
+        Availability::Ready {
+            occupied: false, ..
+        } => Ok(row.id),
+        Availability::Ready { occupied: true, .. } => {
+            Err(io::Error::other("desktop already has a viewer"))
+        }
+        Availability::Unavailable => Err(io::Error::other("desktop unavailable")),
     }
-    Ok(row.id)
 }
 
 fn list(ctx: &Ctx, rows: &[Listing]) -> Result<(), AppError> {
     if matches!(ctx.output, OutputMode::Json) {
-        return ctx.print_json(serde_json::json!({"desktops":rows.iter().map(|r|serde_json::json!({"short_id":short_id(r,rows),"desktop":r})).collect::<Vec<_>>() }));
+        let desktops = rows
+            .iter()
+            .map(|r| serde_json::json!({"short_id":short_id(r,rows),"desktop":r}))
+            .collect::<Vec<_>>();
+        return ctx.print_json(serde_json::json!({"desktops":desktops}));
     }
     if matches!(ctx.output, OutputMode::Human) {
         println!("ID\tPROJECT\tAGENT\tTHREAD\tCONTROL\tLEFT\tVIEWER\tAUTOMATION");
@@ -96,10 +105,16 @@ fn list(ctx: &Ctx, rows: &[Listing]) -> Result<(), AppError> {
         let (agent, thread) = match row.owner {
             OwnerLabel::Manual => ("manual", "-"),
         };
-        println!(
-            "{id}\t{:?}\t{agent}\t{thread}\t{:?}\t{}s\t{}\t{}",
-            row.project, row.control, row.seconds_left, row.occupied, row.automation
-        );
+        let left = row.seconds_left;
+        let status = match row.availability {
+            Availability::Ready {
+                control,
+                occupied,
+                automation,
+            } => format!("{control:?}\t{left}s\t{occupied}\t{automation}"),
+            Availability::Unavailable => format!("Unavailable\t{left}s\t-\t-"),
+        };
+        println!("{id}\t{:?}\t{agent}\t{thread}\t{status}", row.project);
     }
     Ok(())
 }
@@ -218,8 +233,6 @@ impl Native {
                 "-SecurityTypes",
                 "None",
                 "-ViewOnly=0",
-                "-AutoSelect=0",
-                "-PreferredEncoding=Raw",
                 "-SendClipboard=0",
                 "-AcceptClipboard=0",
             ])
@@ -422,18 +435,28 @@ mod tests {
             id: Uuid::from_u128(id),
             project: "/shared".into(),
             owner: OwnerLabel::Manual,
-            control: Mode::Agent,
             seconds_left: 30,
-            occupied: false,
-            automation: false,
+            availability: Availability::Ready {
+                control: Mode::Agent,
+                occupied: false,
+                automation: false,
+            },
         };
         let mut rows = [row(0x1_12345678), row(0x2_12345678)];
         assert!(select(&rows, "12345678").is_err());
         assert_eq!(short_id(&rows[0], &rows), "112345678");
         assert_eq!(select(&rows, "212345678").unwrap(), rows[1].id);
         assert_eq!(select(&rows, &rows[0].id.to_string()).unwrap(), rows[0].id);
-        rows[1].occupied = true;
+        rows[1].availability = Availability::Ready {
+            control: Mode::Transferring,
+            occupied: true,
+            automation: false,
+        };
         assert!(select(&rows, "212345678").is_err());
+        rows[1].availability = Availability::Unavailable;
+        assert!(select(&rows, "212345678").is_err());
+        assert!(select(&rows, "12345678").is_err());
+        assert_eq!(select(&rows, "112345678").unwrap(), rows[0].id);
         assert!(select(&rows, "").is_err());
     }
 

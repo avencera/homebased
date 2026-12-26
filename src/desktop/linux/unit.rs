@@ -155,8 +155,16 @@ impl Service {
     }
 
     pub(super) async fn probe(&self, id: Uuid) -> Result<super::Access> {
+        self.snapshot(id).await.map(|(access, _)| access)
+    }
+
+    pub(super) async fn snapshot(&self, id: Uuid) -> Result<(super::Access, bool)> {
         match self.send(id, Command::Probe).await? {
-            Output::Live { id: actual, access } if actual == id => Ok(access),
+            Output::Live {
+                id: actual,
+                access,
+                occupied,
+            } if actual == id => Ok((access, occupied)),
             _ => Err(Failure::Helper),
         }
     }
