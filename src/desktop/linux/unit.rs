@@ -4,9 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::desktop::view;
 use nix::unistd::Uid;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::process::Command as Process;
 use tokio::time::{sleep, timeout};
@@ -74,6 +75,36 @@ pub(super) struct Service {
 }
 
 impl Service {
+    pub(super) async fn connect(&self, id: Uuid, command: Command) -> Result<UnixStream> {
+        let mut socket = UnixStream::connect(storage::runtime(id).join("control"))
+            .await
+            .map_err(|_| Failure::Helper)?;
+        let peer = socket.peer_cred().map_err(|_| Failure::Helper)?;
+        if peer.uid() != Uid::effective().as_raw() || peer.pid() != i32::try_from(self.pid).ok() {
+            return Err(Failure::Helper);
+        }
+        socket
+            .write_all(&self.secret)
+            .await
+            .map_err(|_| Failure::Helper)?;
+        view::write(&mut socket, &command)
+            .await
+            .map_err(|_| Failure::Helper)?;
+        Ok(socket)
+    }
+
+    pub(super) async fn send(&self, id: Uuid, command: Command) -> Result<Output> {
+        let exchange = async {
+            let mut socket = self.connect(id, command).await?;
+            view::read::<Result<Output>>(&mut socket, 8 << 20)
+                .await
+                .map_err(|_| Failure::Helper)?
+        };
+        timeout(Duration::from_secs(10), exchange)
+            .await
+            .map_err(|_| Failure::Timeout)?
+    }
+
     pub(super) async fn inspect(unit: &str, policy: &Policy, secret: [u8; 32]) -> Result<Self> {
         let output = checked(ctl().args([
             "show",
@@ -121,39 +152,6 @@ impl Service {
             return Err(Failure::Limits);
         }
         Ok(Self { pid, group, secret })
-    }
-
-    pub(super) async fn send(&self, id: Uuid, command: Command) -> Result<Output> {
-        let exchange = async {
-            let mut socket = UnixStream::connect(storage::runtime(id).join("control"))
-                .await
-                .map_err(|_| Failure::Helper)?;
-            let peer = socket.peer_cred().map_err(|_| Failure::Helper)?;
-            if peer.uid() != Uid::effective().as_raw() || peer.pid() != i32::try_from(self.pid).ok()
-            {
-                return Err(Failure::Helper);
-            }
-            let bytes = serde_json::to_vec(&command).map_err(|_| Failure::Invalid)?;
-            socket
-                .write_all(&self.secret)
-                .await
-                .map_err(|_| Failure::Helper)?;
-            socket
-                .write_all(&bytes)
-                .await
-                .map_err(|_| Failure::Helper)?;
-            socket.shutdown().await.map_err(|_| Failure::Helper)?;
-            let mut data = Vec::new();
-            socket
-                .take(8 << 20)
-                .read_to_end(&mut data)
-                .await
-                .map_err(|_| Failure::Helper)?;
-            serde_json::from_slice::<Result<Output>>(&data).map_err(|_| Failure::Helper)?
-        };
-        timeout(Duration::from_secs(10), exchange)
-            .await
-            .map_err(|_| Failure::Timeout)?
     }
 
     pub(super) async fn probe(&self, id: Uuid) -> Result<super::Access> {

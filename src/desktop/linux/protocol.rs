@@ -1,4 +1,5 @@
 //! Session capabilities terminate at the daemon. The helper receives only scoped operations
+pub(super) use crate::desktop::view::{Control, Ticket};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,6 +41,7 @@ pub(crate) enum Failure {
     Launch,
     Input,
     Paused,
+    Automation,
     Stopping,
 }
 
@@ -185,15 +187,6 @@ pub(crate) struct Window {
     pub xid: u32,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Control {
-    Agent,
-    Transferring,
-    Human,
-    Paused,
-}
-
 #[derive(Serialize, Deserialize, Clone, Copy)]
 pub(crate) struct Access {
     pub control: Control,
@@ -215,11 +208,18 @@ impl Access {
 pub(super) enum Command {
     Probe,
     Act(Action),
+    Control(Uuid, Operation),
+    Stream(Ticket),
+    Disconnected(Ticket),
+    Recover,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Output {
+    Stream {
+        ticket: Ticket,
+    },
     Live {
         id: Uuid,
         access: Access,
@@ -285,4 +285,14 @@ pub(crate) enum Response {
     Error {
         error: Failure,
     },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+pub(super) enum Operation {
+    Watch,
+    Take,
+    Release,
+    Pulse,
+    Detach,
+    Lost,
 }

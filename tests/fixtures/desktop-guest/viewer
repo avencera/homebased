@@ -1,0 +1,290 @@
+#!/bin/bash
+# sourced by visual in the disposable guest
+[[ $(systemd-detect-virt --vm) = qemu && $(id -un) = ubuntu && $(hostname) = fixture && $PWD = /opt/fixture ]]
+trap 'exec >&2; echo "viewer test failed at $LINENO"; tail -n 25 "$work/operator.log" "$work/modes" || :; echo "desktop status"; session status "$blue" | jq .access; session status "$red" | jq .access; pgrep -ax x11vnc || :; ss -Hltn' ERR
+operator() {
+    export DISPLAY=:83 XAUTHORITY=$work/viewer.auth
+}
+title() {
+    screen "$1"
+    xdotool getwindowfocus getwindowname
+}
+check_titles() {
+    local color expected text
+    for color in red blue; do
+        expected=$1
+        if [[ $color = blue ]]; then expected=$2; fi
+        text=$(title "$color")
+        echo "$text"
+        [[ $text = "$expected - Google Chrome"* ]]
+        screen "$color"
+        [[ $(timeout 5 xclip -o -selection clipboard) = "$color-private" ]]
+    done
+    operator
+}
+pixel() {
+    local file=$work/Xvfb_screen0 header colors stride
+    header=$(od -An --endian=big -tu4 -N4 "$file")
+    colors=$(od -An --endian=big -tu4 -j76 -N4 "$file")
+    stride=$(od -An --endian=big -tu4 -j48 -N4 "$file")
+    od -An -tu1 -j "$((header+colors*12+stride*850+4*160))" -N3 "$file" | xargs
+}
+listeners() {
+    ss -Hltn | awk '{print $4}' | sort
+}
+no_extra() {
+    diff -u "$work/baseline" <(listeners)
+    if ss -Hltpn | grep -E 'Xvfb|x11vnc|xtigervncviewer|:59[0-9][0-9] |:60[0-9][0-9] '; then return 1; fi
+    [[ -z $(find /tmp -maxdepth 1 -name 'hb-view-*' -print -quit) ]]
+}
+state_is() {
+    session status "$1" | jq -e --arg control "$2" '.state=="ready" and .access.control==$control' >/dev/null
+}
+wait_state() {
+    for _ in {1..40}; do
+        if state_is "$1" "$2"; then return; fi
+        sleep .2
+    done
+    return 1
+}
+watch() {
+    operator
+    : >"$work/operator.log"
+    homebased desktop watch --host view-test "$1" <&7 >"$work/modes" 2>"$work/operator.log" 7>&- &
+    client=$!
+}
+send() {
+    echo "$1" >&7
+}
+ready() {
+    local id=$1 mode=$2 expect="0 0 255" status=agent server=""
+    if [[ $id = "$b" ]]; then expect="255 0 0"; fi
+    if [[ $mode = human ]]; then status=human; mode="human control"; else mode="view only"; fi
+    operator
+    for _ in {1..80}; do
+        kill -0 "$client"
+        if [[ $(tail -1 "$work/modes") = "view-test $id $mode" ]] && [[ $(pixel) = "$expect" ]]; then
+            server=$(pgrep -x x11vnc || :)
+            if [[ $server =~ ^[1-9][0-9]*$ && $server != "${previous:-}" ]]; then break; fi
+        fi
+        sleep .5
+    done
+    [[ $(pixel) = "$expect" && $server =~ ^[1-9][0-9]*$ && $server != "${previous:-}" ]]
+    grep -Fx "view-test $id $mode" "$work/modes" | tail -1
+    grep -x "$server" "$(group_path "$id")/cgroup.procs"
+    if [[ $status = human ]]; then
+        if grep -azFxq -- '-viewonly' "/proc/$server/cmdline"; then return 1; fi
+    else
+        grep -azFxq -- '-viewonly' "/proc/$server/cmdline"
+    fi
+    previous=$server
+    window=$(xwininfo -root -tree | awk '/1600x900/ && !found {print $1; found=1}')
+    [[ -n $window ]]
+    xdotool windowfocus "$window"
+    no_extra
+    echo "native viewer pixel $expect, private socket removed, no additional TCP listener"
+}
+quit() {
+    send quit
+    wait "$client"
+    no_extra
+    if pgrep -x x11vnc || pgrep -x xtigervncviewer; then return 1; fi
+}
+exercise() {
+    operator
+    xdotool windowfocus "$window" mousemove --window "$window" 800 450 click 1
+    sleep .5
+    xdotool type --delay 180 test
+    echo -n viewer | xclip -selection clipboard
+    sleep 1
+    screen blue
+    [[ $(timeout 5 xclip -o -selection clipboard) = blue-private ]]
+    echo -n hidden | xclip -selection clipboard
+    sleep 1
+    operator
+    [[ $(timeout 5 xclip -o -selection clipboard) = viewer ]]
+    screen blue
+    echo -n blue-private | xclip -selection clipboard
+    operator
+    echo "clipboard isolated both ways"
+}
+held() {
+    operator
+    xdotool windowfocus "$window" mousemove --window "$window" 800 110 keydown Shift_L mousedown 1
+    for _ in {1..30}; do
+        if [[ $(title red) = *-shift-button* ]]; then break; fi
+        sleep .2
+    done
+    title red | grep -F -- '-shift-button'
+}
+released() {
+    local text
+    operator
+    xdotool mouseup 1 keyup Shift_L
+    text=$(title red)
+    echo "$text"
+    [[ $text = red-0-red-* && $text != *-shift* && $text != *-button* ]]
+    state_is "$red" paused
+    action "$red" "$a" '{"kind":"screenshot"}' | jq -e '.error=="paused"'
+    if pgrep -x x11vnc; then return 1; fi
+    no_extra
+}
+click='{"kind":"click","x":800,"y":450,"button":"left"}'
+listeners >"$work/baseline"
+ssh -T -oBatchMode=yes -oStrictHostKeyChecking=yes view-test 'homebased version'
+echo "checking SSH listing"
+SECONDS=0
+homebased desktop list --host view-test
+echo "list took $SECONDS s"
+homebased --json desktop list --host view-test >"$work/list"
+jq -e '(.desktops|length)==2 and all(.desktops[]; .desktop.owner=="manual" and .desktop.seconds_left>0 and .desktop.control=="agent")' "$work/list"
+short_a=$(jq -er --arg id "$a" '.desktops[]|select(.desktop.id==$id)|.short_id' "$work/list")
+short_b=$(jq -er --arg id "$b" '.desktops[]|select(.desktop.id==$id)|.short_id' "$work/list")
+[[ $short_a != "$short_b" ]]
+operator
+touch "$XAUTHORITY"
+xauth add "$DISPLAY" . "$(mcookie)"
+Xvfb "$DISPLAY" -screen 0 1800x1100x24 -nolisten tcp -auth "$XAUTHORITY" -fbdir "$work" >"$work/x.log" 2>&1 &
+viewer_display=$!
+for _ in {1..100}; do if xdpyinfo 2>/dev/null | grep -w XTEST; then break; fi; sleep .2; done
+mkfifo "$work/commands"
+exec 7<>"$work/commands"
+check_titles red-0-red-0 blue-0-blue-0
+watch "$short_a"
+ready "$a" watch
+send "switch bad-id"
+sleep 1
+grep -F "unknown desktop ID" "$work/operator.log"
+[[ $(pixel) = "0 0 255" ]]
+send "switch $short_b"
+ready "$b" watch
+exercise
+check_titles red-0-red-0 blue-0-blue-0
+launch "$blue" "$b" automation '{"executable":"/usr/bin/sleep"}' '["6"]'
+send take
+sleep 2
+grep -F "automation is running" "$work/operator.log"
+state_is "$blue" agent
+for _ in {1..50}; do
+    if session status "$blue" | jq -e '.access.automation==false' >/dev/null; then break; fi
+    sleep .2
+done
+session status "$blue" | jq -e '.access.automation==false'
+screenshot "$blue" "$b"
+old=$(jq -c --argjson event "$click" '.output|{kind:"input",frame,window:.active,event:$event}' "$work/frame")
+echo "trying concurrent takes"
+homebased desktop watch --host view-test "$short_b" <<<take >"$work/second-viewer" 2>&1 &
+second=$!
+send take
+if wait "$second"; then exit 1; fi
+grep -F "already has a viewer" "$work/second-viewer"
+wait_state "$blue" human
+ready "$b" human
+state_is "$blue" human
+action "$blue" "$b" '{"kind":"screenshot"}' | jq -e '.error=="paused"'
+action "$blue" "$b" '{"kind":"launch","mode":"interactive","program":{"executable":"/usr/bin/true"},"args":[]}' | jq -e '.error=="paused"'
+action "$blue" "$b" "$old" | jq -e '.error=="paused"'
+exercise
+check_titles red-0-red-0 blue-1-test-4
+send release
+ready "$b" watch
+state_is "$blue" agent
+action "$blue" "$b" "$old" | jq -e '.error=="stale"'
+screenshot "$blue" "$b"
+fresh=$(jq -c '.output|{kind:"input",frame,window:.active,event:{kind:"key",chord:"End"}}' "$work/frame")
+action "$blue" "$b" "$fresh" | jq -e '.output.kind=="done"'
+send "switch $short_a"
+ready "$a" watch
+check_titles red-0-red-0 blue-1-test-5
+
+echo "hold the current xdotool action, queue another click and take control"
+screenshot "$red" "$a"
+long=$(printf '%0256d' 1)
+input "{\"kind\":\"type\",\"text\":\"$long\"}" >"$work/typing" &
+typing=$!
+for _ in {1..100}; do
+    driver=$(pgrep -P "$helper" -x xdotool || :)
+    if [[ $driver =~ ^[1-9][0-9]*$ ]]; then kill -STOP "$driver"; break; fi
+    sleep .03
+done
+[[ -n $driver ]]
+input "$click" >"$work/queued" &
+queued=$!
+sleep .5
+kill -0 "$queued"
+send take
+wait "$queued"
+jq -e '.error=="paused"' "$work/queued"
+state_is "$red" transferring
+action "$red" "$a" '{"kind":"screenshot"}' | jq -e '.error=="paused"'
+kill -CONT "$driver"
+wait "$typing"
+jq -e '.output.kind=="done"' "$work/typing"
+ready "$a" human
+held
+echo "drop control SSH with Shift and left button held"
+control_pid=$(pgrep -P "$client" -x ssh | while read -r p; do if ! grep -azFxq -- '--stream' "/proc/$p/cmdline"; then echo "$p"; fi; done)
+[[ $control_pid =~ ^[1-9][0-9]*$ ]]
+kill -KILL "$control_pid"
+if wait "$client"; then exit 1; fi
+wait_state "$red" paused
+released
+watch "$short_a"
+ready "$a" watch
+state_is "$red" paused
+send release
+ready "$a" watch
+state_is "$red" agent
+send take
+ready "$a" human
+held
+echo "restart the test daemon during takeover"
+stop
+start
+if wait "$client"; then exit 1; fi
+count 2
+released
+watch "$short_a"
+ready "$a" watch
+send take
+ready "$a" human
+held
+echo "stall operator heartbeat without dropping SSH"
+kill -STOP "$client"
+before=$SECONDS
+sleep 11
+state_is "$red" paused
+(( SECONDS-before <= 15 ))
+kill -CONT "$client"
+if wait "$client"; then exit 1; fi
+released
+watch "$short_a"
+ready "$a" watch
+send take
+ready "$a" human
+send "switch $short_b"
+ready "$b" watch
+state_is "$red" agent
+state_is "$blue" agent
+send take
+ready "$b" human
+quit
+state_is "$blue" agent
+[[ $(title red) = red-0-red-* ]]
+[[ $(title blue) = blue-1-test-5* ]]
+echo "switch and quit released control, no queued click replay"
+# shellcheck source=tests/fixtures/desktop-guest/viewer-transfer
+source ./viewer-transfer
+kill "$viewer_display"
+wait "$viewer_display" || :
+exec 7>&-
+screenshot "$red" "$a"
+frame_hash=$(jq -r .output.png "$work/frame"|sha256sum)
+for _ in {1..10}; do
+    sleep .3
+    screenshot "$red" "$a"
+    if [[ $(jq -r .output.png "$work/frame"|sha256sum) != "$frame_hash" ]]; then break; fi
+done
+[[ $(jq -r .output.png "$work/frame"|sha256sum) != "$frame_hash" ]]
+echo "screenshots changed after viewer shutdown"
+no_extra

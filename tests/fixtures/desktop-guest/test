@@ -149,6 +149,11 @@ close "$red" "$a"
 close "$blue" "$b"
 count 0
 [[ $(cat /tmp/.X90-lock) = foreign ]]
+if [[ -f viewer-proof ]]; then
+    stop
+    echo "viewer proof complete"
+    exit 0
+fi
 if [[ ! -e short ]]; then
     # shellcheck source=tests/fixtures/desktop-guest/headed
     source ./headed

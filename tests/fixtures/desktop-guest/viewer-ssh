@@ -1,0 +1,25 @@
+#!/bin/bash
+# only a fresh disposable guest has this private test account and no NIC
+[[ $(systemd-detect-virt --vm) = qemu && $(hostname) = fixture && $PWD = /opt/fixture && $(id -u) = 0 ]]
+[[ $(ls /sys/class/net) = lo ]]
+ln -s /opt/fixture/homebased /usr/local/bin/homebased
+install -d -m 0755 /run/sshd
+ssh-keygen -q -t ed25519 -N '' -f /run/viewer-host
+ssh-keygen -q -t ed25519 -N '' -f /run/viewer-client
+chmod 644 /run/viewer-client.pub
+install -d -m 0700 -o ubuntu /home/ubuntu/.ssh
+install -m600 -o ubuntu /run/viewer-client /home/ubuntu/.ssh/viewer
+{
+    echo "Host view-test"
+    echo "    HostName 127.0.0.1"
+    echo "    Port 2226"
+    echo "    IdentityFile ~/.ssh/viewer"
+    echo "    IdentitiesOnly yes"
+} >/home/ubuntu/.ssh/config
+echo "[127.0.0.1]:2226 $(cat /run/viewer-host.pub)" >/home/ubuntu/.ssh/known_hosts
+chown ubuntu /home/ubuntu/.ssh/{config,known_hosts}
+/usr/sbin/sshd -f /dev/null -h /run/viewer-host -o ListenAddress=127.0.0.1 -p 2226 \
+    -o PidFile=/run/viewer-sshd.pid -o AuthorizedKeysFile=/run/viewer-client.pub \
+    -o SetEnv=HOMEBASED_HOME=/home/ubuntu/proof/state -o PasswordAuthentication=no \
+    -o DisableForwarding=yes -o UsePAM=yes
+trap 'kill "$(cat /run/viewer-sshd.pid)"' EXIT

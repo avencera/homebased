@@ -61,6 +61,7 @@ done
 check_group "$a"
 check_group "$b"
 cp index.html "$project/"
+if [[ -f viewer-proof ]]; then cat viewer-input.html >>"$project/index.html"; fi
 chromium red "$red" "$a"
 chromium blue "$blue" "$b"
 for color in red blue; do
@@ -74,6 +75,11 @@ done
 sleep 2
 blue_focus=$(xdotool getwindowfocus)
 echo "before viewing"
+if [[ -f viewer-proof ]]; then
+    # shellcheck source=tests/fixtures/desktop-guest/viewer
+    source ./viewer
+    return
+fi
 check red-0-red-0
 screenshot "$blue" "$b"
 screenshot "$red" "$a"

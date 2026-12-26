@@ -59,6 +59,35 @@ fn x<T, E>(r: std::result::Result<T, E>) -> Result<T> {
 }
 
 impl Screen {
+    pub(super) fn release(&mut self) -> Result<()> {
+        use x11rb::protocol::{
+            xproto::{BUTTON_RELEASE_EVENT, KEY_RELEASE_EVENT},
+            xtest::ConnectionExt as _,
+        };
+        self.frame = None;
+        let keys = x(x(self.conn.query_keymap())?.reply())?.keys;
+        let buttons = x(x(self.conn.get_pointer_mapping())?.reply())?.map;
+        let release = |kind, code| {
+            x(x(self
+                .conn
+                .xtest_fake_input(kind, code, 0, self.root, 0, 0, 0))?
+            .check())
+        };
+        for code in self.conn.setup().min_keycode..=self.conn.setup().max_keycode {
+            if keys[usize::from(code / 8)] & (1 << (code % 8)) != 0 {
+                release(KEY_RELEASE_EVENT, code)?;
+            }
+        }
+        // the core pointer mask only covers the first five buttons
+        for button in 1..=buttons.len() {
+            release(
+                BUTTON_RELEASE_EVENT,
+                u8::try_from(button).map_err(|_| Failure::Input)?,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn connect(id: Uuid, display: u16, cookie: &[u8]) -> Result<Option<Self>> {
         use std::io::ErrorKind;
         let stream = match UnixStream::connect(socket(display)) {

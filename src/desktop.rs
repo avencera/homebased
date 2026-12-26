@@ -7,3 +7,4 @@ pub(crate) use policy::{Policy, RawPolicy};
 pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{Owner, Peer, helper, routes};
+pub(crate) mod view;

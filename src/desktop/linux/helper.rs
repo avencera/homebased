@@ -1,4 +1,8 @@
 //! The service owns its display, bus and all child processes. Only this loop drives input
+mod seat;
+use crate::desktop::view;
+use std::collections::VecDeque;
+use tokio::task::JoinSet;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -21,6 +25,7 @@ use super::{
 use crate::desktop::policy::{DEPTH, HEIGHT, WIDTH};
 use crate::error::AppError;
 
+#[derive(Clone)]
 struct Environment {
     runtime: PathBuf,
     scratch: PathBuf,
@@ -197,7 +202,6 @@ struct Helper {
     _lease: File,
     essential: [Child; 3],
     apps: Vec<(LaunchMode, Child)>,
-    control: Control,
 }
 
 fn cookie(env: &Environment) -> Result<[u8; 16]> {
@@ -342,7 +346,6 @@ impl Helper {
                 _lease: lease,
                 essential: [xvfb, bus, wm],
                 apps: Vec::new(),
-                control: Control::Agent,
             });
         }
         Err(Failure::Display)
@@ -359,26 +362,14 @@ impl Helper {
         Ok(())
     }
 
-    fn access(&self) -> Access {
-        Access {
-            control: self.control,
-            viewer: None,
-            automation: self
-                .apps
-                .iter()
-                .any(|(mode, _)| *mode == LaunchMode::Automation),
-        }
+    fn automation(&self) -> bool {
+        self.apps
+            .iter()
+            .any(|(mode, _)| *mode == LaunchMode::Automation)
     }
 
-    async fn execute(&mut self, command: Command) -> Result<Output> {
-        let Command::Act(action) = command else {
-            return Ok(Output::Live {
-                id: self.id,
-                access: self.access(),
-            });
-        };
-        self.access().permit()?;
-        match action {
+    fn prepare(&mut self, action: Action) -> Result<Prepared> {
+        let output = match action {
             Action::Launch {
                 mode,
                 program,
@@ -395,16 +386,13 @@ impl Helper {
                     .map_err(|_| Failure::Launch)?;
                 let pid = child.id();
                 self.apps.push((mode, child));
-                Ok(Output::Launched { pid })
+                Output::Launched { pid }
             }
-            Action::Windows => self.screen.windows(),
-            Action::Screenshot => self.screen.capture(),
+            Action::Windows => self.screen.windows()?,
+            Action::Screenshot => self.screen.capture()?,
             Action::Focus { window } => {
                 self.screen.focus(window)?;
-                self.env
-                    .drive(&["windowactivate", &window.xid.to_string()], None)
-                    .await?;
-                Ok(Output::Done)
+                return Ok(Prepared::Activate(window));
             }
             Action::Input {
                 frame,
@@ -412,44 +400,136 @@ impl Helper {
                 event,
             } => {
                 self.screen.input(frame, window, &event)?;
-                self.env.input(event).await?;
-                Ok(Output::Done)
+                return Ok(Prepared::Input(event));
             }
-        }
-    }
-
-    async fn exchange(&mut self, mut socket: UnixStream) -> Result<()> {
-        if socket.peer_cred()?.uid() != Uid::effective().as_raw() {
-            return Err(Failure::Caller);
-        }
-        let mut secret = [0u8; 32];
-        socket.read_exact(&mut secret).await?;
-        if secret != self.setup.secret {
-            return Err(Failure::Caller);
-        }
-        let mut bytes = Vec::new();
-        (&mut socket).take(2 << 20).read_to_end(&mut bytes).await?;
-        let command = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
-        self.reap()?;
-        let response = self.execute(command).await;
-        socket
-            .write_all(&serde_json::to_vec(&response).map_err(|_| Failure::Invalid)?)
-            .await?;
-        Ok(())
+        };
+        Ok(Prepared::Complete(output))
     }
 
     async fn serve(&mut self) -> Result<()> {
         let pending = self.env.runtime.join("pending");
         let listener = UnixListener::bind(&pending)?;
         fs::rename(pending, self.env.runtime.join("control"))?;
+        let mut seat = seat::Seat::Agent(None);
+        let mut queue = Queue::default();
+        let mut receiving = JoinSet::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
         loop {
             self.reap()?;
-            if let Ok(connection) = timeout(Duration::from_millis(500), listener.accept()).await {
-                let (socket, _) = connection?;
-                let _ = timeout(Duration::from_secs(10), self.exchange(socket)).await;
+            seat.check(self).await?;
+            if queue.running.is_empty() {
+                seat.drained(self, &mut queue);
+                if let Some((socket, action)) = queue.waiting.pop_front() {
+                    if matches!(socket.try_read(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+                    {
+                        let prepared = seat
+                            .access(self.automation())
+                            .permit()
+                            .and_then(|()| self.prepare(action));
+                        let env = self.env.clone();
+                        queue.running.spawn(async move {
+                            let result = async {
+                                match prepared? {
+                                    Prepared::Complete(out) => return Ok(out),
+                                    Prepared::Input(event) => env.input(event).await?,
+                                    Prepared::Activate(window) => {
+                                        env.drive(
+                                            &["windowactivate", &window.xid.to_string()],
+                                            None,
+                                        )
+                                        .await?
+                                    }
+                                }
+                                Ok(Output::Done)
+                            }
+                            .await;
+                            (socket, result)
+                        });
+                    }
+                    continue;
+                }
+            }
+            tokio::select! {
+                _=tick.tick()=>{}
+                Some(done)=queue.running.join_next()=>{
+                    let (reply,result)=done.map_err(|_|Failure::Helper)?;
+                    if result.is_err(){self.screen.release()?;}
+                    queue.respond(reply,result);
+                }
+                Some(_)=queue.writing.join_next()=>{}
+                connection=listener.accept(),if receiving.len()<64=>{
+                    let (socket,_)=connection?;
+                    let secret=self.setup.secret;
+                    receiving.spawn(async move {timeout(Duration::from_secs(3),receive(socket,secret)).await});
+                }
+                Some(message)=receiving.join_next()=>{
+                    let Ok(Ok(Ok((socket,command))))=message else {continue};
+                    self.reap()?;
+                    seat.check(self).await?;
+                    let access=seat.access(self.automation());
+                    match command {
+                        Command::Act(action)=>match access.permit(){
+                            Err(e)=>queue.respond(socket,Err(e)),
+                            Ok(()) if queue.waiting.len()>=16=>queue.respond(socket,Err(Failure::Busy)),
+                            Ok(())=>queue.waiting.push_back((socket,action)),
+                        },
+                        Command::Probe=>queue.respond(socket,Ok(Output::Live{id:self.id,access})),
+                        Command::Control(owner,op)=>seat.control(self,owner,op,socket,&mut queue).await?,
+                        Command::Stream(ticket)=>seat.attach(ticket,socket,self).await?,
+                        Command::Disconnected(ticket)=>{
+                            seat.lost(ticket,self).await?;
+                            queue.respond(socket,Ok(Output::Done));
+                        }
+                        Command::Recover=>{
+                            queue.cancel();
+                            seat.disconnect(self).await?;
+                            queue.respond(socket,Ok(Output::Done));
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+enum Prepared {
+    Complete(Output),
+    Activate(Window),
+    Input(Input),
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<(UnixStream, Action)>,
+    running: JoinSet<(UnixStream, Result<Output>)>,
+    writing: JoinSet<()>,
+}
+
+impl Queue {
+    fn respond(&mut self, mut socket: UnixStream, response: Result<Output>) {
+        self.writing.spawn(async move {
+            let _ = timeout(Duration::from_secs(10), view::write(&mut socket, &response)).await;
+        });
+    }
+
+    fn cancel(&mut self) {
+        while let Some((socket, _)) = self.waiting.pop_front() {
+            self.respond(socket, Err(Failure::Paused));
+        }
+    }
+}
+
+async fn receive(mut socket: UnixStream, secret: [u8; 32]) -> Result<(UnixStream, Command)> {
+    if socket.peer_cred()?.uid() != Uid::effective().as_raw() {
+        return Err(Failure::Caller);
+    }
+    let mut supplied = [0; 32];
+    socket.read_exact(&mut supplied).await?;
+    if supplied != secret {
+        return Err(Failure::Caller);
+    }
+    let command = view::read(&mut socket, 2 << 20).await?;
+    Ok((socket, command))
 }
 
 pub(crate) async fn run(id: Uuid) -> std::result::Result<ExitCode, AppError> {

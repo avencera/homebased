@@ -5,11 +5,13 @@ pub(crate) mod protocol;
 mod screen;
 mod storage;
 mod unit;
+mod viewer;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -57,7 +59,9 @@ impl Connected<IncomingStream<'_, UnixListener>> for Peer {
 }
 
 pub(crate) fn routes() -> Router<AppState> {
-    Router::new().route("/v1/desktop", post(request))
+    Router::new()
+        .route("/v1/desktop", post(request))
+        .route("/v1/desktop/view", post(viewer::upgrade))
 }
 
 async fn request(
@@ -74,7 +78,7 @@ async fn request(
         let Json(request) = body.map_err(|_| Failure::Invalid)?;
         let (reply, rx) = oneshot::channel();
         owner
-            .0
+            .tx
             .try_send(Message {
                 request,
                 received: Instant::now(),
@@ -94,7 +98,10 @@ struct Message {
 }
 
 #[derive(Clone)]
-pub(crate) struct Handle(mpsc::Sender<Message>);
+pub(crate) struct Handle {
+    tx: mpsc::Sender<Message>,
+    state: Arc<tokio::sync::Mutex<Owner>>,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Phase {
@@ -240,6 +247,7 @@ impl Owner {
                     if live.pid != saved.pid || live.group != saved.group {
                         return Err(Failure::Helper);
                     }
+                    live.send(desktop.id, Command::Recover).await?;
                     live.probe(desktop.id).await?;
                     Ok(live)
                 }
@@ -291,15 +299,19 @@ impl Owner {
 
     pub(crate) fn start(self, memory: ActorRef<MemoryMsg>) -> (Handle, impl Future<Output = ()>) {
         let (tx, rx) = mpsc::channel(32);
-        (Handle(tx), self.run(memory, rx))
+        let state = Arc::new(tokio::sync::Mutex::new(self));
+        (
+            Handle {
+                tx,
+                state: state.clone(),
+            },
+            Self::run(Coordinator { state, memory }, rx),
+        )
     }
 
-    async fn run(self, memory: ActorRef<MemoryMsg>, mut rx: mpsc::Receiver<Message>) {
+    async fn run(coordinator: Coordinator, mut rx: mpsc::Receiver<Message>) {
         use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-        let coordinator = &Coordinator {
-            state: tokio::sync::Mutex::new(self),
-            memory,
-        };
+        let coordinator = &coordinator;
         let locks = &crate::daemon::keyed_locks::KeyedLocks::default();
         let mut work = FuturesUnordered::<BoxFuture<'_, ()>>::new();
         let mut tick = tokio::time::interval(Duration::from_secs(3));
@@ -320,13 +332,18 @@ impl Owner {
                         }
                     }
                 }
-                Some(message)=rx.recv(), if work.len()<32=>{
+                Some(message)=rx.recv()=>{
+                    if work.len()>=32 {
+                        let _=message.reply.send(Err(Failure::Busy));
+                        continue;
+                    }
                     work.push(Box::pin(async move {
                         let result=match &message.request {
                             Request::Inventory=>coordinator.state.lock().await.inventory(&coordinator.memory).await,
                             Request::Create{project}=>coordinator.state.lock().await.create(project),
+                            Request::Act{..}=>coordinator.act(message.request).await,
                             Request::Open{token}|Request::End{token}|Request::Status{token}|
-                            Request::Close{token,..}|Request::Keepalive{token,..}|Request::Act{token,..}=>{
+                            Request::Close{token,..}|Request::Keepalive{token,..}=>{
                                 let key=token.key();
                                 let _guard=locks.lock(key).await;
                                 coordinator.handle(key,message.request,message.received).await
@@ -492,11 +509,43 @@ impl Owner {
 /// Session locks span helper calls. The registry lock protects only shared
 /// admission and journal updates, so another display can still respond
 struct Coordinator {
-    state: tokio::sync::Mutex<Owner>,
+    state: Arc<tokio::sync::Mutex<Owner>>,
     memory: ActorRef<MemoryMsg>,
 }
 
 impl Coordinator {
+    // only the helper queues actions, so an operator can revoke pending input
+    async fn act(&self, request: Request) -> Result<Response> {
+        let Request::Act { token, id, action } = request else {
+            return Err(Failure::Invalid);
+        };
+        let key = token.key();
+        let state = self.state.try_lock().map_err(|_| Failure::Busy)?;
+        let binding = &state.registry.sessions[state.index(key)?];
+        let d = binding
+            .desktop
+            .as_ref()
+            .filter(|d| d.id == id)
+            .ok_or(Failure::Stale)?;
+        if binding.boot != state.boot || binding.valid_until <= now() || d.expires <= now() {
+            return Err(Failure::Expired);
+        }
+        let Phase::Ready(service) = &d.phase else {
+            return Ok(Response::Stopping { id });
+        };
+        let service = service.clone();
+        let idle = d.policy.idle;
+        drop(state);
+        let output = service.send(id, Command::Act(action)).await?;
+        let mut state = self.state.lock().await;
+        let i = state.index(key)?;
+        if !matches!(&state.registry.sessions[i].desktop,Some(d) if d.id==id && matches!(d.phase,Phase::Ready(_)) && d.expires>now())
+        {
+            return Err(Failure::Stale);
+        }
+        state.renew(i, idle)?;
+        Ok(Response::Action { output })
+    }
     async fn sweep(&self, key: Session) -> Result<()> {
         let state = self.state.lock().await;
         let b = &state.registry.sessions[state.index(key)?];
@@ -582,8 +631,7 @@ impl Coordinator {
                 Err(Failure::Stale)
             };
         };
-        if let Request::Close { id, .. } | Request::Act { id, .. } | Request::Keepalive { id, .. } =
-            &request
+        if let Request::Close { id, .. } | Request::Keepalive { id, .. } = &request
             && *id != d.id
         {
             return Err(Failure::Stale);
@@ -602,13 +650,6 @@ impl Coordinator {
         let lifetime = policy.lifetime;
         drop(state);
         let seconds = match request {
-            Request::Act { action, .. } => {
-                let output = service.send(id, Command::Act(action)).await?;
-                let mut state = self.state.lock().await;
-                let i = state.index(key)?;
-                state.renew(i, idle)?;
-                return Ok(Response::Action { output });
-            }
             Request::Keepalive { seconds, .. } if seconds > 0 && seconds <= lifetime => seconds,
             Request::Keepalive { .. } => return Err(Failure::Invalid),
             Request::Open { .. } => idle,
