@@ -4,7 +4,7 @@ Use the local desktop socket only for an explicit operator test on an enabled ho
 
 The operator creates a session for one approved project. Keep its token private. Send JSON in the body of a local socket request. Never select a session by project, display, PID, environment variable or desktop ID alone. Never set a shell display or reuse another browser profile.
 
-- Use `status` to inspect the session. Only `open` allocates.
+- Use `status` to inspect the session. Only `open` allocates. If a helper is slow, use `inventory` to check its state and memory claim. Other sessions can continue.
 - Mark scripts that drive the screen as automation. Use an interactive launch for an application a person can drive.
 - Capture a fresh screenshot before each input. Use the active window and frame from that response. If the target changed, check a new frame. Never replay a failed input.
 - Keep arguments, text, tokens, cookies and screenshots out of logs.

@@ -59,8 +59,16 @@ fn x<T, E>(r: std::result::Result<T, E>) -> Result<T> {
 }
 
 impl Screen {
-    pub(super) fn connect(id: Uuid, display: u16, cookie: &[u8]) -> Result<Self> {
-        let (stream, _) = DefaultStream::from_unix_stream(UnixStream::connect(socket(display))?)?;
+    pub(super) fn connect(id: Uuid, display: u16, cookie: &[u8]) -> Result<Option<Self>> {
+        use std::io::ErrorKind;
+        let stream = match UnixStream::connect(socket(display)) {
+            Ok(stream) => stream,
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                return Ok(None);
+            }
+            Err(_) => return Err(Failure::Display),
+        };
+        let (stream, _) = DefaultStream::from_unix_stream(stream).map_err(|_| Failure::Display)?;
         let conn = RustConnection::connect_to_stream_with_auth_info(
             stream,
             0,
@@ -78,12 +86,12 @@ impl Screen {
         {
             return Err(Failure::Display);
         }
-        Ok(Self {
+        Ok(Some(Self {
             root: screen.root,
             conn,
             id,
             frame: None,
-        })
+        }))
     }
 
     fn property(&self, name: &[u8]) -> Result<Vec<u32>> {

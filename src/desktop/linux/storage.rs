@@ -1,6 +1,6 @@
 use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nix::sys::statvfs::statvfs;
@@ -168,7 +168,33 @@ pub(super) fn create(path: &Path) -> Result<()> {
 pub(super) fn remove(path: &Path) -> Result<()> {
     if path.try_exists()? {
         private(path)?;
-        fs::remove_dir_all(path)?;
+        match fs::remove_dir_all(path) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // module caches can contain read-only directories. Only repair
+                // children of a verified private tree after the service is empty
+                writable_children(path)?;
+                fs::remove_dir_all(path)?;
+            }
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
+fn writable_children(root: &Path) -> io::Result<()> {
+    let device = fs::symlink_metadata(root)?.dev();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_dir() && meta.dev() == device && meta.uid() == Uid::effective().as_raw() {
+                if meta.mode() & 0o700 != 0o700 {
+                    fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))?;
+                }
+                dirs.push(entry.path());
+            }
+        }
     }
     Ok(())
 }
@@ -176,6 +202,28 @@ pub(super) fn remove(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_read_only_cache_but_preserve_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("owned");
+        let cache = root.join("modules");
+        let outside = dir.path().join("outside");
+        create(&root).unwrap();
+        create(&cache).unwrap();
+        create(&outside).unwrap();
+        fs::write(cache.join("test"), "a").unwrap();
+        fs::write(outside.join("keep"), "b").unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join("link")).unwrap();
+        for d in [&cache, &outside] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        remove(&root).unwrap();
+        assert!(!root.exists());
+        assert_eq!(fs::read_to_string(outside.join("keep")).unwrap(), "b");
+        assert_eq!(outside.metadata().unwrap().mode() & 0o777, 0o500);
+        fs::set_permissions(outside, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     #[test]
     fn cleanup_preserves_a_replacement_lock() {

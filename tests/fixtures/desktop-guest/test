@@ -129,6 +129,18 @@ b=$(jq -er '.id' "$work/blue")
 [[ $a != "$b" ]]
 count 2
 session open "$third" | jq -e '.error=="capacity"'
+helper=$(systemctl --user show "homebased-desktop-$machine-$a.service" -p MainPID --value)
+[[ $helper =~ ^[1-9][0-9]*$ && $helper -gt 1 ]]
+kill -STOP "$helper"
+session status "$red" >"$work/paused" &
+pending=$!
+sleep .5
+session status "$blue" | jq -e --arg id "$b" '.id==$id and .state=="ready"'
+kill -0 "$pending"
+kill -CONT "$helper"
+wait "$pending"
+jq -e --arg id "$a" '.id==$id and .state=="ready"' "$work/paused"
+echo "blue responded while red helper was stopped"
 if [[ ! -e short ]]; then
     # shellcheck source=tests/fixtures/desktop-guest/visual
     source ./visual

@@ -229,24 +229,34 @@ pub(super) async fn start(id: Uuid, setup: Setup) -> Result<(Service, super::Acc
     };
     match timeout(Duration::from_secs(15), launch).await {
         Ok(Ok(ready)) => Ok(ready),
-        outcome => {
-            let error = match outcome {
-                Err(_) => Failure::Timeout,
-                Ok(Err(e)) => e,
-                Ok(Ok(_)) => unreachable!(),
-            };
-            Err(fs::read(runtime.join("step"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or(error))
-        }
+        Ok(Err(error)) => Err(start_error(&runtime, error)),
+        Err(_) => Err(start_error(&runtime, Failure::Timeout)),
     }
+}
+
+fn start_error(runtime: &Path, error: Failure) -> Failure {
+    if matches!(error, Failure::Helper | Failure::Timeout)
+        || (error == Failure::Unit && runtime.join("failed").exists())
+    {
+        return fs::read(runtime.join("step"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(error);
+    }
+    error
 }
 
 pub(super) async fn stop(machine: MachineId, id: Uuid, known: Option<&Service>) -> Result<()> {
     let unit = name(machine, id);
-    if list(machine).await?.contains(&id) {
-        let info = checked(ctl().args(["show", &unit, "-p", "Transient,ControlGroup"])).await?;
+    let info = match checked(ctl().args(["show", &unit, "-p", "LoadState,Transient,ControlGroup"]))
+        .await
+    {
+        Ok(info) if info.lines().any(|l| l == "LoadState=not-found") => None,
+        Ok(info) => Some(info),
+        Err(_) if !list(machine).await?.contains(&id) => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(info) = info {
         if !info.lines().any(|l| l == "Transient=yes") {
             return Err(Failure::Unit);
         }
@@ -255,21 +265,60 @@ pub(super) async fn stop(machine: MachineId, id: Uuid, known: Option<&Service>) 
             .find_map(|line| line.strip_prefix("ControlGroup="))
             .filter(|p| !p.is_empty())
             .map(|p| PathBuf::from(format!("/sys/fs/cgroup{p}")));
-        checked(ctl().args(["stop", &unit])).await?;
+        if let Err(error) = checked(ctl().args(["stop", &unit])).await
+            && list(machine).await?.contains(&id)
+        {
+            return Err(error);
+        }
         if let Some(group) = group {
-            empty(&group)?;
+            empty(&group).await?;
         }
     }
     if let Some(service) = known {
-        empty(&service.group)?;
+        empty(&service.group).await?;
     }
     Ok(())
 }
 
-fn empty(group: &Path) -> Result<()> {
+async fn empty(group: &Path) -> Result<()> {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match empty_now(group) {
+                Err(Failure::Stopping) => sleep(Duration::from_millis(50)).await,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .map_err(|_| Failure::Stopping)?
+}
+
+fn empty_now(group: &Path) -> Result<()> {
     match fs::read_to_string(group.join("cgroup.events")) {
         Ok(data) if data.lines().any(|line| line == "populated 0") => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !group.try_exists()? => Ok(()),
         _ => Err(Failure::Stopping),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_for_empty_group_and_preserve_daemon_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        fs::write(path.join("step"), br#""display""#).unwrap();
+        assert_eq!(start_error(path, Failure::Limits), Failure::Limits);
+        assert_eq!(start_error(path, Failure::Timeout), Failure::Display);
+        let events = path.join("cgroup.events");
+        fs::write(&events, "populated 1").unwrap();
+        assert_eq!(empty_now(path), Err(Failure::Stopping));
+        let (result, ()) = tokio::join!(empty(path), async {
+            sleep(Duration::from_millis(5)).await;
+            fs::write(events, "populated 0").unwrap();
+        });
+        assert_eq!(result, Ok(()));
     }
 }

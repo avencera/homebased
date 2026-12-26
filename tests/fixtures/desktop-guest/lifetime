@@ -31,6 +31,11 @@ launch "$red" "$c" interactive '{"executable":"/usr/bin/bash"}' '["-c","test -z 
 sleep 1
 grep -x kept "$project/saved"
 echo "retry cleanup when an owned directory becomes inaccessible"
+cache="/build/tmp/hb-$c/modules"
+mkdir "$cache"
+touch "$cache/file"
+ln -s "$project" "$cache/project"
+chmod 500 "$cache"
 chmod 500 "/build/tmp/hb-$c"
 session close "$red" "{\"id\":\"$c\"}" | jq -e '.error=="storage"'
 session status "$red" | jq -e '.state=="stopping"'

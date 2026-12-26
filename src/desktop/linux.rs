@@ -1,5 +1,4 @@
-//! One mailbox serializes allocation, memory grants, actions and teardown
-//! independently of HTTP connection lifetimes
+//! The daemon serializes work per session independently of HTTP connection lifetimes
 
 mod helper;
 pub(crate) mod protocol;
@@ -295,193 +294,128 @@ impl Owner {
         (Handle(tx), self.run(memory, rx))
     }
 
-    async fn run(mut self, memory: ActorRef<MemoryMsg>, mut rx: mpsc::Receiver<Message>) {
+    async fn run(self, memory: ActorRef<MemoryMsg>, mut rx: mpsc::Receiver<Message>) {
+        use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+        let coordinator = &Coordinator {
+            state: tokio::sync::Mutex::new(self),
+            memory,
+        };
+        let locks = &crate::daemon::keyed_locks::KeyedLocks::default();
+        let mut work = FuturesUnordered::<BoxFuture<'_, ()>>::new();
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = tick.tick()=>self.sweep(&memory).await,
-                Some(message) = rx.recv()=>{
-                    let result = self.handle(&memory,message.request,message.received).await;
-                    let _ = message.reply.send(result);
+                _ = tick.tick()=>{
+                    // a pending admission can hold this lock until work.next() runs
+                    let Ok(mut state) = coordinator.state.try_lock() else { continue };
+                    for key in state.active() {
+                        if let Some(guard)=locks.try_lock(key) {
+                            work.push(Box::pin(async move {
+                                let _guard=guard;
+                                if let Err(error)=coordinator.sweep(key).await {
+                                    warn!(?error,"desktop cleanup pending");
+                                }
+                            }));
+                        }
+                    }
                 }
+                Some(message)=rx.recv(), if work.len()<32=>{
+                    work.push(Box::pin(async move {
+                        let result=match &message.request {
+                            Request::Inventory=>coordinator.state.lock().await.inventory(&coordinator.memory).await,
+                            Request::Create{project}=>coordinator.state.lock().await.create(project),
+                            Request::Open{token}|Request::End{token}|Request::Status{token}|
+                            Request::Close{token,..}|Request::Keepalive{token,..}|Request::Act{token,..}=>{
+                                let key=token.key();
+                                let _guard=locks.lock(key).await;
+                                coordinator.handle(key,message.request,message.received).await
+                            }
+                        };
+                        let _=message.reply.send(result);
+                    }));
+                }
+                Some(())=work.next(), if !work.is_empty()=>{}
             }
         }
     }
 
-    async fn sweep(&mut self, memory: &ActorRef<MemoryMsg>) {
+    fn index(&self, key: Session) -> Result<usize> {
+        self.registry
+            .sessions
+            .iter()
+            .position(|b| b.session == key)
+            .ok_or(Failure::Session)
+    }
+
+    fn active(&mut self) -> Vec<Session> {
         let time = now();
-        let mut renewed = false;
-        for i in 0..self.registry.sessions.len() {
-            let binding = &mut self.registry.sessions[i];
-            let Some(d) = &mut binding.desktop else {
-                continue;
-            };
-            let id = d.id;
-            if let Phase::Ready(service) = &d.phase
-                && d.expires > time
-                && binding.valid_until > time
-                && binding.boot == self.boot
-                && let Ok(access) = service.probe(id).await
-            {
-                renewed |= d.observe(time, access, binding.valid_until);
-                if !d.warned && d.warning(time) {
-                    d.warned = true;
-                    warn!(%id, seconds=d.expires-time,"desktop expires soon");
-                }
-                continue;
-            }
-            if let Err(error) = self.stop(i, memory).await {
-                warn!(%id,?error,"desktop cleanup pending");
-            }
-        }
         let count = self.registry.sessions.len();
         self.registry.sessions.retain(|b| {
             b.desktop.is_some()
                 || (b.boot == self.boot && b.valid_until > time && self.policy.is_some())
         });
-        if (renewed || count != self.registry.sessions.len()) && self.save().is_err() {
+        if count != self.registry.sessions.len() && self.save().is_err() {
             warn!("desktop session cleanup could not be saved");
         }
         self.starts
             .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
+        self.registry
+            .sessions
+            .iter()
+            .filter(|b| b.desktop.is_some())
+            .map(|b| b.session)
+            .collect()
     }
 
-    async fn handle(
-        &mut self,
-        memory: &ActorRef<MemoryMsg>,
-        request: Request,
-        received: Instant,
-    ) -> Result<Response> {
-        if matches!(request, Request::Inventory) {
-            let claims_mib = call(memory, |reply| MemoryMsg::DesktopClaims { reply })
-                .await
-                .map_err(|_| Failure::Memory)?;
-            let entries = self
-                .registry
-                .sessions
-                .iter()
-                .filter_map(|binding| {
-                    let desktop = binding.desktop.as_ref()?;
-                    Some(Entry {
-                        id: desktop.id,
-                        unit: desktop.unit.clone(),
-                        project: binding.project.clone(),
-                        expires: desktop.expires,
-                        state: match desktop.phase {
-                            Phase::Starting => Condition::Starting,
-                            Phase::Ready(_) => Condition::Ready,
-                            Phase::Stopping(_) => Condition::Stopping,
-                        },
-                    })
-                })
-                .collect();
-            return Ok(Response::Inventory {
-                entries,
-                claims_mib,
-            });
-        }
-        let policy = self.policy.as_ref().ok_or(Failure::Disabled)?;
-        let key = match &request {
-            Request::Inventory => unreachable!("inventory handled above"),
-            Request::Create { project } => {
-                if !project.is_absolute()
-                    || !project.is_dir()
-                    || self.registry.sessions.len() >= 128
-                {
-                    return Err(Failure::Invalid);
-                }
-                let token = Token::issue()?;
-                self.registry.sessions.push(Binding {
-                    session: token.key(),
-                    project: project.canonicalize()?,
-                    boot: self.boot,
-                    valid_until: now() + i64::from(policy.lifetime),
-                    desktop: None,
-                });
-                self.save()?;
-                return Ok(Response::Created { token });
-            }
-            Request::Open { token }
-            | Request::End { token }
-            | Request::Status { token }
-            | Request::Close { token, .. }
-            | Request::Keepalive { token, .. }
-            | Request::Act { token, .. } => token.key(),
-        };
-        let i = self
+    async fn inventory(&self, memory: &ActorRef<MemoryMsg>) -> Result<Response> {
+        let claims_mib = call(memory, |reply| MemoryMsg::DesktopClaims { reply })
+            .await
+            .map_err(|_| Failure::Memory)?;
+        let entries = self
             .registry
             .sessions
             .iter()
-            .position(|b| b.session == key && b.boot == self.boot)
-            .ok_or(Failure::Session)?;
-        let binding = &self.registry.sessions[i];
-        if matches!(request, Request::End { .. }) {
-            self.registry.sessions[i].valid_until = 0;
-            self.stop(i, memory).await?;
-            self.registry.sessions.remove(i);
-            self.save()?;
-            return Ok(Response::Absent);
-        }
-        if binding.valid_until <= now()
-            || binding.desktop.as_ref().is_some_and(|d| d.expires <= now())
-        {
-            self.stop(i, memory).await?;
-            return Err(Failure::Expired);
-        }
-        if matches!(request, Request::Open { .. }) {
-            // requests already in the mailbox when the launch settled share its outcome
-            if let Some((at, result)) = self.starts.get(&key)
-                && *at >= received
-            {
-                return self.ready(i, (*result)?);
-            }
-            if binding.desktop.is_none() {
-                let result = self.open(i, memory).await;
-                self.starts.insert(key, (Instant::now(), result));
-                return self.ready(i, result?);
-            }
-        }
-        let Some(d) = &binding.desktop else {
-            return if matches!(request, Request::Status { .. }) {
-                Ok(Response::Absent)
-            } else {
-                Err(Failure::Stale)
-            };
-        };
-        if let Request::Close { id, .. } | Request::Act { id, .. } | Request::Keepalive { id, .. } =
-            &request
-            && *id != d.id
-        {
-            return Err(Failure::Stale);
-        }
-        if matches!(request, Request::Close { .. }) {
-            self.stop(i, memory).await?;
-            return Ok(Response::Absent);
-        }
-        let Phase::Ready(service) = &d.phase else {
-            return Ok(Response::Stopping { id: d.id });
-        };
-        let seconds = match request {
-            Request::Act { action, .. } => {
-                let output = service.send(d.id, Command::Act(action)).await?;
-                self.renew(i, d.policy.idle)?;
-                return Ok(Response::Action { output });
-            }
-            Request::Keepalive { seconds, .. } if seconds > 0 && seconds <= policy.lifetime => {
-                seconds
-            }
-            Request::Keepalive { .. } => return Err(Failure::Invalid),
-            Request::Open { .. } => policy.idle,
-            _ => 0,
-        };
-        let access = service.probe(d.id).await?;
-        if seconds > 0 {
-            self.renew(i, seconds)?;
-        }
-        self.ready(i, access)
+            .filter_map(|binding| {
+                let desktop = binding.desktop.as_ref()?;
+                Some(Entry {
+                    id: desktop.id,
+                    unit: desktop.unit.clone(),
+                    project: binding.project.clone(),
+                    expires: desktop.expires,
+                    state: match desktop.phase {
+                        Phase::Starting => Condition::Starting,
+                        Phase::Ready(_) => Condition::Ready,
+                        Phase::Stopping(_) => Condition::Stopping,
+                    },
+                })
+            })
+            .collect();
+        Ok(Response::Inventory {
+            entries,
+            claims_mib,
+        })
     }
 
+    fn create(&mut self, project: &std::path::Path) -> Result<Response> {
+        let policy = self.policy.as_ref().ok_or(Failure::Disabled)?;
+        if !project.is_absolute() || !project.is_dir() || self.registry.sessions.len() >= 128 {
+            return Err(Failure::Invalid);
+        }
+        let token = Token::issue()?;
+        self.registry.sessions.push(Binding {
+            session: token.key(),
+            project: project.canonicalize()?,
+            boot: self.boot,
+            valid_until: now() + i64::from(policy.lifetime),
+            desktop: None,
+        });
+        if let Err(error) = self.save() {
+            self.registry.sessions.pop();
+            return Err(error);
+        }
+        Ok(Response::Created { token })
+    }
     fn renew(&mut self, i: usize, seconds: u32) -> Result<()> {
         let binding = &mut self.registry.sessions[i];
         let d = binding.desktop.as_mut().ok_or(Failure::Stale)?;
@@ -504,7 +438,7 @@ impl Owner {
         })
     }
 
-    async fn open(&mut self, i: usize, memory: &ActorRef<MemoryMsg>) -> Result<Access> {
+    async fn reserve(&mut self, i: usize, memory: &ActorRef<MemoryMsg>) -> Result<(Uuid, Setup)> {
         let policy = self.policy.clone().ok_or(Failure::Disabled)?;
         if self
             .registry
@@ -544,55 +478,213 @@ impl Owner {
             policy,
         };
         binding.desktop = Some(desktop);
-        let result = async {
-            self.save()?;
-            let (service, access) = unit::start(id, setup).await?;
+        if let Err(error) = self.save() {
+            self.registry.sessions[i].desktop = None;
             memory
+                .cast(MemoryMsg::ReleaseDesktop { id })
+                .map_err(|_| Failure::Memory)?;
+            return Err(error);
+        }
+        Ok((id, setup))
+    }
+}
+
+/// Session locks span helper calls. The registry lock protects only shared
+/// admission and journal updates, so another display can still respond
+struct Coordinator {
+    state: tokio::sync::Mutex<Owner>,
+    memory: ActorRef<MemoryMsg>,
+}
+
+impl Coordinator {
+    async fn sweep(&self, key: Session) -> Result<()> {
+        let state = self.state.lock().await;
+        let b = &state.registry.sessions[state.index(key)?];
+        let Some(d) = &b.desktop else { return Ok(()) };
+        let id = d.id;
+        let time = now();
+        let probe = match &d.phase {
+            Phase::Ready(service)
+                if d.expires > time && b.valid_until > time && b.boot == state.boot =>
+            {
+                Some(service.clone())
+            }
+            _ => None,
+        };
+        drop(state);
+        if let Some(service) = probe
+            && let Ok(access) = service.probe(id).await
+        {
+            let mut state = self.state.lock().await;
+            let i = state.index(key)?;
+            let binding = &mut state.registry.sessions[i];
+            let d = binding.desktop.as_mut().ok_or(Failure::Stale)?;
+            let renewed = d.observe(time, access, binding.valid_until);
+            if !d.warned && d.warning(time) {
+                d.warned = true;
+                warn!(%id,seconds=d.expires-time,"desktop expires soon");
+            }
+            if renewed {
+                state.save()?;
+            }
+            return Ok(());
+        }
+        self.stop(key).await
+    }
+
+    async fn handle(&self, key: Session, request: Request, received: Instant) -> Result<Response> {
+        let mut state = self.state.lock().await;
+        let policy = state.policy.as_ref().ok_or(Failure::Disabled)?;
+        let i = state.index(key)?;
+        let binding = &state.registry.sessions[i];
+        if binding.boot != state.boot {
+            return Err(Failure::Session);
+        }
+        if matches!(request, Request::End { .. }) {
+            state.registry.sessions[i].valid_until = 0;
+            state.save()?;
+            drop(state);
+            self.stop(key).await?;
+            let mut state = self.state.lock().await;
+            state.registry.sessions.retain(|b| b.session != key);
+            state.save()?;
+            return Ok(Response::Absent);
+        }
+        if binding.valid_until <= now()
+            || binding.desktop.as_ref().is_some_and(|d| d.expires <= now())
+        {
+            drop(state);
+            self.stop(key).await?;
+            return Err(Failure::Expired);
+        }
+        if matches!(request, Request::Open { .. }) {
+            if let Some((at, result)) = state.starts.get(&key)
+                && *at >= received
+            {
+                return state.ready(i, (*result)?);
+            }
+            if binding.desktop.is_none() {
+                let reservation = state.reserve(i, &self.memory).await;
+                drop(state);
+                let result = match reservation {
+                    Ok((id, setup)) => self.launch(key, id, setup).await,
+                    Err(error) => Err(error),
+                };
+                let mut state = self.state.lock().await;
+                state.starts.insert(key, (Instant::now(), result));
+                return state.ready(state.index(key)?, result?);
+            }
+        }
+        let Some(d) = &binding.desktop else {
+            return if matches!(request, Request::Status { .. }) {
+                Ok(Response::Absent)
+            } else {
+                Err(Failure::Stale)
+            };
+        };
+        if let Request::Close { id, .. } | Request::Act { id, .. } | Request::Keepalive { id, .. } =
+            &request
+            && *id != d.id
+        {
+            return Err(Failure::Stale);
+        }
+        if matches!(request, Request::Close { .. }) {
+            drop(state);
+            self.stop(key).await?;
+            return Ok(Response::Absent);
+        }
+        let Phase::Ready(service) = &d.phase else {
+            return Ok(Response::Stopping { id: d.id });
+        };
+        let id = d.id;
+        let service = service.clone();
+        let idle = d.policy.idle;
+        let lifetime = policy.lifetime;
+        drop(state);
+        let seconds = match request {
+            Request::Act { action, .. } => {
+                let output = service.send(id, Command::Act(action)).await?;
+                let mut state = self.state.lock().await;
+                let i = state.index(key)?;
+                state.renew(i, idle)?;
+                return Ok(Response::Action { output });
+            }
+            Request::Keepalive { seconds, .. } if seconds > 0 && seconds <= lifetime => seconds,
+            Request::Keepalive { .. } => return Err(Failure::Invalid),
+            Request::Open { .. } => idle,
+            _ => 0,
+        };
+        let access = service.probe(id).await?;
+        let mut state = self.state.lock().await;
+        let i = state.index(key)?;
+        if seconds > 0 {
+            state.renew(i, seconds)?;
+        }
+        state.ready(i, access)
+    }
+
+    async fn launch(&self, key: Session, id: Uuid, setup: Setup) -> Result<Access> {
+        let result = async {
+            let (service, access) = unit::start(id, setup).await?;
+            self.memory
                 .cast(MemoryMsg::DesktopGroup {
                     id,
                     group: service.group.clone(),
                 })
                 .map_err(|_| Failure::Memory)?;
-            let desktop = self.registry.sessions[i]
+            let mut state = self.state.lock().await;
+            let i = state.index(key)?;
+            let desktop = state.registry.sessions[i]
                 .desktop
                 .as_mut()
                 .ok_or(Failure::Journal)?;
+            if desktop.expires <= now() {
+                return Err(Failure::Expired);
+            }
             desktop.phase = Phase::Ready(service);
-            self.save()?;
+            state.save()?;
             Ok(access)
         }
         .await;
         if let Err(error) = result {
             warn!(%id,?error,"desktop startup failed");
-            if let Err(error) = self.stop(i, memory).await {
+            if let Err(error) = self.stop(key).await {
                 warn!(%id,?error,"desktop cleanup pending");
             }
         }
         result
     }
 
-    async fn stop(&mut self, i: usize, memory: &ActorRef<MemoryMsg>) -> Result<()> {
-        self.starts.remove(&self.registry.sessions[i].session);
-        let Some(desktop) = self.registry.sessions[i].desktop.as_mut() else {
+    async fn stop(&self, key: Session) -> Result<()> {
+        let mut state = self.state.lock().await;
+        state.starts.remove(&key);
+        let Ok(i) = state.index(key) else {
+            return Ok(());
+        };
+        let Some(desktop) = state.registry.sessions[i].desktop.as_mut() else {
             return Ok(());
         };
         let id = desktop.id;
         desktop.phase = Phase::Stopping(desktop.service().cloned());
         let stopping = desktop.clone();
-        self.save()?;
-        unit::stop(self.machine, id, stopping.service()).await?;
+        state.save()?;
+        let machine = state.machine;
+        drop(state);
+        unit::stop(machine, id, stopping.service()).await?;
         storage::clear_display(id)?;
         storage::remove(&storage::runtime(id))?;
         stopping.policy.storage.mounted()?;
-        let removed =
-            tokio::task::spawn_blocking(move || storage::remove(&storage::scratch(id))).await;
-        removed.map_err(|_| Failure::Storage)??;
-        self.registry.sessions[i].desktop = None;
-        if let Err(e) = self.save() {
-            self.registry.sessions[i].desktop = Some(stopping);
+        tokio::task::spawn_blocking(move || storage::remove(&storage::scratch(id)))
+            .await
+            .map_err(|_| Failure::Storage)??;
+        let mut state = self.state.lock().await;
+        let i = state.index(key)?;
+        state.registry.sessions[i].desktop = None;
+        if let Err(e) = state.save() {
+            state.registry.sessions[i].desktop = Some(stopping);
             return Err(e);
         }
-        memory
+        self.memory
             .cast(MemoryMsg::ReleaseDesktop { id })
             .map_err(|_| Failure::Memory)
     }
@@ -606,6 +698,29 @@ fn now() -> i64 {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn failed_create_does_not_consume_a_session_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owner = Owner {
+            policy: Config::parse(include_str!("../../tests/fixtures/homebased-desktop.toml"))
+                .unwrap()
+                .desktop,
+            machine: MachineId::new(),
+            boot: Uuid::now_v7(),
+            journal: dir.path().join("missing/desktops.json"),
+            registry: Registry::default(),
+            starts: HashMap::new(),
+        };
+        assert!(matches!(owner.create(dir.path()), Err(Failure::Journal)));
+        assert!(owner.registry.sessions.is_empty());
+        owner.journal = dir.path().join("desktops.json");
+        assert!(matches!(
+            owner.create(dir.path()),
+            Ok(Response::Created { .. })
+        ));
+        assert_eq!(owner.registry.sessions.len(), 1);
+    }
 
     #[test]
     fn idle_renewal_cannot_shorten_keepalive_or_extend_lifetime() {

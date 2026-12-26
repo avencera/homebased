@@ -23,7 +23,7 @@ pub mod fleet_view;
 mod gpu_idle;
 pub(crate) mod idle_compaction;
 mod inspection;
-mod keyed_locks;
+pub(crate) mod keyed_locks;
 mod lease_guard;
 mod local_submit;
 pub(crate) mod message_receiver;

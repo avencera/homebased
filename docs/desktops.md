@@ -31,6 +31,8 @@ Send JSON by POST to `/v1/desktop` on the daemon's mode 0600 Unix socket. The ke
 
 The token is a capability. The daemon saves its digest. Manual sessions end on reboot or after the configured lifetime from creation. A ready reply includes `id`, Unix expiry seconds, a warning flag, control state, automation activity and any storage block on launch. Errors have `state` set to `error` and a short `error` code such as `session`, `capacity`, `memory`, `expired`, `stale`, `paused` or `launch`.
 
+The daemon processes one operation at a time for each session. Concurrent opens for one session share the start result. While one helper starts or waits for input, you can use the other desktop. Use `inventory` to check for `starting`, `ready` and `stopping` desktops without waiting for a helper to respond.
+
 ### Actions
 
 Set `kind` on each action. Pass arguments as individual strings. The helper starts programs in the session's project with a small environment, software graphics, private bus, X cookie, home, XDG directories and temporary files.
@@ -44,4 +46,4 @@ Set `kind` on each action. Pass arguments as individual strings. The helper star
 
 Copy wanted output into the project before closing. The service owns the helper, Xvfb, Openbox, bus and applications. The daemon writes the session and deadline to `desktops.json` under its state directory before launch. Keep this private file intact. The runtime directory is under the user runtime path and the disposable home is under `/build/tmp`. Xvfb uses standard local X sockets with cookie authentication. It has no TCP listener.
 
-On restart, the daemon restores reservations before admitting jobs. It checks the Linux boot ID, service, cgroup limits and authenticated helper. Unmatched managed services stop. A stopping desktop holds capacity and memory until the group is empty and its files are gone. If cleanup stalls, check the user manager and the configured build mount. Restore the correct disk or directory permissions and let the daemon retry. Never remove another display's lock.
+On restart, the daemon restores reservations before admitting jobs. It checks the Linux boot ID, service, cgroup limits and authenticated helper. Unmatched managed services stop. A stopping desktop holds capacity and memory until the group is empty and its files are gone. Cleanup handles read-only cache directories inside the private tree. The top directory must still belong to the service user and have mode 0700. If cleanup stalls, check the user manager and the configured build mount. Restore the correct disk or directory permissions and let the daemon retry. Never remove another display's lock.
