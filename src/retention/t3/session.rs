@@ -166,42 +166,13 @@ pub(super) fn command_id(pass: Uuid, thread: &str) -> String {
 fn require_purging_server(descriptor: &ServerDescriptor) -> Result<(), String> {
     let (major, minor, patch) = PURGING_SERVER;
     match descriptor.server_version.as_deref() {
-        Some(version) if purges(version) => Ok(()),
+        Some(_) if descriptor.at_least(PURGING_SERVER) => Ok(()),
         Some(version) => Err(format!(
             "T3 {version} does not purge a deleted thread; {major}.{minor}.{patch} or later does"
         )),
         None => Err(format!(
             "T3 reports no server version; {major}.{minor}.{patch} or later purges a deleted thread"
         )),
-    }
-}
-
-/// Whether the T3 release `version` is [`PURGING_SERVER`] or later
-///
-/// A pre-release of that very release may predate the purge, and a version
-/// that does not parse proves nothing, so neither counts
-fn purges(version: &str) -> bool {
-    let core = version.split_once('+').map_or(version, |(core, _)| core);
-    let (release, pre) = match core.split_once('-') {
-        Some((release, pre)) => (release, Some(pre)),
-        None => (core, None),
-    };
-    let parts: Vec<Option<u64>> = release
-        .split('.')
-        .map(|part| {
-            part.bytes()
-                .all(|byte| byte.is_ascii_digit())
-                .then(|| part.parse().ok())
-                .flatten()
-        })
-        .collect();
-    let [Some(major), Some(minor), Some(patch)] = parts[..] else {
-        return false;
-    };
-    match (major, minor, patch).cmp(&PURGING_SERVER) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Equal => pre.is_none(),
-        std::cmp::Ordering::Less => false,
     }
 }
 

@@ -83,6 +83,37 @@ pub(crate) struct ServerDescriptor {
     pub(crate) server_version: Option<String>,
 }
 
+impl ServerDescriptor {
+    /// Whether the running server reports at least this stable release
+    pub(crate) fn at_least(&self, minimum: (u64, u64, u64)) -> bool {
+        let Some(version) = self.server_version.as_deref() else {
+            return false;
+        };
+        let core = version.split_once('+').map_or(version, |(core, _)| core);
+        let (release, pre) = match core.split_once('-') {
+            Some((release, pre)) => (release, Some(pre)),
+            None => (core, None),
+        };
+        let parts: Vec<Option<u64>> = release
+            .split('.')
+            .map(|part| {
+                part.bytes()
+                    .all(|byte| byte.is_ascii_digit())
+                    .then(|| part.parse().ok())
+                    .flatten()
+            })
+            .collect();
+        let [Some(major), Some(minor), Some(patch)] = parts[..] else {
+            return false;
+        };
+        match (major, minor, patch).cmp(&minimum) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => pre.is_none(),
+            std::cmp::Ordering::Less => false,
+        }
+    }
+}
+
 /// Live T3 server identity from `server-runtime.json`
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ServerTarget {

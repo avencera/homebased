@@ -277,11 +277,11 @@ mod tests {
     use super::message_id;
     use crate::t3::test_support::{
         FakeResponse, FakeT3Server, Fixture, SESSION_ID, T3_THREAD_ID, V2State, dispatched,
-        live_pid, ticket,
+        live_pid, rpc_exit, ticket,
     };
     use crate::t3::{
-        ProviderThread, ResumeMemory, TurnStart, WakeOutcome, compact_thread,
-        resume_finished_queues, wake_thread_checked,
+        ProviderThread, ResumeMemory, TurnStart, WakeOutcome, compact_thread, scan_queues,
+        wake_thread_checked,
     };
 
     const EVENT: &str = "HOMEBASED_EVENT {\"event\":\"TASK_SUCCEEDED\"}";
@@ -292,6 +292,25 @@ mod tests {
 
     /// Hold run `ordinal`, whose message is `id` with `payload`
     fn hold(state: &V2State, ordinal: i64, id: &str, payload: &Value) {
+        queue_entry(
+            state,
+            ordinal,
+            id,
+            payload,
+            "queued",
+            json!({"queueHeld": true}),
+        );
+    }
+
+    fn queue_entry(
+        state: &V2State,
+        ordinal: i64,
+        id: &str,
+        payload: &Value,
+        status: &str,
+        mut run: Value,
+    ) {
+        run["userMessageId"] = json!(id);
         state.execute(
             "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, payload_json)
              VALUES (?1, ?2, ?3)",
@@ -300,12 +319,13 @@ mod tests {
         state.execute(
             "INSERT INTO orchestration_v2_projection_runs
              (run_id, thread_id, ordinal, status, payload_json)
-             VALUES (?1, ?2, ?3, 'queued', ?4)",
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![
-                format!("held-{ordinal}"),
+                format!("run-{ordinal}"),
                 T3_THREAD_ID,
                 ordinal,
-                json!({ "userMessageId": id, "queueHeld": true }).to_string()
+                status,
+                run.to_string()
             ],
         );
     }
@@ -519,12 +539,104 @@ mod tests {
         let server = FakeT3Server::start(Some(2), vec![ticket(), dispatched()]);
         let fixture = Fixture::empty(Some(&server), live_pid());
         arrange(&state(&fixture));
-        let resumed = resume_finished_queues(&fixture.env, &mut ResumeMemory::default()).unwrap();
+        let resumed = scan_queues(&fixture.env, &mut ResumeMemory::default()).unwrap();
         let types = commands(&server)
             .iter()
             .map(|command| command["type"].clone())
             .collect();
         (resumed, types, server.requests().len())
+    }
+
+    fn event_run(state: &V2State, ordinal: i64, status: &str, position: i64) {
+        let text = format!(r#"HOMEBASED_EVENT {{"event":"TASK_SUCCEEDED","seq":{ordinal}}}"#);
+        let id = message_id(T3_THREAD_ID, &text);
+        queue_entry(
+            state,
+            ordinal,
+            &id,
+            &json!({
+                "text": text, "createdBy": "user", "creationSource": "server"
+            }),
+            status,
+            json!({"queuePosition": position}),
+        );
+    }
+
+    #[test]
+    fn a_busy_event_turn_takes_only_the_events_at_the_front_in_queue_order() {
+        let server = FakeT3Server::start(Some(2), vec![ticket(), dispatched(), dispatched()]);
+        let fixture = Fixture::empty(Some(&server), live_pid());
+        let state = state(&fixture);
+        event_run(&state, 1, "running", 0);
+        event_run(&state, 2, "queued", 2);
+        event_run(&state, 3, "queued", 1);
+        // a pasted event is a person's message even when more events follow
+        queue_entry(
+            &state,
+            4,
+            "typed",
+            &json!({"text": EVENT, "createdBy": "user", "creationSource": "mobile"}),
+            "queued",
+            json!({}),
+        );
+        event_run(&state, 5, "queued", 5);
+
+        scan_queues(&fixture.env, &mut ResumeMemory::default()).unwrap();
+        let sent = commands(&server);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        for (command, queued) in sent.iter().zip(["run-3", "run-2"]) {
+            assert_eq!(command["type"], "queued-message.promote-to-steer");
+            assert_eq!(command["threadId"], T3_THREAD_ID);
+            assert_eq!(command["targetRunId"], "run-1");
+            assert_eq!(command["queuedRunId"], queued);
+            assert_eq!(command["unattended"], true);
+        }
+        assert_ne!(sent[0]["commandId"], sent[1]["commandId"]);
+    }
+
+    #[test]
+    fn a_refusal_leaves_the_rest_of_the_event_queue_alone() {
+        let refused = FakeResponse::WebSocket(vec![rpc_exit(json!({
+            "_tag": "Failure",
+            "cause": [{"_tag": "Fail", "error": {"_tag": "OrchestrationV2DispatchCommandError"}}]
+        }))]);
+        let server = FakeT3Server::start(Some(2), vec![ticket(), refused, dispatched()]);
+        let fixture = Fixture::empty(Some(&server), live_pid());
+        let state = state(&fixture);
+        event_run(&state, 1, "running", 0);
+        event_run(&state, 2, "queued", 1);
+        event_run(&state, 3, "queued", 2);
+        scan_queues(&fixture.env, &mut ResumeMemory::default()).unwrap();
+        let sent = commands(&server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["queuedRunId"], "run-2");
+    }
+
+    #[test]
+    fn routine_events_wait_for_other_work_stops_and_holds() {
+        let sent = scan_types(|state| {
+            executed(state, 1, "work", "running", "keep working");
+            event_run(state, 2, "queued", 1);
+        });
+        assert_eq!(sent, (0, vec![], 0));
+
+        let sent = scan_types(|state| {
+            event_run(state, 1, "running", 0);
+            event_run(state, 2, "queued", 1);
+            state.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items
+                 VALUES ('stop', ?1, 'run-1', 'run_interrupt_request', 'pending')",
+                [T3_THREAD_ID],
+            );
+        });
+        assert_eq!(sent, (0, vec![], 0));
+
+        let sent = scan_types(|state| {
+            event_run(state, 1, "running", 0);
+            event_run(state, 2, "queued", 1);
+            hold_event(state, 3);
+        });
+        assert_eq!(sent, (0, vec![], 0));
     }
 
     #[test]
@@ -607,7 +719,7 @@ mod tests {
         executed(&state, 1, "first", "completed", "work");
         hold_event(&state, 2);
         let mut memory = ResumeMemory::default();
-        let mut scan = || resume_finished_queues(&fixture.env, &mut memory).unwrap();
+        let mut scan = || scan_queues(&fixture.env, &mut memory).unwrap();
 
         // T3 may not have seen a command it did not answer
         assert_eq!(scan(), 0);

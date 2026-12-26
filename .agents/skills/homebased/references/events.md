@@ -32,6 +32,8 @@ If the target thread is running a turn, delivery depends on event urgency (idle 
 - **Steers into the running turn** (read at next tool call): alerts (`TASK_CHECK_DUE`, `TASK_MEMORY_REVIEW`, `JOB_ATTENTION`, `JOB_BLOCKED`, `JOB_CHECK_DUE`, first `JOB_GPU_IDLE` of an episode), `--notify` `TASK_REPORTED`, `THREAD_CONTEXT_OVER`, `THREAD_STALLED`, and `SERVICE_EXITED`.
 - **Queues until the turn ends**: final events, `TASK_WAITING`, `JOB_PREEMPTED`, `JOB_GPU_IDLE` reminders, and `THREAD_WATCH_ENDED`.
 
+On T3 Code 0.1.17 or later, a turn started by a Homebased event can also receive consecutive events from the front of the queue. The daemon checks once a minute. Handle each event in order. A message ends the group.
+
 ## Event table
 
 | `event` | `next_action` | What happened | Do this |

@@ -41,6 +41,7 @@
 //! entry points bridge onto the daemon's runtime or a dedicated bridge runtime
 
 mod client;
+mod event_batch;
 mod git;
 mod held;
 mod hold;
@@ -847,31 +848,34 @@ pub(crate) fn end_leftover_holds(env: &T3Env) -> Result<usize, String> {
     })?
 }
 
-/// Resume held T3 queues that hold only unattended messages and whose thread's
-/// latest run completed, and return how many T3 resumed
+/// Resume eligible holds and join consecutive events to a running event turn
 ///
-/// With nothing to resume this is one indexed read and no request. See [`held`]
-pub(crate) fn resume_finished_queues(
-    env: &T3Env,
-    memory: &mut ResumeMemory,
-) -> Result<usize, String> {
+/// Returns the number of held queues resumed
+pub(crate) fn scan_queues(env: &T3Env, memory: &mut ResumeMemory) -> Result<usize, String> {
     let state = state_path(&env.userdata());
     if !state.is_file() {
         return Ok(0);
     }
     let queues = held::finished(&state, memory)?;
-    if queues.is_empty() {
+    let batches = event_batch::pending(&state)?;
+    if queues.is_empty() && batches.is_empty() {
         return Ok(0);
     }
 
     // a copy, so an unreachable T3 does not lose what was already tried
     let mut tried = memory.clone();
     let (tried, resumed) = with_client_blocking(env, move |client| async move {
-        client
+        let server = client
             .check_server()
             .await
             .map_err(|failure| failure.detail())?;
         let resumed = held::release_finished(&client, queues, &mut tried).await;
+        // older servers may ignore the unattended safeguard
+        if server.at_least((0, 1, 17)) {
+            for batch in batches {
+                batch.deliver(&client).await;
+            }
+        }
         Ok::<_, String>((tried, resumed))
     })??;
     *memory = tried;

@@ -146,7 +146,7 @@ async fn serve(
     if path.starts_with("/.well-known/t3/environment") {
         let body = protocol.map_or_else(
             || json!({ "serverVersion": "0.0.42" }),
-            |protocol| json!({ "orchestrationProtocolVersion": protocol }),
+            |protocol| json!({ "orchestrationProtocolVersion": protocol, "serverVersion": "0.1.17" }),
         );
         let _ = respond(&mut stream, 200, &body.to_string()).await;
         return;

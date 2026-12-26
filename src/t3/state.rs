@@ -1522,6 +1522,10 @@ mod tests {
                 "SEARCH r USING INDEX orchestration_v2_projection_runs_recovery_idx (status=?)",
             ),
             (
+                crate::t3::event_batch::BATCH_SQL,
+                "SEARCH q USING INDEX orchestration_v2_projection_runs_recovery_idx (status=?)",
+            ),
+            (
                 HELD_SQL,
                 "SEARCH r USING INDEX orchestration_v2_projection_runs_thread_status_idx (thread_id=? AND status=?)",
             ),

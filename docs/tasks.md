@@ -327,8 +327,9 @@ A daemon stop waits up to 10 seconds for a callback send under way to
 save its result. Callback delivery can still repeat after a crash or a send
 that outlasts that wait, so use the event identity to ignore duplicates.
 
-An event for a thread that is running a turn waits for that turn to end. Only
-the events that need action before then steer into the running turn: the
+Routine events wait for the current turn to end. In T3, a turn that started
+with a Homebased event can also take [consecutive queued events](t3.md#delivery).
+Events that need action steer into any running turn. These include the
 alerts (`TASK_CHECK_DUE`, `TASK_MEMORY_REVIEW`, `JOB_ATTENTION`, `JOB_BLOCKED`,
 `JOB_CHECK_DUE`, and the first `JOB_GPU_IDLE` of an idle episode), a
 `--notify` report's `TASK_REPORTED`, `THREAD_CONTEXT_OVER`, `THREAD_STALLED`,

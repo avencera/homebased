@@ -8,8 +8,8 @@
 //! tasks, and an interactive thread waiting on the user alike. A terminal
 //! session has no T3 thread to send `/compact` to, so it compacts itself
 //!
-//! The same loop first resumes held T3 queues whose thread has moved on; see
-//! [`resume_finished_queues`]. It then finishes child-thread reports and their
+//! The same loop first resumes eligible holds and batches queued T3 events
+//! with [`scan_queues`]. It then finishes child-thread reports and their
 //! settles, checks every `homebased thread watch`, and stops the services whose
 //! owner's T3 thread is done
 
@@ -30,9 +30,7 @@ use super::thread_api::local_sources;
 use super::thread_api::watch_scan::{self, WatchMemory};
 use crate::callback::stale_context::ContextUse;
 use crate::domain::ThreadId;
-use crate::t3::{
-    Freshness, ResumeMemory, T3Env, WakeOutcome, compact_thread, resume_finished_queues,
-};
+use crate::t3::{Freshness, ResumeMemory, T3Env, WakeOutcome, compact_thread, scan_queues};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -72,7 +70,7 @@ pub(super) async fn run(state: AppState) {
     loop {
         tick.tick().await;
         // first, so a thread with work to resume is not compacted as idle
-        resumed = resume_queues(resumed).await;
+        resumed = scan_t3_queues(resumed).await;
         // before the idle compactions, so no compaction adds a run ahead of a
         // child's settle, and before the watches, so a child it settles ends
         // its watch this scan
@@ -106,17 +104,17 @@ pub(super) async fn run(state: AppState) {
     }
 }
 
-/// Resume held T3 queues off the async runtime, handing `memory` back
-async fn resume_queues(mut memory: ResumeMemory) -> ResumeMemory {
+/// Scan T3 queues off the async runtime, handing `memory` back
+async fn scan_t3_queues(mut memory: ResumeMemory) -> ResumeMemory {
     let scanned = tokio::task::spawn_blocking(move || {
-        if let Err(error) = resume_finished_queues(&T3Env::from_env(), &mut memory) {
-            warn!("held T3 queue scan: {error}");
+        if let Err(error) = scan_queues(&T3Env::from_env(), &mut memory) {
+            warn!("T3 queue scan: {error}");
         }
         memory
     })
     .await;
     scanned.unwrap_or_else(|error| {
-        warn!("held T3 queue scan join: {error}");
+        warn!("T3 queue scan join: {error}");
         ResumeMemory::default()
     })
 }
