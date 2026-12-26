@@ -857,6 +857,28 @@ fn assert_no_task_events(store: &Store, task: TaskId) {
 }
 
 #[test]
+fn a_lost_report_after_worker_exit_is_a_cas_miss_even_after_cleanup() {
+    let fixture = Fixture::new();
+    let job = fixture.submit(Priority::Medium);
+    let run = fixture.start(job, "gpu0", Utc::now());
+    fixture.exit(&run, ExitReason::Exit { code: 0 });
+    let report_lost = || {
+        fixture
+            .store
+            .cas_status(run.task, ProcessStatus::Running, ProcessStatus::Lost)
+    };
+    assert!(report_lost().unwrap().is_none());
+    fixture.clean("gpu0");
+    assert!(report_lost().unwrap().is_none());
+    assert_eq!(
+        fixture.store.require_task(run.task).unwrap().status(),
+        ProcessStatus::Succeeded
+    );
+    assert_eq!(fixture.job(job).state, JobState::Succeeded);
+    assert_eq!(fixture.events(job), [JobEventKind::JobSucceeded]);
+}
+
+#[test]
 fn a_late_terminal_commit_of_an_old_run_changes_nothing() {
     let fixture = Fixture::new();
     let job = fixture.submit(Priority::Medium);

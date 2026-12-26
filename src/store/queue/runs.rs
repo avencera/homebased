@@ -580,7 +580,6 @@ impl Store {
         worker_thread: Option<ThreadId>,
     ) -> Result<Option<TaskRow>, AppError> {
         check_status_transition(from, ProcessStatus::Lost)?;
-        let (run, job) = self.run_for_task(task)?;
         let updated = self.conn.execute(
             "UPDATE tasks SET status = 'lost', updated_at = ?1,
                 worker_thread = COALESCE(?2, worker_thread)
@@ -595,6 +594,9 @@ impl Store {
         if updated != 1 {
             return Ok(None);
         }
+        // only the CAS winner still owns a live run; cleanup may already have
+        // removed it for the loser
+        let (run, job) = self.run_for_task(task)?;
         let class = classify(
             RunEnd::Lost,
             stop_cause(&run.phase),
