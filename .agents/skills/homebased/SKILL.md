@@ -16,4 +16,5 @@ Open only the matching guide. In T3, read [T3](references/t3.md) before submitti
 - GPU work → [resource queue](references/resource-queue.md) only. Keep CPU stages separate.
 - Offloaded builds and tests → [CI queue](references/ci-queue.md). Use [pools](references/pools.md) for cloud batches.
 - [Threads](references/threads.md), [messages](references/messages.md), [Fleet](references/fleet.md).
+- For a private Linux desktop test, read [desktops](references/desktops.md).
 - [Errors](references/errors.md) or [setup](references/setup.md). Use `homebased status` to inspect the daemon. Stop or restart it only through `homebased daemon`.

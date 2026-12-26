@@ -95,6 +95,7 @@ homebased service start --name api --port 8787 -- pnpm dev
 | [Install and configure](docs/install.md) | Install options, the daemon, config file, dashboard over HTTPS, push notifications, keeping a Mac awake, updates |
 | [Tasks](docs/tasks.md) | Task specs, agent and container workloads, chaining, events, inspecting and cancelling |
 | [Services](docs/services.md) | Dev servers and other long-lived processes |
+| [Private Linux desktops](docs/desktops.md) | Operator-created sessions, screenshots, input, memory limits and recovery |
 | [Host memory](docs/memory.md) | Holding tasks until there's enough RAM |
 | [GPU queue](docs/resource-queue.md) | Priorities, preemption, idle alerts |
 | [CI queue](docs/ci-queue.md) | Build and test slots across machines ([design](docs/ci-queue-design.md)) |

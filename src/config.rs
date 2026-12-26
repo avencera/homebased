@@ -123,6 +123,9 @@ pub struct Config {
     pub ci: crate::queue::ci::CiConfig,
     /// Host memory admission of work with a declared peak, from `[memory]`
     pub memory: MemoryConfig,
+    /// Optional private desktops managed by hostctl
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) desktop: Option<crate::desktop::Policy>,
     /// What finished output the daemon prunes, and when, from `[retention]`
     pub retention: crate::retention::RetentionConfig,
     /// How this daemon reaches cloudlease to run pools, from `[pools]`;
@@ -445,6 +448,7 @@ struct RawConfig {
     ci: RawCi,
     #[serde(default)]
     memory: RawMemory,
+    desktop: Option<crate::desktop::RawPolicy>,
     #[serde(default)]
     retention: RawRetention,
     #[serde(default)]
@@ -1488,6 +1492,7 @@ impl RawConfig {
         let dashboard = self.dashboard.validate()?;
         let ci = self.ci.validate()?;
         let memory = self.memory.validate()?;
+        let desktop = self.desktop.map(|raw| raw.parse(memory.bar)).transpose()?;
         let retention = self.retention.validate()?;
         let pools = self.pools.map(RawPools::validate).transpose()?;
         let temporary = self.temporary.map(RawTemporary::validate).transpose()?;
@@ -1526,6 +1531,7 @@ impl RawConfig {
             dashboard,
             ci,
             memory,
+            desktop,
             retention,
             pools,
             temporary,

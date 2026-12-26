@@ -208,3 +208,7 @@ unit instead of writing the old one back. Lines it drops are logged. Keep
 settings of your own, such as `MemoryMax`, in a drop-in like
 `~/.config/systemd/user/homebased.service.d/memory-cap.conf`; neither this
 refresh nor `daemon install` touches drop-ins.
+
+## Desktop services
+
+An enabled [private desktop](desktops.md) needs an immediate grant after existing job and task reservations. A sibling service normally falls outside the daemon gauge, so the full hard limit stays reserved through cleanup. With a parent gauge, measured desktop use offsets the reservation. A restart restores these claims before the queue starts. The default two 3072 MiB desktops can reserve 6 GiB in total.

@@ -1,0 +1,49 @@
+#!/bin/bash
+# run phase 2 assertions in separate, fresh cgroups
+inspect() {
+    local kind=$1 exe=$2 group=$3 pid label args main=0 renderer=0
+    local version=pw-1.65.2-electron-45.8.2
+    while read -r pid; do
+        [[ $(readlink "/proc/$pid/exe" || true) = "/opt/hostctl/playwright/$version/$exe" ]] || continue
+        args=$(tr '\0 ' '\n' <"/proc/$pid/cmdline")
+        label=$(cat "/proc/$pid/attr/current")
+        if grep -qx -- '--type=renderer' <<<"$args"; then
+            echo "renderer $pid $label"
+            grep -E '^(NSpid|Seccomp|NoNewPrivs|Seccomp_filters):' "/proc/$pid/status"
+            awk '/^NSpid:/ {ns=(NF>=3)} /^NoNewPrivs:/ {p=($2==1)} /^Seccomp:/ {s=($2==2)} /^Seccomp_filters:/ {f=($2>=1)} END {exit !(ns && p && s && f)}' "/proc/$pid/status"
+            renderer=1
+        elif ! grep -q '^--type=' <<<"$args"; then
+            echo "browser $pid $label"
+            main=1
+        else
+            continue
+        fi
+        [[ $label = "hostctl-$kind-${version//./-} (unconfined)" ]]
+        if grep -Eqx -- '--(no-sandbox|disable-.*sandbox|disable-seccomp-filter-sandbox|single-process)(=.*)?' <<<"$args"; then exit 1; fi
+    done <"$group/cgroup.procs"
+    ((main && renderer))
+}
+headed() {
+    local token=$1 program=$2 kind=$3 exe=$4 id group
+    id=$(session open "$token" | jq -er .id)
+    group=$(group_path "$id")
+    launch "$token" "$id" automation "\"$program\"" "[\"/opt/fixture/$program.cjs\",\"headed\"]"
+    session status "$token" | jq -e '.access.automation'
+    for _ in {1..180}; do
+        if [[ -e $project/$program.ready ]]; then break; fi
+        if session status "$token" | jq -e '.access.automation==false' >/dev/null; then break; fi
+        sleep 1
+    done
+    grep -x 'ready-42' "$project/$program.ready"
+    inspect "$kind" "$exe" "$group"
+    echo "$program peak $(cat "$group/memory.peak") bytes"
+    for _ in {1..50}; do
+        if session status "$token" | jq -e '.access.automation==false' >/dev/null; then break; fi
+        sleep 1
+    done
+    session status "$token" | jq -e '.access.automation==false'
+    close "$token" "$id"
+    count 0
+}
+headed "$red" playwright chrome chromium-1255/chrome-linux64/chrome
+headed "$blue" electron electron electron/electron

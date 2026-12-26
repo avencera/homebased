@@ -1,0 +1,19 @@
+[desktop]
+schema = 1
+t3 = false
+mount = "/build"
+disk_by_id = "/dev/disk/by-id/nvme-test"
+label = "test-build"
+fsroot = "/"
+capacity = 2
+width = 1600
+height = 900
+depth = 24
+memory_high_mib = 2048
+memory_max_mib = 3072
+cpu_quota_percent = 200
+tasks_max = 512
+oom_score_adj = 400
+warn_seconds = 1500
+idle_seconds = 1800
+lifetime_seconds = 28800

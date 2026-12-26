@@ -1,0 +1,90 @@
+#!/bin/bash
+# sourced by test for failure and restart checks in the same disposable guest
+await_absent() {
+    for _ in {1..100}; do
+        if session status "$1" | jq -e '.state=="absent"' >/dev/null; then return; fi
+        sleep .5
+    done
+    if [[ -n ${victim_group:-} && -e $victim_group/memory.events ]]; then cat "$victim_group"/memory.{max,peak,events}; fi
+    return 1
+}
+echo "forcing a full display pool"
+for n in {91..105}; do echo collision >"/tmp/.X$n-lock"; done
+session open "$third" | tee "$work/failure" | jq -e '.error=="display"'
+count 0
+for n in {91..105}; do
+    [[ $(cat "/tmp/.X$n-lock") = collision ]]
+    rm "/tmp/.X$n-lock"
+done
+echo "old id refused on a reused display"
+c=$(session open "$red" | jq -er .id)
+[[ $c != "$a" && -S /tmp/.X11-unix/X91 ]]
+action "$red" "$a" '{"kind":"windows"}' | jq -e '.error=="stale"'
+count 1
+echo "low scratch space blocks new launches"
+free=$(df --output=avail -B1 /build | tail -1)
+fallocate -l "$((free - 350*1024*1024))" /build/tmp/pressure
+session status "$red" | jq -e '.launch_blocked=="space"'
+action "$red" "$c" '{"kind":"launch","program":{"executable":"/usr/bin/true"},"args":[],"mode":"interactive"}' | jq -e '.error=="space"'
+rm /build/tmp/pressure
+launch "$red" "$c" interactive '{"executable":"/usr/bin/bash"}' '["-c","test -z \"$NOT_FOR_APPS\" && test \"$DISPLAY\" = :91 && test \"$PWD\" = /home/ubuntu/proof/project && echo kept > saved"]'
+sleep 1
+grep -x kept "$project/saved"
+echo "retry cleanup when an owned directory becomes inaccessible"
+chmod 500 "/build/tmp/hb-$c"
+session close "$red" "{\"id\":\"$c\"}" | jq -e '.error=="storage"'
+session status "$red" | jq -e '.state=="stopping"'
+echo '{"op":"inventory"}' | rpc | jq -e --arg id "$c" '.claims_mib[$id]==3072 and .entries[0].state=="stopping"'
+chmod 700 "/build/tmp/hb-$c"
+await_absent "$red"
+count 0
+grep -x kept "$project/saved"
+stop
+sed -i 's/bar_gib=7/bar_gib=6/' "$config"
+start
+c=$(session open "$red" | jq -er .id)
+count 1
+session open "$blue" | jq -e '.error=="memory"'
+stop
+start
+session status "$red" | jq -e --arg id "$c" '.id==$id'
+session open "$blue" | jq -e '.error=="memory"'
+count 1
+close "$red" "$c"
+d=$(session open "$blue" | jq -er .id)
+count 1
+session end "$blue" | jq -e '.state=="absent"'
+session open "$blue" | jq -e '.error=="session"'
+count 0
+stop
+echo "memory refusal persisted across daemon restart and claim released after cleanup"
+normal
+sed -i 's/2048/511/;s/3072/512/;s/1500/60/;s/1800/120/' "$config"
+start
+victim=$(session open "$third" | jq -er .id)
+live=$(session open "$red" | jq -er .id)
+session keepalive "$red" "{\"id\":\"$live\",\"seconds\":600}" | jq -e '.state=="ready"'
+launch "$red" "$live" interactive '{"executable":"/usr/bin/xmessage"}' '["survivor"]'
+count 2
+victim_group=$(group_path "$victim")
+echo "forcing OOM in a 512 MiB desktop only"
+launch "$third" "$victim" automation '{"executable":"/usr/bin/dd"}' '["if=/dev/zero","of=/dev/shm/oom-probe","bs=1M","count=700"]'
+await_absent "$third"
+[[ ! -d $victim_group ]]
+rm /dev/shm/oom-probe
+[[ ! -e /tmp/.X91-lock && ! -S /tmp/.X11-unix/X91 && -S /tmp/.X11-unix/X92 ]]
+journalctl --user -b --no-pager -u "${victim_group##*/}" | grep -Ei 'oom-kill|out of memory'
+count 1
+action "$red" "$live" '{"kind":"windows"}' | jq -e '.output.windows|length>0'
+echo "warning and natural expiry with survivor"
+expires=$(session open "$third" | jq -er .id)
+count 2
+sleep 65
+session status "$third" | jq -e --arg id "$expires" '.id==$id and .warning'
+sleep 60
+await_absent "$third"
+count 1
+action "$red" "$live" '{"kind":"windows"}' | jq -e '.output.windows|length>0'
+cat /proc/sys/kernel/random/boot_id >"$work/boot"
+echo "$live" >"$work/live"
+echo "ready for second boot"

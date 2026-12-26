@@ -853,6 +853,15 @@ impl Gauge {
         })
     }
 
+    /// Bytes of a service already counted by the main gauge
+    #[cfg(target_os = "linux")]
+    pub(crate) fn included(&self, group: Option<&Path>) -> u64 {
+        match (self.cgroup(), group) {
+            (Some(root), Some(path)) if path.starts_with(root) => cgroup_used(path).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     /// Bytes in use: `memory.current` less its file pages other than shmem,
     /// for the cgroup and each `run-*.scope` beside it
     ///

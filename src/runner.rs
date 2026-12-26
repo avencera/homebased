@@ -1570,16 +1570,21 @@ struct ChildOomScore {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn batch_oom_score() -> Option<i32> {
+    let current: i32 = std::fs::read_to_string("/proc/self/oom_score_adj")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(current.saturating_add(TASK_OOM_SCORE_RAISE).min(1000))
+}
+
+#[cfg(target_os = "linux")]
 impl ChildOomScore {
     /// This process's score raised by [`TASK_OOM_SCORE_RAISE`], up to the
     /// kernel's maximum of 1000
     fn raised() -> Option<Self> {
-        let current: i32 = std::fs::read_to_string("/proc/self/oom_score_adj")
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        let raised = current.saturating_add(TASK_OOM_SCORE_RAISE).min(1000);
+        let raised = batch_oom_score()?;
         let digits = raised.to_string();
         let mut text = [0u8; 8];
         text.get_mut(..digits.len())?

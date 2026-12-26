@@ -14,6 +14,7 @@ pub mod config;
 pub mod container;
 pub mod daemon;
 pub mod dependency;
+mod desktop;
 pub mod domain;
 pub mod envrc;
 pub mod error;

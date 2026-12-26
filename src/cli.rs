@@ -227,6 +227,10 @@ pub enum Command {
     Ls,
     /// Print the version
     Version,
+    /// Private desktop service entry point
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    DesktopHelper { id: uuid::Uuid },
     /// Hidden worker parent of one agent
     #[command(name = "task-run", hide = true)]
     TaskRun {
@@ -395,6 +399,10 @@ pub async fn run() -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
+    #[cfg(target_os = "linux")]
+    if let Command::DesktopHelper { id } = cli.command {
+        return crate::desktop::helper(id).await;
+    }
     if let Command::TaskRun { home, id, lock_fd } = &cli.command {
         let home = Home::resolve(Some(home.clone()))?;
         crate::runner::run(home, *id, *lock_fd).await?;
@@ -432,6 +440,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
             version(&ctx)?;
             Ok(ExitCode::SUCCESS)
         }
+        #[cfg(target_os = "linux")]
+        Command::DesktopHelper { .. } => unreachable!("handled above"),
         Command::TaskRun { .. } | Command::ServiceRun { .. } => unreachable!("handled above"),
     }
 }
