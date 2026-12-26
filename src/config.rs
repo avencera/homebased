@@ -86,8 +86,8 @@ impl ConfigLocation {
         })
     }
 
-    /// Validate the selected file for daemon installation and return an
-    /// explicit path in absolute form for the installed host unit
+    /// Validate the selected file before install or restart and return an
+    /// explicit path in absolute form for the new daemon
     pub fn validated_host_unit_override(&self) -> Result<Option<PathBuf>, AppError> {
         let explicit = match self {
             Self::Explicit(path) => Some(std::path::absolute(path)?),

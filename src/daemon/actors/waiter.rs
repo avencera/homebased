@@ -300,6 +300,11 @@ impl Actor for WaiterActor {
 pub struct WaiterRegistry(ActorRef<WaiterMsg>);
 
 impl WaiterRegistry {
+    /// Identity of the waiter shared by the API and callback actor
+    pub(super) fn actor_id(&self) -> ractor::ActorId {
+        self.0.get_id()
+    }
+
     /// Start the waiter actor, linked to `supervisor` when given
     pub async fn spawn(supervisor: Option<ActorCell>) -> Result<Self, SpawnErr> {
         let (actor, _handle) = match supervisor {

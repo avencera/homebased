@@ -1198,6 +1198,7 @@ mod tests {
         ));
         let event = terminal_callback(&store, route.task);
         assert_eq!(event.event, crate::callback::EventKind::TaskCancelled);
+        assert!(store.has_pending_terminal_callbacks().unwrap());
         assert_eq!(event.cancel_reason, Some(cause));
         assert_eq!(
             store.dependency_states(&[route.task.into()]).unwrap(),

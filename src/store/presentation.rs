@@ -114,7 +114,20 @@ impl Store {
 
     /// Whether a terminal callback still waits for its inbox result to settle
     pub fn has_pending_terminal_callbacks(&self) -> Result<bool, AppError> {
-        // waiting threads can sleep for hours; their events remain durable across restarts
+        // remote executions and tasks cancelled before launch have no local
+        // task row. A sleeping thread can wait for hours across restarts
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT event_json FROM origin_inbox WHERE {}
+             AND json_extract(delivery_json, '$.type') = 'pending_delivery'",
+            super::schema::UNSETTLED_INBOX_EVENT
+        ))?;
+        for event in statement.query_map([], |row| row.get::<_, String>(0))? {
+            if is_terminal_callback_event(&serde_json::from_str(&event?)?) {
+                return Ok(true);
+            }
+        }
+
+        // a local exit can still be in the executor outbox
         let rows = self.list_tasks(
             &[
                 ProcessStatus::Succeeded,

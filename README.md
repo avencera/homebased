@@ -50,6 +50,8 @@ npx skills add git@github.com:avencera/homebased.git --skill homebased -g -y
 
 Run `homebased daemon install` from a shell where your agents (`codex`, `claude`, and so on) and project toolchains are on `PATH`, since the daemon keeps that `PATH`.
 
+If you run the daemon without a host unit, pass the same `--config <path>` to `daemon restart` that you used for `daemon serve`. An installed unit keeps its own config path. See [daemon setup](docs/install.md).
+
 The skill is how agents learn to use homebased. Claude Code needs it in `~/.claude/skills/homebased` too, or pass `-a claude-code` to `npx skills add`.
 
 To update later, run `homebased update`, or `homebased update --fleet` to update every Fleet machine to the same release.

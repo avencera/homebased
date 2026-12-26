@@ -74,6 +74,29 @@ async fn stop_supervisor(
 }
 
 #[tokio::test]
+async fn losing_the_waiter_stops_the_supervisor() {
+    let _guard = SUPERVISOR_TEST_LOCK.lock().await;
+    let directory = tempdir().unwrap();
+    let home = Home::resolve(Some(directory.path().to_path_buf())).unwrap();
+    home.ensure().unwrap();
+    let (supervisor, handle) =
+        SupervisorActor::spawn(None, SupervisorActor, SupervisorArgs::new(home, None))
+            .await
+            .unwrap();
+    let waiter = supervisor
+        .get_children()
+        .into_iter()
+        .find(|child| child.is_message_type_of::<crate::daemon::actors::WaiterMsg>() == Some(true))
+        .unwrap();
+    waiter.stop(None);
+    tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(supervisor.get_status(), ractor::ActorStatus::Stopped);
+}
+
+#[tokio::test]
 async fn direct_launch_still_starts_its_command() {
     let _guard = SUPERVISOR_TEST_LOCK.lock().await;
     configure_task_runner();
