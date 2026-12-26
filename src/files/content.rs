@@ -370,7 +370,11 @@ fn byte_stream(
 ) -> impl futures_util::Stream<Item = io::Result<Bytes>> + Send {
     // a stalled HTTP client stops polling the body, so the owner of the file
     // and slot must be able to time out without a poll
-    let (request, mut demand) = mpsc::channel::<oneshot::Sender<io::Result<Bytes>>>(1);
+    enum Chunk {
+        More(Bytes),
+        Last(Bytes),
+    }
+    let (request, mut demand) = mpsc::channel::<oneshot::Sender<io::Result<Chunk>>>(1);
     tokio::spawn(async move {
         let _permit = permit;
         while let Ok(Some(reply)) = timeout(STREAM_IDLE_TIMEOUT, demand.recv()).await {
@@ -380,17 +384,17 @@ fn byte_stream(
                 Ok(Ok(n)) => {
                     remaining -= n as u64;
                     buf.truncate(n);
-                    Ok(Bytes::from(buf))
+                    Ok(if remaining == 0 {
+                        Chunk::Last(Bytes::from(buf))
+                    } else {
+                        Chunk::More(Bytes::from(buf))
+                    })
                 }
                 Ok(Err(err)) => Err(err),
                 Err(_) => Err(io::ErrorKind::TimedOut.into()),
             };
-            let done = remaining == 0 || chunk.is_err();
-            if done {
-                // publish EOF before waking the consumer on another thread
-                demand.close();
-            }
-            if reply.send(chunk).is_err() || done {
+            let more = matches!(chunk, Ok(Chunk::More(_)));
+            if reply.send(chunk).is_err() || !more {
                 break;
             }
         }
@@ -404,8 +408,12 @@ fn byte_stream(
                 .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into())),
             Err(_) => Err(io::ErrorKind::TimedOut.into()),
         };
-        let next = (chunk.is_ok() && !request.is_closed()).then_some(request);
-        Some((chunk, next))
+        // the reader may have timed out while this reply sat in the channel
+        Some(match chunk {
+            Ok(Chunk::More(bytes)) => (Ok(bytes), Some(request)),
+            Ok(Chunk::Last(bytes)) => (Ok(bytes), None),
+            Err(err) => (Err(err), None),
+        })
     })
 }
 
@@ -547,6 +555,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes, &data[1..data.len() - 1]);
+    }
+
+    #[tokio::test]
+    async fn timeout_after_a_buffered_chunk_is_not_eof() {
+        use http_body_util::BodyExt;
+        use std::task::{Context, Waker};
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("data");
+        fs::write(&file, vec![7; super::CHUNK + 1]).unwrap();
+        let slots = StreamSlots::new();
+        let mut body = open_file_stream(
+            file,
+            &HeaderMap::new(),
+            &slots,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .await
+        .unwrap()
+        .into_body();
+        // request one chunk, but leave the reply unread until its producer times out
+        tokio::time::pause();
+        assert!(
+            std::pin::pin!(body.frame())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let _all = slots
+            .global
+            .acquire_many(super::MAX_CONCURRENT_STREAMS as u32)
+            .await
+            .unwrap();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.len(), super::CHUNK);
+        assert!(body.frame().await.unwrap().is_err());
     }
 
     #[tokio::test]
