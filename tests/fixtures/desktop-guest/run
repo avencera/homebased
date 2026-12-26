@@ -19,8 +19,11 @@ mkdir /build
 mount "$disk-part1" /build
 install -d -m1777 /build/tmp
 install -d -o ubuntu -m700 /home/ubuntu/proof
-install -m755 hostctl /usr/local/bin/hostctl
-hostctl browser check
+# the browser seed leaves a copy on the helper's PATH that can mask a bad launch
+rm -f /usr/local/bin/hostctl
+install -m755 hostctl /usr/local/sbin/hostctl
+if PATH=/usr/local/bin:/usr/bin:/bin command -v hostctl; then exit 1; fi
+/usr/local/sbin/hostctl browser check
 systemctl start user@1000
 trap 'echo "guest failed line $LINENO"; journalctl -b --no-pager -n 15 -u user@1000.service' ERR
 if [[ -f viewer-proof || -f sessions-proof ]]; then

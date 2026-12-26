@@ -2,6 +2,8 @@
 
 Keep T3 preview for normal browser work. Use a private desktop for a headed browser, Electron or another X application. Run commands on the enabled Linux host from the approved project directory.
 
+Managed `chromium`, `electron` and `playwright` launches require `/usr/local/sbin/hostctl`. On a `launch` error, check that exact file. Changing `PATH` cannot select another copy. Use an absolute executable path to run another application directly.
+
 1. Run `homebased desktop status`. This never allocates. Use `homebased desktop open` or `homebased desktop run -- chromium https://example.org` to start or reuse your desktop. Give the operator the returned label and watch command. Use the same directory for later launches.
 2. Use `homebased desktop run --automation -- playwright ./check.cjs` for a foreground driver. Takeover stays blocked until the driver exits.
 3. Use `homebased desktop windows` and `homebased desktop focus "$window"`. Run `homebased --json desktop screenshot --png frame.png` with a new private file. Omit `--png` for metadata only. Read `output.active` as a compact JSON window handle and `output.frame` as the frame ID.

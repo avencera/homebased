@@ -79,7 +79,7 @@ impl Environment {
             return Err(Failure::Invalid);
         }
         let managed = |kind: &str| {
-            let mut p = self.process("hostctl");
+            let mut p = self.process("/usr/local/sbin/hostctl");
             p.args(["browser", "run", kind, "--"]);
             p
         };
@@ -569,14 +569,45 @@ pub(crate) async fn run(id: Uuid) -> std::result::Result<ExitCode, AppError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn private_profile_switches_and_application_directories() {
-        let env = Environment {
+    fn environment() -> Environment {
+        Environment {
             runtime: "/runtime".into(),
             scratch: "/scratch".into(),
             project: "/project".into(),
             display: 92,
-        };
+        }
+    }
+
+    #[test]
+    fn only_managed_programs_use_the_installed_hostctl() {
+        let env = environment();
+        for (program, kind) in [
+            (Program::Chromium, "chromium"),
+            (Program::Electron, "electron"),
+            (Program::Playwright, "node"),
+        ] {
+            let app = env.application(program, &[]).unwrap();
+            assert_eq!(app.get_program(), "/usr/local/sbin/hostctl", "{kind}");
+            assert!(app.get_args().take(4).eq(["browser", "run", kind, "--"]));
+            let path = app.get_envs().find(|(key, _)| *key == "PATH").unwrap().1;
+            assert_eq!(
+                path,
+                Some(std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/bin"))
+            );
+        }
+        let app = env
+            .application(
+                Program::Executable("/usr/bin/xmessage".into()),
+                &["hello".into()],
+            )
+            .unwrap();
+        assert_eq!(app.get_program(), "/usr/bin/xmessage");
+        assert!(app.get_args().eq(["hello"]));
+    }
+
+    #[test]
+    fn private_profile_switches_and_application_directories() {
+        let env = environment();
         for switch in [
             " --user-data-dir=/other",
             "--USER-DATA-DIR",

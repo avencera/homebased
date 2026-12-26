@@ -88,7 +88,7 @@ Keep a dev server running for the agent:
 homebased service start --name api --port 8787 -- pnpm dev
 ```
 
-On a Linux host with [private desktops](docs/desktops.md) enabled, check that the daemon can identify your provider launcher or local task. Use `homebased desktop status` to check your session. Run `homebased desktop run -- chromium https://example.org` to open a browser. Give the operator the returned watch command. Copy your output before `homebased desktop close`.
+On a Linux host with [private desktops](docs/desktops.md) enabled, check that the daemon can identify your provider launcher or local task. Use `homebased desktop status` to check your session. Managed browsers require `/usr/local/sbin/hostctl`. Run `homebased desktop run -- chromium https://example.org` to open a browser. Give the operator the returned watch command. Copy your output before `homebased desktop close`.
 
 ## Docs
 

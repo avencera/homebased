@@ -27,7 +27,9 @@ homebased desktop windows
 homebased desktop keepalive 3600
 ```
 
-Use `--automation` for a foreground driver. The managed programs are `chromium`, `electron` and `playwright`. Use an executable path or a command on the caller's path for other programs. The launcher passes each argument separately. The application inherits the desktop's private environment. A launch result confirms that a process started. Check its window or output to confirm application readiness.
+Use `--automation` for a foreground driver. The desktop starts `chromium`, `electron` and `playwright` through `/usr/local/sbin/hostctl`. If it cannot execute that file, the launch fails. It never searches `PATH` for another copy. For other programs, supply an absolute path to run the executable directly or a command for the CLI to find on the caller's path.
+
+The launcher passes each argument separately. The application inherits the desktop's private environment. A launch result confirms that a process started. Check its window or output to confirm application readiness.
 
 Read the active window and frame from one screenshot. `--png` saves pixels to a new private file. Without it, the CLI returns only metadata. Use `--json` for scripts. The default also prints the full result on success. `--quiet` prints just the desktop ID or `absent`.
 
