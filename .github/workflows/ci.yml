@@ -12,9 +12,43 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Keep check coverage aligned with the local `ci` recipe in `justfile`
 jobs:
-  ci:
-    name: just ci (${{ matrix.os }})
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  web:
+    name: web
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: web/.node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dashboard dependencies
+        working-directory: web
+        run: npm ci
+      - name: Check and build dashboard
+        working-directory: web
+        run: |
+          npm run check
+          npm run lint
+          npm test
+          npm run build
+
+  rust:
+    name: rust (${{ matrix.os }})
     strategy:
       # each platform has its own process cleanup code, so one failing must not
       # hide the other's result
@@ -27,25 +61,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: clippy
+      # save only on master so PR branches cannot evict the shared baseline cache
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-node@v7
         with:
-          node-version-file: web/.node-version
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+          shared-key: rust-ci
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with:
+          tool: cargo-nextest
       # the `.envrc` integration tests need direnv and fail under CI without it;
       # Ubuntu's older direnv also covers the fallback for one without `status --json`
       - name: Install direnv
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update && sudo apt-get install -y direnv
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends direnv
           else
-            brew install direnv
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install direnv
           fi
-      # `just ci` checks the dashboard before building it, so dependencies come first
-      - name: Install dashboard dependencies
-        run: just web-install
-      - name: just ci
-        run: just ci
+      # create a minimal web/build/index.html before compiling so rust-embed exercises
+      # the 200 static-asset serving path in dashboard integration tests without running npm
+      - name: Stub dashboard asset
+        run: |
+          mkdir -p web/build
+          printf '<!doctype html><title>homebased</title>\n' > web/build/index.html
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo nextest run --locked
