@@ -9,12 +9,11 @@ import {
 	asApiError,
 	fetchFleetQueues,
 	fetchJob,
-	fetchLogTail,
 	fetchFleetTasks,
 	fetchResources,
 	fetchRoster,
 	fetchStatus,
-	fetchTask,
+	fetchTaskWithLog,
 	isInFlight,
 	isRejectedRoute,
 	isTaskDetail,
@@ -33,13 +32,6 @@ import {
 } from './api';
 import { mergeFleetTasks, type MachineTasks } from './fleet-merge';
 import { newOperationId } from './queue-view';
-
-/** Whether the task has launched and still has its output log to read. */
-function hasLog(record: TaskRecord): boolean {
-	return (
-		isTaskDetail(record) && record.output_log !== undefined && record.output_pruned_at === undefined
-	);
-}
 
 /** Every queued and running task, from every thread. */
 const IN_FLIGHT_QUERY: TaskQuery = { statuses: IN_FLIGHT_STATUSES };
@@ -345,7 +337,7 @@ export class TaskStore {
 		return this.error === null ? this.task !== null : this.error.reachable;
 	}
 
-	/** Fetch the task and its log tail together. */
+	/** Fetch the task and its latest log tail. */
 	async refresh(): Promise<void> {
 		const generation = ++this.#generation;
 		const id = this.#id();
@@ -354,41 +346,10 @@ export class TaskStore {
 			this.logTail = null;
 		}
 		try {
-			// both start together unless the last read showed the task not launched,
-			// since a log read for a held task can wait out an asleep executor
-			const known = this.#loadedId === id ? this.task : null;
-			const log =
-				known === null || hasLog(known)
-					? fetchLogTail(id, LOG_TAIL_LINES).then(
-							(tail) => ({ ok: true as const, tail }),
-							(cause: unknown) => ({ ok: false as const, cause })
-						)
-					: null;
-			let task = await fetchTask(id);
-			const launched = hasLog(task);
-			// a task that has not launched has no log to wait for
-			const result = launched && log ? await log : { ok: false as const, cause: null };
-			// the log request can lose a race with the launch; the next poll reads it
-			// a log read that started before the detail showed the output pruned
-			// answers output_pruned; the page says so from the detail
-			const code = result.ok ? null : asApiError(result.cause).code;
-			// a pass that pruned between the two reads leaves a detail with no
-			// pruning date, and an ended task is not polled again to learn it
-			if (code === 'output_pruned' && isTaskDetail(task) && task.output_pruned_at === undefined) {
-				task = await fetchTask(id);
-			}
-			if (
-				launched &&
-				log &&
-				!result.ok &&
-				code !== 'task_not_started' &&
-				code !== 'output_pruned'
-			) {
-				throw result.cause;
-			}
+			const { task, logTail } = await fetchTaskWithLog(id, LOG_TAIL_LINES);
 			if (generation !== this.#generation) return;
 			this.task = task;
-			this.logTail = result.ok ? result.tail : null;
+			this.logTail = logTail;
 			this.error = null;
 			this.#loadedId = id;
 		} catch (cause) {
