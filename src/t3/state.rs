@@ -1213,7 +1213,8 @@ mod tests {
         let userdata = userdata(&home);
         let fixture = V2State::create(&state_path(&userdata))
             .thread(PARENT, "Parent", false)
-            .thread(CHILD, "Child", false);
+            .thread(CHILD, "Child", false)
+            .native("codex", SESSION, PARENT);
         fixture.execute(
             "UPDATE orchestration_v2_projection_threads
              SET payload_json = json_set(payload_json, '$.settledOverride', 'settled'),
@@ -1222,12 +1223,10 @@ mod tests {
             [PARENT],
         );
         let state = T3State::install_with(&userdata, Duration::ZERO, Duration::from_secs(3600));
-        assert!(
-            ready(state.view(Freshness::Latest))
-                .thread(PARENT)
-                .unwrap()
-                .settled
-        );
+        let snapshot = ready(state.view(Freshness::Latest));
+        assert!(snapshot.thread(PARENT).unwrap().settled);
+        assert_eq!(snapshot.open_threads()[0].t3_thread, PARENT);
+        assert!(snapshot.open_threads()[0].settled);
 
         // as T3's `thread.unsettle`, which writes the thread with its old time
         fixture.execute("DROP TRIGGER thread_touched", []);
@@ -1239,6 +1238,7 @@ mod tests {
         );
         let snapshot = assert_matches_full_read(&state, &userdata);
         assert!(!snapshot.thread(PARENT).unwrap().settled);
+        assert!(!snapshot.open_threads()[0].settled);
     }
 
     #[test]

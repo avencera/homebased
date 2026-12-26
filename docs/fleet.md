@@ -48,6 +48,8 @@ An HTTP address added this way is local to this daemon. A configured HTTP
 address stays in the config file and can be found again. For permanent iroh
 peers, use the [shared roster](#shared-iroh-roster).
 
+The machine that submitted a task owns its callbacks. Run `homebased --json task show <id>` there to check `waiting_events`. If another machine omits this field, it does not know which events are waiting.
+
 ## Check connections in both directions
 
 Run `homebased status` before you send work to another machine. A warning such as
