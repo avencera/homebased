@@ -1,0 +1,28 @@
+#!/bin/bash
+# prepare only synthetic state for the isolated session guest
+set -euo pipefail
+dir=$1/session-states
+mkdir "$dir"
+sqlite3 -init /dev/null "$dir/initial" <src/t3/testdata/statev2_schema.sql
+sqlite3 -init /dev/null "$dir/initial" <<'SQL'
+INSERT INTO orchestration_v2_projection_threads
+(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,active_provider_thread_id,created_at,updated_at,payload_json)
+VALUES ('first','test','first','codex','test','test','a','1','1','{}'),
+       ('fork','test','fork','codex','test','test','b','1','1','{"forkedFrom":{"type":"run","threadId":"first","runId":"r"}}');
+INSERT INTO orchestration_v2_projection_provider_threads
+(provider_thread_id,thread_id,provider,status,updated_at,payload_json)
+VALUES ('a','first','codex','idle','1','{"nativeThreadRef":{"nativeId":"11111111-1111-4111-8111-111111111111"}}'),
+       ('b','fork','codex','idle','1','{"nativeThreadRef":{"nativeId":"22222222-2222-4222-8222-222222222222"}}'),
+       ('c','first','claudeAgent','idle','1','{"nativeThreadRef":{"nativeId":"33333333-3333-4333-8333-333333333333"}}'),
+       ('d','first','claudeAgent','idle','1','{"nativeThreadRef":{"nativeId":"44444444-4444-4444-8444-444444444444"}}');
+SQL
+variant() {
+    cp "$dir/$1" "$dir/$2"
+    sqlite3 -init /dev/null "$dir/$2" "$3"
+}
+variant initial ambiguous "UPDATE orchestration_v2_projection_provider_threads SET payload_json=(SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id='a') WHERE provider_thread_id='b'"
+variant initial pending "UPDATE orchestration_v2_projection_threads SET default_provider='claudeAgent' WHERE thread_id='first'"
+variant pending switched "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id='c' WHERE thread_id='first'"
+variant switched replaced "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id='d' WHERE thread_id='first'"
+variant replaced archived "UPDATE orchestration_v2_projection_threads SET archived_at='2' WHERE thread_id='first'"
+variant archived deleted "UPDATE orchestration_v2_projection_threads SET deleted_at='2' WHERE thread_id='fork'"

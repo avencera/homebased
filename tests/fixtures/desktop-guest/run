@@ -23,7 +23,7 @@ install -m755 hostctl /usr/local/bin/hostctl
 hostctl browser check
 systemctl start user@1000
 trap 'echo "guest failed line $LINENO"; journalctl -b --no-pager -n 15 -u user@1000.service' ERR
-if [[ -f viewer-proof ]]; then
+if [[ -f viewer-proof || -f sessions-proof ]]; then
     # shellcheck source=tests/fixtures/desktop-guest/viewer-ssh
     source ./viewer-ssh
 fi

@@ -27,7 +27,9 @@ launch() {
     action "$1" "$2" "$(jq -nc --arg mode "$3" --argjson program "$4" --argjson args "$5" '{kind:"launch",mode:$mode,program:$program,args:$args}')" | jq -e '.output.kind=="launched"'
 }
 start() {
-    systemd-run --user -q --unit=proof --collect -p OOMScoreAdjust=100 --setenv=DISPLAY=:1 --setenv=XAUTHORITY=/missing --setenv=NOT_FOR_APPS=secret /opt/fixture/homebased --home "$state" --config "$config" daemon serve "$@"
+    local options=(--setenv=DISPLAY=:1 --setenv=XAUTHORITY=/missing)
+    if [[ -f sessions-proof ]]; then options=(--setenv=HOMEBASED_WEB_LISTEN=off); fi
+    systemd-run --user -q --unit=proof --collect -p OOMScoreAdjust=100 "${options[@]}" --setenv=NOT_FOR_APPS=secret /opt/fixture/homebased --home "$state" --config "$config" daemon serve "$@"
     for _ in {1..120}; do
         if curl -fs --max-time 1 --unix-socket "$sock" http://localhost/v1/status >/dev/null; then return; fi
         sleep .5
@@ -74,6 +76,11 @@ if [[ ${1:-} = after ]]; then
     count 0
     stop
     echo "new boot, old files removed, project output preserved, reopened and closed"
+    exit 0
+fi
+if [[ -f sessions-proof ]]; then
+    # shellcheck source=tests/fixtures/desktop-guest/sessions
+    source ./sessions
     exit 0
 fi
 echo "feature off"

@@ -38,6 +38,15 @@ pub(crate) enum Availability {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OwnerLabel {
+    Task(Uuid),
+    Codex {
+        session: Uuid,
+        thread: Option<String>,
+    },
+    Claude {
+        session: Uuid,
+        thread: Option<String>,
+    },
     Manual,
 }
 
@@ -89,6 +98,23 @@ pub(crate) async fn read<T: DeserializeOwned>(
     let mut data = vec![0; n];
     reader.read_exact(&mut data).await?;
     Ok(serde_json::from_slice(&data)?)
+}
+
+impl OwnerLabel {
+    pub(crate) fn columns(&self) -> (&'static str, String) {
+        match self {
+            Self::Manual => ("manual", "-".into()),
+            Self::Task(id) => ("task", id.to_string()),
+            Self::Codex { session, thread } => (
+                "codex",
+                thread.clone().unwrap_or_else(|| session.to_string()),
+            ),
+            Self::Claude { session, thread } => (
+                "claude",
+                thread.clone().unwrap_or_else(|| session.to_string()),
+            ),
+        }
+    }
 }
 
 #[cfg(test)]

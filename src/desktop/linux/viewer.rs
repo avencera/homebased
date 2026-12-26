@@ -24,7 +24,7 @@ pub(super) async fn upgrade(
     Extension(handle): Extension<Option<Handle>>,
     mut request: axum::extract::Request,
 ) -> Response {
-    let Some(handle) = handle.filter(|_| peer.0) else {
+    let Some(handle) = handle.filter(|_| peer.0.is_some()) else {
         return StatusCode::FORBIDDEN.into_response();
     };
     let stream = match request.headers().get(header::UPGRADE).map(|v| v.as_bytes()) {
@@ -113,9 +113,7 @@ impl Handle {
                 if b.boot != state.boot || b.valid_until <= time || d.expires <= time {
                     return None;
                 }
-                let owner = match b.session {
-                    super::protocol::Session::Manual(_) => OwnerLabel::Manual,
-                };
+                let owner = b.session.label();
                 Some(Target {
                     id: d.id,
                     project: b.project.display().to_string(),

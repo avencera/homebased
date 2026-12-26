@@ -143,12 +143,12 @@ impl Screen {
             .is_ok_and(|v| !v.is_empty())
     }
 
-    fn target(&self) -> Result<Target> {
+    fn handles(&self) -> Result<(Option<Window>, Vec<Window>)> {
         let window = |xid| Window {
             desktop: self.id,
             xid,
         };
-        let windows = self
+        let windows: Vec<_> = self
             .property(b"_NET_CLIENT_LIST_STACKING")?
             .into_iter()
             .map(window)
@@ -158,6 +158,12 @@ impl Screen {
             .first()
             .copied()
             .map(window);
+        // Openbox can leave the last active XID behind after its client has closed
+        Ok((active.filter(|handle| windows.contains(handle)), windows))
+    }
+
+    fn target(&self) -> Result<Target> {
+        let (active, windows) = self.handles()?;
         let rect = if let Some(w) = active {
             let g = x(x(self.conn.get_geometry(w.xid))?.reply())?;
             let p = x(x(self.conn.translate_coordinates(w.xid, self.root, 0, 0))?.reply())?;
@@ -173,9 +179,8 @@ impl Screen {
     }
 
     pub(super) fn windows(&self) -> Result<Output> {
-        let Target {
-            active, windows, ..
-        } = self.target()?;
+        // a closing application may already have destroyed the window while the WM updates its list
+        let (active, windows) = self.handles()?;
         Ok(Output::Windows { active, windows })
     }
 
@@ -189,10 +194,10 @@ impl Screen {
     }
 
     pub(super) fn input(&mut self, id: Uuid, window: Window, event: &Input) -> Result<()> {
-        let (frame, saved) = self.frame.take().ok_or(Failure::Stale)?;
-        if frame != id {
-            return Err(Failure::Stale);
-        }
+        let (_, saved) = self
+            .frame
+            .take_if(|(frame, _)| *frame == id)
+            .ok_or(Failure::Stale)?;
         let current = self.target()?;
         if current != saved {
             return Err(Failure::Target);

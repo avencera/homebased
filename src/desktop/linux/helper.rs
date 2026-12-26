@@ -426,10 +426,18 @@ impl Helper {
                             .access(self.automation())
                             .permit()
                             .and_then(|()| self.prepare(action));
+                        // rejected work never pressed a key or button and cannot invalidate a newer frame
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(error) => {
+                                queue.respond(socket, Err(error));
+                                continue;
+                            }
+                        };
                         let env = self.env.clone();
                         queue.running.spawn(async move {
                             let result = async {
-                                match prepared? {
+                                match prepared {
                                     Prepared::Complete(out) => return Ok(out),
                                     Prepared::Input(event) => env.input(event).await?,
                                     Prepared::Activate(window) => {

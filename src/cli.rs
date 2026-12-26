@@ -228,9 +228,9 @@ pub enum Command {
     Ls,
     /// Print the version
     Version,
-    /// List and watch private desktops over SSH
+    /// Use a private Linux desktop or watch one over SSH
     Desktop {
-        /// Operator command
+        /// Desktop command
         #[command(subcommand)]
         command: desktop::DesktopCommand,
     },

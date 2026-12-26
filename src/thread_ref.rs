@@ -228,6 +228,26 @@ pub struct Caller {
 pub const T3_THREAD_ENV: &str = "T3CODE_THREAD_ID";
 
 impl Caller {
+    /// Parse a provider session supplied by the launcher without inferring a native ID from T3
+    #[cfg(target_os = "linux")]
+    pub(crate) fn explicit(t3_thread: Option<&str>, native: ThreadId) -> Option<Self> {
+        if native.is_detached()
+            || t3_thread.is_some_and(|id| {
+                id.is_empty()
+                    || id.len() > 512
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-:%".contains(&b))
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            t3_thread: t3_thread.map(str::to_owned),
+            session: Some(native),
+        })
+    }
+
     /// Read the caller's thread from this process's environment
     ///
     /// # Errors

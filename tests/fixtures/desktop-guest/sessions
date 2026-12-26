@@ -1,0 +1,292 @@
+#!/bin/bash
+# source only from the disposable guest's test script
+[[ $(systemd-detect-virt --vm) = qemu && $(id -un) = ubuntu && $(hostname) = fixture && $PWD = /opt/fixture ]]
+[[ $(ls /sys/class/net) = lo && ! -e $HOME/.t3 ]]
+trap 'echo "session check failed at $LINENO" >&2; journalctl --user -b -u proof.service --no-pager -n 10 >&2' ERR
+export HOMEBASED_HOME=$state
+one=11111111-1111-4111-8111-111111111111
+two=22222222-2222-4222-8222-222222222222
+three=33333333-3333-4333-8333-333333333333
+four=44444444-4444-4444-8444-444444444444
+# the fixture launcher must stay alive as the parent and set the session only on its command
+for name in codex claude; do cp /bin/bash "$work/$name"; done
+agent() (
+    cd "$project" || exit
+    local program=$1
+    shift
+    "$work/$program" -c '"$@"; exit $?' fixture "$@"
+)
+first() { agent codex env CODEX_THREAD_ID="$one" CODEX_SESSION_ID="$one" T3CODE_THREAD_ID=first homebased --json desktop "$@"; }
+fork() { agent codex env CODEX_THREAD_ID="$two" T3CODE_THREAD_ID=fork homebased --json desktop "$@"; }
+claude() { agent claude env CLAUDE_CODE_SESSION_ID="$1" T3CODE_THREAD_ID=first homebased --json desktop "${@:2}"; }
+standalone() { agent codex env CODEX_THREAD_ID="$three" homebased --json desktop "$@"; }
+refuse() {
+    local code=$1
+    shift
+    if "$@" >"$work/refused"; then echo "expected $code" >&2; return 1; fi
+    jq -e --arg code "$code" '.state=="error" and .error==$code' "$work/refused" >/dev/null || { jq '{state,error}' "$work/refused"; return 1; }
+}
+listeners() { ss -Hltn | awk '{print $4}' | sort; }
+finished() {
+    local s
+    for _ in {1..80}; do
+        s=$(homebased --json task show "$1" | jq -er .status)
+        if [[ $s = succeeded ]]; then return; fi
+        if [[ $s != queued && $s != running ]]; then break; fi
+        sleep .5
+    done
+    echo "task $1 ended $s" >&2
+    return 1
+}
+gone() {
+    for _ in {1..60}; do
+        if [[ ! -e /build/tmp/hb-$1 && ! -e $XDG_RUNTIME_DIR/hb-$1 ]] &&
+            echo '{"op":"inventory"}' | rpc | jq -e --arg id "$1" 'all(.entries[]; .id!=$id) and (.claims_mib[$id]==null)' >/dev/null; then return; fi
+        sleep .5
+    done
+    return 1
+}
+projection() {
+    cp "session-states/$1" "$db.next"
+    mv "$db.next" "$db"
+}
+listeners >"$work/baseline"
+: >"$config"
+start
+refuse disabled first open
+if homebased --json desktop self-test >"$work/off"; then exit 1; fi
+jq -e '.status=="disabled"' "$work/off"
+job=$(homebased --quiet task run --cwd "$project" --no-envrc --name disabled -- bash -ec '[[ ! -v DISPLAY && ! -v XAUTHORITY ]]; echo passed >off')
+finished "$job"
+[[ $(cat "$project/off") = passed && ! -e $state/desktops.json && ! -v DISPLAY && ! -v XAUTHORITY ]]
+diff -u "$work/baseline" <(listeners)
+stop
+echo "disabled, ordinary task $job passed, no display or new TCP listener"
+normal
+start
+refuse disabled first open
+refuse session homebased --json desktop status
+refuse session env CODEX_THREAD_ID="$one" homebased --json desktop open
+refuse session agent codex env T3CODE_THREAD_ID=first homebased --json desktop status
+refuse session agent codex env CODEX_THREAD_ID="$one" CODEX_SESSION_ID="$two" homebased --json desktop open
+refuse session agent codex env CODEX_THREAD_ID="$one" CLAUDE_CODE_SESSION_ID="$two" homebased --json desktop open
+refuse session env CODEX_THREAD_ID="$one" "$work/codex" -c 'homebased --json desktop open; exit $?'
+refuse session agent codex env HOMEBASED_TASK_ID=bad CODEX_THREAD_ID="$one" homebased --json desktop open
+count 0
+self_test=passed
+homebased --json desktop self-test >"$work/self" || self_test=failed
+cat "$work/self"
+jq -e '.check=="desktop-self-test" and .status=="passed" and (.id|length)==36' "$work/self" || self_test=failed
+count 0
+echo "self-test $self_test, no remaining claims"
+standalone status | jq -e '.state=="absent"'
+a=$(standalone open | jq -er --arg s "$three" 'select(.owner.codex.session==$s and .owner.codex.thread==null) | .id')
+[[ $(standalone open | jq -er .id) = "$a" ]]
+other() { agent claude env CLAUDE_CODE_SESSION_ID="$three" homebased --json desktop "$@"; }
+other status | jq -e '.state=="absent"'
+b=$(other open | jq -er --arg s "$three" 'select(.owner.claude.session==$s)|.id')
+[[ $a != "$b" ]]
+count 2
+standalone close | jq -e '.state=="absent"'
+other close | jq -e '.state=="absent"'
+count 0
+stop
+echo "standalone resume and provider separation passed"
+mkdir -p "$HOME/.t3/userdata"
+db=$HOME/.t3/userdata/statev2.sqlite
+echo 55555555-5555-4555-8555-555555555555 >"$HOME/.t3/userdata/environment-id"
+projection initial
+sed -i 's/t3 = false/t3 = true/' "$config"
+start
+first status | jq -e '.state=="absent"'
+refuse session agent codex env CODEX_THREAD_ID="$one" homebased --json desktop open
+refuse session agent claude env CLAUDE_CODE_SESSION_ID="$three" homebased --json desktop open
+count 0
+refuse session agent codex env T3CODE_THREAD_ID=first CODEX_THREAD_ID="$two" homebased --json desktop open
+refuse session agent codex env T3CODE_THREAD_ID=first T3CODE_ENVIRONMENT_ID="$four" CODEX_THREAD_ID="$one" homebased --json desktop open
+first open | tee "$work/a"
+a=$(jq -er 'select(.state=="ready" and .label=="codex first" and .watch==("homebased desktop watch --host fixture "+.id))|.id' "$work/a")
+echo "first T3 fixture $a"
+refuse launch first run -- /missing
+mkdir "$project/other"
+refuse project agent codex env T3CODE_THREAD_ID=first CODEX_THREAD_ID="$one" bash -c 'cd other && homebased --json desktop run -- /usr/bin/true'
+cp index.html "$project/"
+page() {
+    "$1" run -- chromium --disable-gpu --no-first-run --disable-background-networking --kiosk "file://$project/index.html#$2"
+}
+page first red | jq -e --arg id "$a" '.id==$id and .output.kind=="launched"'
+b=$(page fork blue | jq -er 'select(.state=="ready" and .label=="codex fork" and .output.kind=="launched")|.id')
+echo "fork T3 fixture $b"
+[[ $b != "$a" ]]
+count 2
+refuse capacity standalone open
+homebased --json desktop list --host view-test | jq -e --arg a "$a" --arg b "$b" 'any(.desktops[].desktop;.id==$a and .owner.codex.thread=="first") and any(.desktops[].desktop;.id==$b and .owner.codex.thread=="fork")'
+title() {
+    local n=90 id=$a
+    if [[ $1 = fork ]]; then n=91; id=$b; fi
+    DISPLAY=:$n XAUTHORITY=$XDG_RUNTIME_DIR/hb-$id/auth xdotool getwindowfocus getwindowname
+}
+for _ in {1..150}; do
+    if [[ $(title first 2>/dev/null) = red-0-red-0* && $(title fork 2>/dev/null) = blue-0-blue-0* ]]; then break; fi
+    sleep 1
+done
+[[ $(title first) = red-0-red-0* && $(title fork) = blue-0-blue-0* ]]
+sleep 2
+first keepalive 3600 | jq -e '.expires>now+3500'
+stop
+start
+[[ $(first open | jq -er .id) = "$a" ]]
+[[ $(fork status | jq -er .id) = "$b" ]]
+win=$(first windows | jq -cer '.output.active')
+first focus "$win" | jq -e '.output.kind=="done"'
+refuse target fork focus "$win"
+frame() {
+    "$1" screenshot "${@:2}" | jq -er 'select(.output.width==1600 and .output.height==900 and .output.active.desktop==.id and (.output|has("png")|not))|.output.frame'
+}
+old=$(frame first --png "$work/image")
+[[ $(stat -c%a "$work/image") = 600 && $(od -An -tx1 -N4 "$work/image" | xargs) = "89 50 4e 47" ]]
+fresh=$(frame first)
+refuse stale first click --frame "$old" --window "$win" 800 450
+refuse bounds first click --frame "$fresh" --window "$win" 1600 450
+first click --frame "$(frame first)" --window "$win" 800 450 | jq -e '.output.kind=="done"'
+printf 'redtest' | first type --frame "$(frame first)" --window "$win" | jq -e '.output.kind=="done"'
+first scroll --frame "$(frame first)" --window "$win" 800 450 down | jq -e '.output.kind=="done"'
+first key --frame "$(frame first)" --window "$win" End | jq -e '.output.kind=="done"'
+sleep 1
+[[ $(title first) = red-1-redtest-8* && $(title fork) = blue-0-blue-0* ]]
+blue=$(fork windows | jq -cer .output.active)
+fork click --frame "$(frame fork)" --window "$blue" 800 450 | jq -e '.output.kind=="done"'
+printf 'forktest' | fork type --frame "$(frame fork)" --window "$blue" | jq -e '.output.kind=="done"'
+sleep 1
+[[ $(title first) = red-1-redtest-8* && $(title fork) = blue-1-forktest-8* ]]
+echo "two live pages, resume, cross-target denial, PNG, focus, bounds, click, type, scroll and key passed"
+old=$(frame first)
+touch "$work/auth"
+XAUTHORITY=$work/auth xauth add :83 . "$(mcookie)"
+Xvfb :83 -screen 0 1800x1100x24 -nolisten tcp -auth "$work/auth" >"$work/x.log" 2>&1 &
+display_pid=$!
+mkfifo "$work/commands"
+exec 7<>"$work/commands"
+DISPLAY=:83 XAUTHORITY=$work/auth homebased desktop watch --host view-test "$a" <&7 >"$work/modes" 2>"$work/operator.log" 7>&- &
+client=$!
+mode() {
+    for _ in {1..80}; do
+        kill -0 "$client"
+        if [[ $(tail -1 "$work/modes") = "view-test $a $1" ]]; then return; fi
+        sleep .5
+    done
+    return 1
+}
+mode 'view only'
+echo take >&7
+mode 'human control'
+refuse paused first screenshot
+refuse paused first key --frame "$old" --window "$win" End
+echo release >&7
+mode 'view only'
+refuse stale first key --frame "$old" --window "$win" End
+first key --frame "$(frame first)" --window "$win" End | jq -e '.output.kind=="done"'
+echo quit >&7
+wait "$client"
+kill "$display_pid"
+wait "$display_pid" || :
+exec 7>&-
+[[ $(title first) = red-1-redtest-9* && $(title fork) = blue-1-forktest-8* ]]
+echo "real SSH takeover paused CLI, old frame rejected, fresh frame accepted"
+old=$(frame first)
+first run -- xmessage -buttons OK:0 -default OK changed | jq -e '.output.kind=="launched"'
+for _ in {1..60}; do
+    if dialog=$(first windows | jq -cer --argjson win "$win" '.output.windows | select(length==2) | .[] | select(.!=$win)'); then break; fi
+    sleep .5
+done
+[[ -n $dialog ]]
+refuse target first key --frame "$old" --window "$win" End
+first focus "$dialog" | jq -e '.output.kind=="done"'
+first key --frame "$(frame first)" --window "$dialog" Return | jq -e '.output.kind=="done"'
+echo "changed target refused"
+printf '%s\n' "$four" >"$HOME/.t3/userdata/environment-id"
+refuse session first status
+sleep 4
+count 2
+echo 55555555-5555-4555-8555-555555555555 >"$HOME/.t3/userdata/environment-id"
+[[ $(first status | jq -er .id) = "$a" ]]
+mv "$db" "$work/unavailable"
+refuse lookup standalone status
+refuse lookup first status
+sleep 5
+count 2
+for variant in ambiguous pending; do
+    projection "$variant"
+    refuse lookup first status
+    sleep 4
+    count 2
+done
+projection initial
+[[ $(first status | jq -er .id) = "$a" ]]
+projection switched
+refuse session first status
+new=$(claude "$three" open | jq -er 'select(.label=="claude first")|.id')
+[[ $new != "$a" ]]
+gone "$a"
+projection replaced
+gone "$new"
+refuse session claude "$three" open
+replacement=$(claude "$four" open | jq -er .id)
+[[ $replacement != "$new" ]]
+projection archived
+gone "$replacement"
+refuse session claude "$four" open
+count 1
+projection deleted
+gone "$b"
+count 0
+echo "failed, ambiguous and pending lookups preserved desktops. Switch, replacement, archive and deletion revoked their owners"
+projection initial
+parent=$(first open | jq -er .id)
+prior=""
+for attempt in 1 2; do
+    # the task shell, not its submitter, expands the attempt number
+    # shellcheck disable=SC2016
+    job=$(homebased --quiet task run --cwd "$project" --no-envrc --name attempt -- bash -ec '
+        export CODEX_THREAD_ID=11111111-1111-4111-8111-111111111111 CLAUDE_CODE_SESSION_ID=conflict T3CODE_THREAD_ID=first
+        homebased --json desktop status | jq -e ".state==\"absent\""
+        homebased --json desktop open >"result-$1"
+        homebased --json desktop windows >"windows-$1"
+        touch "ready-$1"
+        for n in {1..180}; do if [[ -e "exit-$1" ]]; then exit 0; fi; sleep .5; done
+        exit 1
+    ' fixture "$attempt")
+    for _ in {1..120}; do if [[ -f $project/ready-$attempt ]]; then break; fi; sleep .5; done
+    id=$(jq -er --arg task "$job" 'select(.owner.task==$task and .label==("task "+$task))|.id' "$project/result-$attempt")
+    [[ $id != "$parent" && $id != "$prior" && $(jq -er .id "$project/windows-$attempt") = "$id" ]]
+    count 2
+    refuse session agent codex env HOMEBASED_TASK_ID="$job" T3CODE_THREAD_ID=first CODEX_THREAD_ID="$one" homebased --json desktop status
+    touch "$project/exit-$attempt"
+    finished "$job"
+    gone "$id"
+    refuse session env HOMEBASED_TASK_ID="$job" homebased --json desktop open
+    [[ $(first status | jq -er .id) = "$parent" ]]
+    echo "task $job desktop $id released on exit. Parent $parent stayed ready"
+    prior=$id
+done
+first close | jq -e '.state=="absent"'
+count 0
+diff -u "$work/baseline" <(listeners)
+journalctl --user -u proof.service --no-pager >"$work/daemon-log"
+if grep -Eq 'redtest|forktest|--kiosk|iVBOR|MIT-MAGIC-COOKIE' "$work/daemon-log"; then exit 1; fi
+stop
+normal
+sed -i -e 's/warn_seconds = 1500/warn_seconds = 60/' -e 's/idle_seconds = 1800/idle_seconds = 120/' "$config"
+start
+id=$(standalone open | jq -er .id)
+sleep 121
+gone "$id"
+refuse expired standalone windows
+next=$(standalone open | jq -er .id)
+[[ $id != "$next" ]]
+standalone close | jq -e '.state=="absent"'
+count 0
+stop
+echo "idle expiry and new allocation passed"
+[[ $self_test = passed ]]
+echo "sessions proof complete"

@@ -765,7 +765,7 @@ impl Environment {
         Self(block)
     }
 
-    fn entries(&self) -> impl Iterator<Item = &[u8]> {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &[u8]> {
         self.0
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())

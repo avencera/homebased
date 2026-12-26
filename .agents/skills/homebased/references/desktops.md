@@ -1,20 +1,23 @@
 # Private Linux desktops
 
-Use the local desktop socket only for an explicit operator test on an enabled host. Keep T3 preview for normal browser work. Sessions are manual. There is no automatic agent attachment.
+Keep T3 preview for normal browser work. Use a private desktop for a headed browser, Electron or another X application. Run commands on the enabled Linux host from the approved project directory.
 
-On the operator computer use OpenSSH with an approved host key, the matching Homebased client and TigerVNC Viewer with Unix socket support. Use the configured SSH route over Tailscale.
+1. Run `homebased desktop status`. This never allocates. Use `homebased desktop open` or `homebased desktop run -- chromium https://example.org` to start or reuse your desktop. Give the operator the returned label and watch command. Use the same directory for later launches.
+2. Use `homebased desktop run --automation -- playwright ./check.cjs` for a foreground driver. Takeover stays blocked until the driver exits.
+3. Use `homebased desktop windows` and `homebased desktop focus "$window"`. Run `homebased --json desktop screenshot --png frame.png` with a new private file. Omit `--png` for metadata only. Read `output.active` as a compact JSON window handle and `output.frame` as the frame ID.
+4. Check the image and target before sending input. Add `--window "$window" --frame "$frame"` to each `homebased desktop` input command. Examples are `click 800 450`, `scroll 800 450 down`, `key End` and `type`. Pipe up to 1024 UTF-8 bytes to `type` on standard input. Capture a fresh frame before each input and after operator release. Never replay failed input.
+5. Use `homebased desktop keepalive 3600` to request one hour within the lifetime limit. Copy wanted files into the project before `homebased desktop close` or task completion.
 
-1. Run `homebased desktop list --host forge`. Check the project, manual owner, control and time left. Use a unique ID. Skip unavailable or reserved desktops.
+The daemon checks the local task attempt first. Otherwise it checks the Codex or Claude launcher and native session. T3 also needs a unique active mapping. A thread ID alone cannot attach. On `session` or `lookup`, stop desktop actions and report the failure. Never set identity or display variables, select another desktop by ID, or reuse a browser profile. Keep text, images, cookies, tokens and arguments out of logs.
+
+## Operator
+
+Run `homebased --json desktop self-test` only for an explicit live check from a Linux operator terminal. It uses a temporary manual session and checks window input and cleanup. Disabled or untested checks do not count as passes.
+
+On the operator computer use OpenSSH with the approved host key, the matching client and TigerVNC Viewer with Unix socket support. Use the configured SSH route over Tailscale.
+
+1. Run `homebased desktop list --host forge`. Check the project, owner, control and time left. Skip unavailable or reserved desktops.
 2. Run `homebased desktop watch --host forge <id>`. Check the target and mode. Only one viewer can connect. Clipboard and file transfer are off.
-3. In that terminal, use `switch <id>` to change the view, `take` for human control, `release` to resume managed actions and `quit` to disconnect. Switch and quit release human input first. The desktop stays open.
-4. Wait for automation to exit before takeover. Do not send managed actions during transfer or human control. On a lost connection or restart during takeover, reconnect and explicitly release or take control. After release, get a fresh frame. Never replay queued input.
+3. In that terminal use `switch <id>`, `take`, `release` and `quit`. Switch and quit release human input first. On a lost connection or restart during takeover, reconnect and explicitly release or take control.
 
-The operator creates a session for one approved project. Keep its token private. Send JSON in the body of a local socket request. For managed actions, never select a session by project, display, PID, environment variable or desktop ID alone. Never set a shell display or reuse another browser profile.
-
-- Use `status` to inspect the session. Only `open` allocates. If a helper is slow, use `inventory` to check its state and memory claim. Other sessions can continue.
-- Mark scripts that drive the screen as automation. Use an interactive launch for an application a person can drive.
-- Capture a fresh screenshot before each input. Use the active window and frame from that response. If the target changed, check a new frame. Never replay a failed input.
-- Keep arguments, text, tokens, cookies and screenshots out of logs.
-- Copy outputs to the project before `close`. Use `end` to revoke the session. A stopping desktop keeps its reservation until cleanup succeeds.
-
-See the [socket contract](https://github.com/avencera/homebased/blob/master/docs/desktops.md) for the request format and failure codes.
+See [desktop operations](https://github.com/avencera/homebased/blob/master/docs/desktops.md) for the manual socket contract and failure codes.

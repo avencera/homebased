@@ -428,7 +428,9 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_tx = Arc::new(shutdown_tx);
     #[cfg(target_os = "linux")]
-    let (desktops, desktop_loop) = desktops.map(|owner| owner.start(memory.clone())).unzip();
+    let (desktops, desktop_loop) = desktops
+        .map(|owner| owner.start(memory.clone(), store.clone(), machine.name.clone()))
+        .unzip();
     let state = AppState {
         home: home.clone(),
         store,

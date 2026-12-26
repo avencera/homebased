@@ -1,4 +1,5 @@
 //! Session capabilities terminate at the daemon. The helper receives only scoped operations
+use super::identity::Session;
 pub(super) use crate::desktop::view::{Control, Ticket};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ pub(crate) enum Failure {
     Disabled,
     Caller,
     Session,
+    Lookup,
+    Project,
     Invalid,
     Busy,
     Capacity,
@@ -57,12 +60,7 @@ pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Session {
-    Manual([u8; 32]),
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 pub(crate) struct Token(String);
 
 impl Token {
@@ -79,6 +77,9 @@ impl Token {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
+    Agent {
+        command: AgentCommand,
+    },
     Inventory,
     Create {
         project: PathBuf,
@@ -165,24 +166,24 @@ pub(crate) enum Input {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Debug, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Button {
+pub enum Button {
     Left,
     Middle,
     Right,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Debug, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Direction {
+pub enum Direction {
     Up,
     Down,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Window {
+pub struct Window {
     pub desktop: Uuid,
     pub xid: u32,
 }
@@ -276,6 +277,10 @@ pub(crate) enum Response {
         warning: bool,
         access: Access,
         launch_blocked: Option<Failure>,
+        #[serde(flatten)]
+        agent: Option<Details>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<Output>,
     },
     Stopping {
         id: Uuid,
@@ -296,4 +301,21 @@ pub(super) enum Operation {
     Pulse,
     Detach,
     Lost,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AgentCommand {
+    Open,
+    Status,
+    Close,
+    Keepalive { seconds: u32 },
+    Act { action: Action },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Details {
+    pub owner: crate::desktop::view::OwnerLabel,
+    pub label: String,
+    pub watch: String,
 }

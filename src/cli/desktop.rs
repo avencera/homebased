@@ -1,7 +1,9 @@
 //! Unix operator client. The SSH destination is the only user argument passed to OpenSSH
 
+#[cfg(target_os = "linux")]
+mod local;
 use super::{Ctx, OutputMode};
-use crate::desktop::view::{self, Availability, Listing, OwnerLabel, Reply, Request, Ticket};
+use crate::desktop::view::{self, Availability, Listing, Reply, Request, Ticket};
 use crate::error::AppError;
 use clap::Subcommand;
 use std::os::unix::fs::PermissionsExt;
@@ -18,9 +20,13 @@ use tokio::{
 };
 use uuid::Uuid;
 
-/// Remote desktop operations
+/// Private desktop operations
 #[derive(Debug, Subcommand)]
 pub enum DesktopCommand {
+    /// Act only on the verified local session
+    #[cfg(target_os = "linux")]
+    #[command(flatten)]
+    Local(local::Local),
     /// List active desktops and control owners
     List {
         /// Configured SSH host
@@ -94,7 +100,7 @@ fn list(ctx: &Ctx, rows: &[Listing]) -> Result<(), AppError> {
         return ctx.print_json(serde_json::json!({"desktops":desktops}));
     }
     if matches!(ctx.output, OutputMode::Human) {
-        println!("ID\tPROJECT\tAGENT\tTHREAD\tCONTROL\tLEFT\tVIEWER\tAUTOMATION");
+        println!("ID\tPROJECT\tOWNER\tREFERENCE\tCONTROL\tLEFT\tVIEWER\tAUTOMATION");
     }
     for row in rows {
         let id = short_id(row, rows);
@@ -102,9 +108,7 @@ fn list(ctx: &Ctx, rows: &[Listing]) -> Result<(), AppError> {
             println!("{id}");
             continue;
         }
-        let (agent, thread) = match row.owner {
-            OwnerLabel::Manual => ("manual", "-"),
-        };
+        let (agent, thread) = row.owner.columns();
         let left = row.seconds_left;
         let status = match row.availability {
             Availability::Ready {
@@ -346,19 +350,36 @@ async fn watch(control: &mut Control, host: &str, name: &str) -> io::Result<()> 
     }
 }
 
+fn operator_only() -> Result<(), AppError> {
+    if crate::domain::THREAD_ENV_VARS
+        .into_iter()
+        .chain([crate::thread_ref::T3_THREAD_ENV, crate::run_env::TASK_ID])
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return Err(AppError::Usage {
+            message: "run this command from an operator terminal".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) async fn run(ctx: &Ctx, command: DesktopCommand) -> Result<ExitCode, AppError> {
-    let host = match &command {
-        DesktopCommand::List { host } | DesktopCommand::Watch { host, .. } => host,
+    let (host, target) = match command {
+        #[cfg(target_os = "linux")]
+        DesktopCommand::Local(local) => return local::run(ctx, local).await,
+        DesktopCommand::List { host } => (host, None),
+        DesktopCommand::Watch { host, id } => (host, Some(id)),
     };
-    let mut control = Control(ssh(host, false)?);
-    match &command {
-        DesktopCommand::List { .. } => list(ctx, &control.rows().await?)?,
-        DesktopCommand::Watch { id, .. } => {
+    operator_only()?;
+    let mut control = Control(ssh(&host, false)?);
+    match target {
+        None => list(ctx, &control.rows().await?)?,
+        Some(id) => {
             use tokio::signal::unix::{SignalKind, signal};
             let mut terminate = signal(SignalKind::terminate())?;
             let mut hangup = signal(SignalKind::hangup())?;
             tokio::select! {
-                result=watch(&mut control,host,id)=>result?,
+                result=watch(&mut control,&host,&id)=>result?,
                 _=tokio::signal::ctrl_c()=>return Err(broken().into()),
                 _=terminate.recv()=>return Err(broken().into()),
                 _=hangup.recv()=>return Err(broken().into()),
@@ -376,6 +397,7 @@ pub(super) fn bridge(ctx: &Ctx, stream: bool) -> Result<ExitCode, AppError> {
         net::Shutdown,
         os::{fd::AsFd, unix::net::UnixStream},
     };
+    operator_only()?;
     let mut socket = UnixStream::connect(ctx.home.sock_path())?;
     let protocol = if stream {
         "homebased-vnc"
@@ -427,7 +449,7 @@ fn relay(mut input: impl io::Read, mut output: impl io::Write) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::view::Control as Mode;
+    use crate::desktop::view::{Control as Mode, OwnerLabel};
 
     #[test]
     fn unique_suffix_full_id_and_occupied_desktop() {

@@ -1,6 +1,7 @@
 //! The daemon serializes work per session independently of HTTP connection lifetimes
 
 mod helper;
+mod identity;
 pub(crate) mod protocol;
 mod screen;
 mod storage;
@@ -21,7 +22,7 @@ use axum::{
     serve::IncomingStream,
 };
 use chrono::Utc;
-use nix::unistd::Uid;
+use nix::unistd::{Pid, Uid};
 use ractor::ActorRef;
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixListener;
@@ -29,23 +30,24 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 use uuid::Uuid;
 
+use self::identity::{CallerProof, Scope, Session};
 use self::protocol::*;
 use self::unit::{Service, Setup};
 use super::Policy;
 use crate::daemon::AppState;
 use crate::daemon::actors::{
-    call,
+    StoreMsg, call,
     memory::{DesktopClaim, MemoryLimits, MemoryMsg},
 };
 use crate::daemon::web::SocketCaller;
 use crate::error::AppError;
 use crate::home::Home;
-use crate::machine::MachineId;
+use crate::machine::{MachineId, MachineName};
 
 pub(crate) use helper::run as helper;
 
 #[derive(Clone)]
-pub(crate) struct Peer(bool);
+pub(crate) struct Peer(Option<Pid>);
 
 impl Connected<IncomingStream<'_, UnixListener>> for Peer {
     fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
@@ -53,7 +55,10 @@ impl Connected<IncomingStream<'_, UnixListener>> for Peer {
             stream
                 .io()
                 .peer_cred()
-                .is_ok_and(|cred| cred.uid() == Uid::effective().as_raw()),
+                .ok()
+                .filter(|cred| cred.uid() == Uid::effective().as_raw())
+                .and_then(|cred| cred.pid())
+                .map(Pid::from_raw),
         )
     }
 }
@@ -71,15 +76,14 @@ async fn request(
     body: std::result::Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Json<Response> {
     let result = async {
-        if !peer.0 {
-            return Err(Failure::Caller);
-        }
+        let peer = peer.0.ok_or(Failure::Caller)?;
         let owner = desktops.ok_or(Failure::Disabled)?;
         let Json(request) = body.map_err(|_| Failure::Invalid)?;
         let (reply, rx) = oneshot::channel();
         owner
             .tx
             .try_send(Message {
+                peer,
                 request,
                 received: Instant::now(),
                 reply,
@@ -92,6 +96,7 @@ async fn request(
 }
 
 struct Message {
+    peer: Pid,
     request: Request,
     received: Instant,
     reply: oneshot::Sender<Result<Response>>,
@@ -176,13 +181,18 @@ struct Registry {
     sessions: Vec<Binding>,
 }
 
+enum Recent {
+    Start(Result<Access>),
+    Expired,
+}
+
 pub(crate) struct Owner {
     machine: MachineId,
     boot: Uuid,
     policy: Option<Policy>,
     journal: PathBuf,
     registry: Registry,
-    starts: HashMap<Session, (Instant, Result<Access>)>,
+    recent: HashMap<Session, (Instant, Recent)>,
 }
 
 impl Owner {
@@ -212,12 +222,12 @@ impl Owner {
                 policy,
                 journal,
                 registry,
-                starts: HashMap::new(),
+                recent: HashMap::new(),
             };
             let mut keys = HashSet::new();
             let mut ids = HashSet::new();
             for binding in &mut owner.registry.sessions {
-                if !keys.insert(binding.session) {
+                if !keys.insert(binding.session.scope()) {
                     return Err(Failure::Journal);
                 }
                 let Some(desktop) = &mut binding.desktop else {
@@ -297,7 +307,12 @@ impl Owner {
         persist().map_err(|_| Failure::Journal)
     }
 
-    pub(crate) fn start(self, memory: ActorRef<MemoryMsg>) -> (Handle, impl Future<Output = ()>) {
+    pub(crate) fn start(
+        self,
+        memory: ActorRef<MemoryMsg>,
+        store: ActorRef<StoreMsg>,
+        host: MachineName,
+    ) -> (Handle, impl Future<Output = ()>) {
         let (tx, rx) = mpsc::channel(32);
         let state = Arc::new(tokio::sync::Mutex::new(self));
         (
@@ -305,7 +320,15 @@ impl Owner {
                 tx,
                 state: state.clone(),
             },
-            Self::run(Coordinator { state, memory }, rx),
+            Self::run(
+                Coordinator {
+                    state,
+                    memory,
+                    store,
+                    host,
+                },
+                rx,
+            ),
         )
     }
 
@@ -322,10 +345,10 @@ impl Owner {
                     // a pending admission can hold this lock until work.next() runs
                     let Ok(mut state) = coordinator.state.try_lock() else { continue };
                     for key in state.active() {
-                        if let Some(guard)=locks.try_lock(key) {
+                        if let Some(guard)=locks.try_lock(key.scope()) {
                             work.push(Box::pin(async move {
                                 let _guard=guard;
-                                if let Err(error)=coordinator.sweep(key).await {
+                                if let Err(error)=coordinator.sweep(&key).await {
                                     warn!(?error,"desktop cleanup pending");
                                 }
                             }));
@@ -338,17 +361,7 @@ impl Owner {
                         continue;
                     }
                     work.push(Box::pin(async move {
-                        let result=match &message.request {
-                            Request::Inventory=>coordinator.state.lock().await.inventory(&coordinator.memory).await,
-                            Request::Create{project}=>coordinator.state.lock().await.create(project),
-                            Request::Act{..}=>coordinator.act(message.request).await,
-                            Request::Open{token}|Request::End{token}|Request::Status{token}|
-                            Request::Close{token,..}|Request::Keepalive{token,..}=>{
-                                let key=token.key();
-                                let _guard=locks.lock(key).await;
-                                coordinator.handle(key,message.request,message.received).await
-                            }
-                        };
+                        let result=coordinator.dispatch(locks,message.request,message.received,message.peer).await;
                         let _=message.reply.send(result);
                     }));
                 }
@@ -357,11 +370,11 @@ impl Owner {
         }
     }
 
-    fn index(&self, key: Session) -> Result<usize> {
+    fn index(&self, key: &Session) -> Result<usize> {
         self.registry
             .sessions
             .iter()
-            .position(|b| b.session == key)
+            .position(|b| &b.session == key)
             .ok_or(Failure::Session)
     }
 
@@ -370,18 +383,21 @@ impl Owner {
         let count = self.registry.sessions.len();
         self.registry.sessions.retain(|b| {
             b.desktop.is_some()
-                || (b.boot == self.boot && b.valid_until > time && self.policy.is_some())
+                || (matches!(b.session, Session::Manual(_))
+                    && b.boot == self.boot
+                    && b.valid_until > time
+                    && self.policy.is_some())
         });
         if count != self.registry.sessions.len() && self.save().is_err() {
             warn!("desktop session cleanup could not be saved");
         }
-        self.starts
+        self.recent
             .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
         self.registry
             .sessions
             .iter()
             .filter(|b| b.desktop.is_some())
-            .map(|b| b.session)
+            .map(|b| b.session.clone())
             .collect()
     }
 
@@ -452,6 +468,8 @@ impl Owner {
             warning: d.warning(now()),
             access,
             launch_blocked: d.policy.storage.space().err(),
+            agent: None,
+            output: None,
         })
     }
 
@@ -511,15 +529,187 @@ impl Owner {
 struct Coordinator {
     state: Arc<tokio::sync::Mutex<Owner>>,
     memory: ActorRef<MemoryMsg>,
+    store: ActorRef<StoreMsg>,
+    host: MachineName,
+}
+
+enum Change {
+    Open,
+    End,
+    Status,
+    Close(Option<Uuid>),
+    Keepalive(Option<Uuid>, u32),
 }
 
 impl Coordinator {
-    // only the helper queues actions, so an operator can revoke pending input
-    async fn act(&self, request: Request) -> Result<Response> {
-        let Request::Act { token, id, action } = request else {
-            return Err(Failure::Invalid);
+    async fn dispatch(
+        &self,
+        locks: &crate::daemon::keyed_locks::KeyedLocks<Scope>,
+        request: Request,
+        received: Instant,
+        peer: Pid,
+    ) -> Result<Response> {
+        let (token, change) = match request {
+            Request::Inventory => return self.state.lock().await.inventory(&self.memory).await,
+            Request::Create { project } => return self.state.lock().await.create(&project),
+            Request::Act { token, id, action } => return self.act(&token.key(), id, action).await,
+            Request::Agent { command } => return self.agent(locks, command, received, peer).await,
+            Request::Open { token } => (token, Change::Open),
+            Request::End { token } => (token, Change::End),
+            Request::Status { token } => (token, Change::Status),
+            Request::Close { token, id } => (token, Change::Close(Some(id))),
+            Request::Keepalive { token, id, seconds } => {
+                (token, Change::Keepalive(Some(id), seconds))
+            }
         };
         let key = token.key();
+        let _guard = locks.lock(key.scope()).await;
+        self.handle(self.state.lock().await, &key, change, received)
+            .await
+    }
+
+    async fn agent(
+        &self,
+        locks: &crate::daemon::keyed_locks::KeyedLocks<Scope>,
+        command: AgentCommand,
+        received: Instant,
+        peer: Pid,
+    ) -> Result<Response> {
+        let policy = self
+            .state
+            .lock()
+            .await
+            .policy
+            .clone()
+            .ok_or(Failure::Disabled)?;
+        let proof = CallerProof::read(peer)?;
+        let scope = proof.scope();
+        let guard = locks.lock(scope.clone()).await;
+        let key = proof.verify(&self.store, policy.t3).await?;
+        let mut state = self.state.lock().await;
+        if let Some(old) = state
+            .registry
+            .sessions
+            .iter()
+            .find(|b| b.session.scope() == scope && b.session != key)
+            .map(|b| b.session.clone())
+        {
+            // a second installation can reuse the thread name without replacing this one
+            if let (
+                Session::T3 {
+                    environment: old_env,
+                    ..
+                },
+                Session::T3 {
+                    environment: new_env,
+                    ..
+                },
+            ) = (&old, &key)
+                && old_env != new_env
+            {
+                return Err(Failure::Session);
+            }
+            self.handle(state, &old, Change::End, received).await?;
+            if proof.verify(&self.store, policy.t3).await? != key {
+                return Err(Failure::Session);
+            }
+            state = self.state.lock().await;
+        }
+        let (change, action) = match command {
+            AgentCommand::Open => (Change::Open, None),
+            AgentCommand::Status => (Change::Status, None),
+            AgentCommand::Close => (Change::Close(None), None),
+            AgentCommand::Keepalive { seconds } => (Change::Keepalive(None, seconds), None),
+            AgentCommand::Act { action } => {
+                let change = if matches!(action, Action::Launch { .. }) {
+                    Change::Open
+                } else {
+                    Change::Status
+                };
+                (change, Some(action))
+            }
+        };
+        let project =
+            || fs::canonicalize(format!("/proc/{peer}/cwd")).map_err(|_| Failure::Invalid);
+        state
+            .registry
+            .sessions
+            .retain(|b| b.session != key || b.desktop.is_some());
+        if let Ok(i) = state.index(&key) {
+            if matches!(action, Some(Action::Launch { .. }))
+                && state.registry.sessions[i].project != project()?
+            {
+                return Err(Failure::Project);
+            }
+        } else {
+            if !matches!(change, Change::Open) {
+                if matches!(state.recent.get(&key), Some((_, Recent::Expired))) {
+                    return Err(Failure::Expired);
+                }
+                return if matches!(change, Change::Status) && action.is_none() {
+                    Ok(Response::Absent)
+                } else {
+                    Err(Failure::Stale)
+                };
+            }
+            if state.registry.sessions.len() >= 128 {
+                return Err(Failure::Capacity);
+            }
+            let boot = state.boot;
+            state.registry.sessions.push(Binding {
+                session: key.clone(),
+                project: project()?,
+                boot,
+                valid_until: now() + i64::from(policy.lifetime),
+                desktop: None,
+            });
+        }
+        let mut response = self.handle(state, &key, change, received).await?;
+        if let Response::Ready {
+            id,
+            agent,
+            output,
+            expires,
+            warning,
+            ..
+        } = &mut response
+        {
+            let owner = key.label();
+            let (kind, reference) = owner.columns();
+            *agent = Some(Details {
+                label: format!("{kind} {reference}"),
+                owner,
+                watch: format!("homebased desktop watch --host {} {id}", self.host),
+            });
+            if let Some(action) = action {
+                // startup or a helper probe may span a provider switch or cancellation
+                if proof.verify(&self.store, policy.t3).await? != key {
+                    return Err(Failure::Session);
+                }
+                drop(guard);
+                match self.act(&key, *id, action).await? {
+                    Response::Action { output: result } => {
+                        *output = Some(result);
+                        let state = self.state.lock().await;
+                        let d = state.registry.sessions[state.index(&key)?]
+                            .desktop
+                            .as_ref()
+                            .filter(|d| d.id == *id)
+                            .ok_or(Failure::Stale)?;
+                        *expires = d.expires;
+                        *warning = d.warning(now());
+                    }
+                    other => return Ok(other),
+                }
+            }
+        } else if action.is_some() {
+            return Err(Failure::Stale);
+        }
+        Ok(response)
+    }
+
+    // only the helper queues actions, so an operator can revoke pending input
+    async fn act(&self, key: &Session, id: Uuid, action: Action) -> Result<Response> {
         let state = self.state.lock().await;
         let binding = &state.registry.sessions[state.index(key)?];
         if binding.boot != state.boot {
@@ -550,7 +740,7 @@ impl Coordinator {
         state.renew(i, idle)?;
         Ok(Response::Action { output })
     }
-    async fn sweep(&self, key: Session) -> Result<()> {
+    async fn sweep(&self, key: &Session) -> Result<()> {
         let state = self.state.lock().await;
         let b = &state.registry.sessions[state.index(key)?];
         let Some(d) = &b.desktop else { return Ok(()) };
@@ -566,6 +756,7 @@ impl Coordinator {
         };
         drop(state);
         if let Some(service) = probe
+            && !key.ended(&self.store).await
             && let Ok(access) = service.probe(id).await
         {
             let mut state = self.state.lock().await;
@@ -585,21 +776,26 @@ impl Coordinator {
         self.stop(key).await
     }
 
-    async fn handle(&self, key: Session, request: Request, received: Instant) -> Result<Response> {
-        let mut state = self.state.lock().await;
+    async fn handle(
+        &self,
+        mut state: tokio::sync::MutexGuard<'_, Owner>,
+        key: &Session,
+        request: Change,
+        received: Instant,
+    ) -> Result<Response> {
         let policy = state.policy.as_ref().ok_or(Failure::Disabled)?;
         let i = state.index(key)?;
         let binding = &state.registry.sessions[i];
         if binding.boot != state.boot {
             return Err(Failure::Session);
         }
-        if matches!(request, Request::End { .. }) {
+        if matches!(request, Change::End) {
             state.registry.sessions[i].valid_until = 0;
             state.save()?;
             drop(state);
             self.stop(key).await?;
             let mut state = self.state.lock().await;
-            state.registry.sessions.retain(|b| b.session != key);
+            state.registry.sessions.retain(|b| &b.session != key);
             state.save()?;
             return Ok(Response::Absent);
         }
@@ -610,37 +806,43 @@ impl Coordinator {
             self.stop(key).await?;
             return Err(Failure::Expired);
         }
-        if matches!(request, Request::Open { .. }) {
-            if let Some((at, result)) = state.starts.get(&key)
+        if matches!(request, Change::Open) {
+            if let Some((at, Recent::Start(result))) = state.recent.get(key)
                 && *at >= received
             {
                 return state.ready(i, (*result)?);
             }
             if binding.desktop.is_none() {
                 let reservation = state.reserve(i, &self.memory).await;
+                if reservation.is_err() && !matches!(key, Session::Manual(_)) {
+                    state.registry.sessions.remove(i);
+                }
                 drop(state);
                 let result = match reservation {
                     Ok((id, setup)) => self.launch(key, id, setup).await,
                     Err(error) => Err(error),
                 };
                 let mut state = self.state.lock().await;
-                state.starts.insert(key, (Instant::now(), result));
-                return state.ready(state.index(key)?, result?);
+                state
+                    .recent
+                    .insert(key.clone(), (Instant::now(), Recent::Start(result)));
+                let access = result?;
+                return state.ready(state.index(key)?, access);
             }
         }
         let Some(d) = &binding.desktop else {
-            return if matches!(request, Request::Status { .. }) {
+            return if matches!(request, Change::Status) {
                 Ok(Response::Absent)
             } else {
                 Err(Failure::Stale)
             };
         };
-        if let Request::Close { id, .. } | Request::Keepalive { id, .. } = &request
+        if let Change::Close(Some(id)) | Change::Keepalive(Some(id), _) = &request
             && *id != d.id
         {
             return Err(Failure::Stale);
         }
-        if matches!(request, Request::Close { .. }) {
+        if matches!(request, Change::Close(_)) {
             drop(state);
             self.stop(key).await?;
             return Ok(Response::Absent);
@@ -654,9 +856,9 @@ impl Coordinator {
         let lifetime = policy.lifetime;
         drop(state);
         let seconds = match request {
-            Request::Keepalive { seconds, .. } if seconds > 0 && seconds <= lifetime => seconds,
-            Request::Keepalive { .. } => return Err(Failure::Invalid),
-            Request::Open { .. } => idle,
+            Change::Keepalive(_, seconds) if seconds > 0 && seconds <= lifetime => seconds,
+            Change::Keepalive(..) => return Err(Failure::Invalid),
+            Change::Open => idle,
             _ => 0,
         };
         let access = service.probe(id).await?;
@@ -668,7 +870,7 @@ impl Coordinator {
         state.ready(i, access)
     }
 
-    async fn launch(&self, key: Session, id: Uuid, setup: Setup) -> Result<Access> {
+    async fn launch(&self, key: &Session, id: Uuid, setup: Setup) -> Result<Access> {
         let result = async {
             let (service, access) = unit::start(id, setup).await?;
             self.memory
@@ -700,9 +902,9 @@ impl Coordinator {
         result
     }
 
-    async fn stop(&self, key: Session) -> Result<()> {
+    async fn stop(&self, key: &Session) -> Result<()> {
         let mut state = self.state.lock().await;
-        state.starts.remove(&key);
+        state.recent.remove(key);
         let Ok(i) = state.index(key) else {
             return Ok(());
         };
@@ -725,6 +927,12 @@ impl Coordinator {
         let mut state = self.state.lock().await;
         let i = state.index(key)?;
         state.registry.sessions[i].desktop = None;
+        if !matches!(key, Session::Manual(_)) && stopping.expires <= now() {
+            // report expiry to callers that just missed the cleanup tick
+            state
+                .recent
+                .insert(key.clone(), (Instant::now(), Recent::Expired));
+        }
         if let Err(e) = state.save() {
             state.registry.sessions[i].desktop = Some(stopping);
             return Err(e);
@@ -755,7 +963,7 @@ mod tests {
             boot: Uuid::now_v7(),
             journal: dir.path().join("missing/desktops.json"),
             registry: Registry::default(),
-            starts: HashMap::new(),
+            recent: HashMap::new(),
         };
         assert!(matches!(owner.create(dir.path()), Err(Failure::Journal)));
         assert!(owner.registry.sessions.is_empty());
