@@ -1,5 +1,9 @@
 //! Only the local socket peer and its launcher supply identity. No HTTP field can select a session
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
 use nix::unistd::{Pid, Uid};
 use ractor::ActorRef;
 use serde::{Deserialize, Serialize};
@@ -9,7 +13,8 @@ use super::protocol::{Failure, Result};
 use crate::cleanup::{self, Environment, ProcessIdentity, ProcessSource, Read, SystemProcesses};
 use crate::daemon::actors::{StoreMsg, call};
 use crate::desktop::view::OwnerLabel;
-use crate::domain::{ProcessStatus, THREAD_ENV_VARS, TaskId, ThreadId};
+use crate::domain::{AgentKind, ProcessStatus, THREAD_ENV_VARS, TaskId, ThreadId};
+use crate::invocation::resolve_agent_binary;
 use crate::run_env::TASK_ID;
 use crate::t3::{self, DesktopMapping, ProviderThread, T3Env};
 use crate::thread_ref::{Caller, T3_THREAD_ENV};
@@ -198,6 +203,64 @@ impl Claim {
     }
 }
 
+// Resolve from daemon settings only. A client-controlled PATH or argv[0] cannot attest a launcher
+enum Launcher {
+    Native(PathBuf),
+    Node {
+        interpreter: PathBuf,
+        script: PathBuf,
+    },
+}
+
+impl Launcher {
+    fn resolve(native: Native) -> Result<Self> {
+        let kind = match native {
+            Native::Codex(_) => AgentKind::Codex,
+            Native::Claude(_) => AgentKind::Claude,
+        };
+        let path = std::env::var("PATH").map_err(|_| Failure::Session)?;
+        let entry = resolve_agent_binary(kind, &path, Path::new("/"))
+            .ok()
+            .filter(|path| path.is_absolute())
+            .and_then(|path| path.canonicalize().ok())
+            .ok_or(Failure::Session)?;
+        if matches!(
+            entry.extension().and_then(OsStr::to_str),
+            Some("js" | "mjs" | "cjs")
+        ) {
+            let interpreter = which::which("node")
+                .ok()
+                .and_then(|path| path.canonicalize().ok())
+                .ok_or(Failure::Session)?;
+            return Ok(Self::Node {
+                interpreter,
+                script: entry,
+            });
+        }
+        Ok(Self::Native(entry))
+    }
+
+    fn matches(&self, pid: Pid, executable: &Path) -> Result<bool> {
+        match self {
+            Self::Native(entry) => Ok(executable == entry),
+            Self::Node {
+                interpreter,
+                script,
+            } if executable == interpreter => {
+                let args =
+                    std::fs::read(format!("/proc/{pid}/cmdline")).map_err(|_| Failure::Session)?;
+                let entry = args
+                    .split(|byte| *byte == 0)
+                    .nth(1)
+                    .ok_or(Failure::Session)?;
+                let path = Path::new(OsStr::from_bytes(entry));
+                Ok(path.is_absolute() && path.canonicalize().as_ref().ok() == Some(script))
+            }
+            Self::Node { .. } => Ok(false),
+        }
+    }
+}
+
 pub(super) struct CallerProof {
     peer: ProcessIdentity,
     claim: Claim,
@@ -224,6 +287,11 @@ impl CallerProof {
     // a nested provider that inherited its parent's markers must supply a new native ID
     fn verify_lineage(&self, child: Option<ProcessIdentity>) -> Result<()> {
         let mut processes = SystemProcesses::new()?;
+        let launcher = match self.claim {
+            Claim::Task(_) => None,
+            Claim::Provider { native, .. } => Some(Launcher::resolve(native)?),
+        };
+        let mut expect_wrapper = false;
         let mut pid = self.peer.pid;
         for _ in 0..64 {
             let Read::Found(info) = processes.info(pid) else {
@@ -248,13 +316,20 @@ impl CallerProof {
                 environment: env_id,
             } = &self.claim
             {
-                let exe = cleanup::executable_path(pid).ok_or(Failure::Session)?;
+                let exe =
+                    std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| Failure::Session)?;
+                let launcher = launcher.as_ref().ok_or(Failure::Session)?;
+                let verified = launcher.matches(pid, &exe)?;
+                if expect_wrapper && !verified {
+                    return Err(Failure::Session);
+                }
                 let env = environment(pid, &mut processes)?;
-                if let Some(program @ ("codex" | "claude")) =
-                    exe.file_name().and_then(|n| n.to_str())
-                {
-                    if program != native.provider().provider()
-                        || value(&env, TASK_ID)?.is_some()
+                // the npm Codex launcher can keep a native child between Node and the shell
+                let wrapped = matches!(launcher, Launcher::Node { .. })
+                    && matches!(native, Native::Codex(_))
+                    && exe.file_name() == Some(OsStr::new("codex"));
+                if verified || wrapped {
+                    if value(&env, TASK_ID)?.is_some()
                         || value(&env, T3_THREAD_ENV)?.is_some_and(|v| Some(v) != thread.as_deref())
                         || value(&env, ENVIRONMENT)?
                             .map(uuid)
@@ -270,9 +345,15 @@ impl CallerProof {
                             return Err(Failure::Session);
                         }
                     }
-                    return Ok(());
-                }
-                if Claim::parse(&env)? != self.claim {
+                    if verified {
+                        return Ok(());
+                    }
+                    expect_wrapper = true;
+                } else if matches!(
+                    exe.file_name().and_then(OsStr::to_str),
+                    Some("codex" | "claude")
+                ) || Claim::parse(&env)? != self.claim
+                {
                     return Err(Failure::Session);
                 }
             }
@@ -417,6 +498,22 @@ mod tests {
           INSERT INTO orchestration_v2_projection_provider_threads
           (provider_thread_id,thread_id,provider,driver,status,updated_at,payload_json)
           VALUES ('a','first','proxy','codex','idle','1','{{\"nativeThreadRef\":{{\"nativeId\":\"{NATIVE}\"}}}}');")).unwrap();
+        db.execute_batch(r#"INSERT INTO orchestration_v2_projection_threads
+          (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,active_provider_thread_id,created_at,updated_at,payload_json)
+          VALUES ('other','test','second','codex','test','test','b','1','1','{}');
+          INSERT INTO orchestration_v2_projection_provider_threads
+          (provider_thread_id,thread_id,provider,driver,status,updated_at,payload_json)
+          VALUES ('b','other','codex','codex','idle','1','{');"#).unwrap();
+        let current = lookup().unwrap();
+        assert_eq!(t3::desktop_mapping(&env, "other"), None);
+        assert_eq!(standalone(), Some(false));
+        db.execute_batch(
+            r#"UPDATE orchestration_v2_projection_provider_threads
+          SET payload_json='{"nativeThreadRef":{"nativeId":42}}' WHERE provider_thread_id='b'"#,
+        )
+        .unwrap();
+        assert_eq!(lookup(), Some(current));
+        assert_eq!(t3::desktop_mapping(&env, "other"), None);
         assert_eq!(standalone(), Some(false));
         assert_eq!(
             t3::desktop_standalone(

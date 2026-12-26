@@ -786,8 +786,21 @@ impl Coordinator {
         let policy = state.policy.as_ref().ok_or(Failure::Disabled)?;
         let i = state.index(key)?;
         let binding = &state.registry.sessions[i];
+        // only verified replacements can retire a previous boot's binding
         if binding.boot != state.boot {
-            return Err(Failure::Session);
+            if matches!(key, Session::Manual(_)) {
+                return Err(Failure::Session);
+            }
+            if !matches!(request, Change::End) {
+                return match &binding.desktop {
+                    Some(Desktop {
+                        id,
+                        phase: Phase::Stopping(_),
+                        ..
+                    }) => Ok(Response::Stopping { id: *id }),
+                    _ => Err(Failure::Session),
+                };
+            }
         }
         if matches!(request, Change::End) {
             state.registry.sessions[i].valid_until = 0;

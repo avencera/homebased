@@ -28,7 +28,9 @@ launch() {
 }
 start() {
     local options=(--setenv=DISPLAY=:1 --setenv=XAUTHORITY=/missing)
-    if [[ -f sessions-proof ]]; then options=(--setenv=HOMEBASED_WEB_LISTEN=off); fi
+    if [[ -f sessions-proof ]]; then
+        options=(--setenv=HOMEBASED_WEB_LISTEN=off "--setenv=HOMEBASED_CLAUDE=$work/claude" "--setenv=HOMEBASED_CODEX=$work/codex")
+    fi
     systemd-run --user -q --unit=proof --collect -p OOMScoreAdjust=100 "${options[@]}" --setenv=NOT_FOR_APPS=secret /opt/fixture/homebased --home "$state" --config "$config" daemon serve "$@"
     for _ in {1..120}; do
         if curl -fs --max-time 1 --unix-socket "$sock" http://localhost/v1/status >/dev/null; then return; fi

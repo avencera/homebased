@@ -9,7 +9,11 @@ two=22222222-2222-4222-8222-222222222222
 three=33333333-3333-4333-8333-333333333333
 four=44444444-4444-4444-8444-444444444444
 # the fixture launcher must stay alive as the parent and set the session only on its command
-for name in codex claude; do cp /bin/bash "$work/$name"; done
+mkdir -p "$work/versions" "$work/unrelated"
+cp /bin/bash "$work/versions/2.1.1"
+ln -s "$work/versions/2.1.1" "$work/claude"
+cp /bin/bash "$work/codex"
+cp /bin/bash "$work/unrelated/codex"
 agent() (
     cd "$project" || exit
     local program=$1
@@ -67,6 +71,7 @@ start
 refuse disabled first open
 refuse session homebased --json desktop status
 refuse session env CODEX_THREAD_ID="$one" homebased --json desktop open
+refuse session agent unrelated/codex env CODEX_THREAD_ID="$one" homebased --json desktop status
 refuse session agent codex env T3CODE_THREAD_ID=first homebased --json desktop status
 refuse session agent codex env CODEX_THREAD_ID="$one" CODEX_SESSION_ID="$two" homebased --json desktop open
 refuse session agent codex env CODEX_THREAD_ID="$one" CLAUDE_CODE_SESSION_ID="$two" homebased --json desktop open
@@ -271,6 +276,25 @@ for attempt in 1 2; do
 done
 first close | jq -e '.state=="absent"'
 count 0
+# model an earlier boot with cleanup blocked on a private scratch directory
+prior=$(first open | jq -er .id)
+stop
+jq --arg id "$prior" '(.sessions[]|select(.desktop.id==$id)|.boot)="77777777-7777-4777-8777-777777777777"' "$state/desktops.json" >"$work/reboot"
+mv "$work/reboot" "$state/desktops.json"
+chmod 500 "/build/tmp/hb-$prior"
+start
+if first status >"$work/stopping"; then exit 1; fi
+jq -e --arg id "$prior" '.state=="stopping" and .id==$id' "$work/stopping"
+projection switched
+refuse storage claude "$three" open
+chmod 700 "/build/tmp/hb-$prior"
+new=$(claude "$three" open | jq -er .id)
+[[ $new != "$prior" ]]
+gone "$prior"
+claude "$three" close | jq -e '.state=="absent"'
+projection initial
+count 0
+echo "previous boot cleanup and replacement passed"
 diff -u "$work/baseline" <(listeners)
 journalctl --user -u proof.service --no-pager >"$work/daemon-log"
 if grep -Eq 'redtest|forktest|--kiosk|iVBOR|MIT-MAGIC-COOKIE' "$work/daemon-log"; then exit 1; fi
@@ -288,5 +312,26 @@ standalone close | jq -e '.state=="absent"'
 count 0
 stop
 echo "idle expiry and new allocation passed"
+# a real Node interpreter with a synthetic entry point and native child
+mv "$work/codex" "$work/versions/codex"
+cat >"$work/provider.cjs" <<'JS'
+const { spawnSync } = require("node:child_process");
+const [program, ...args] = process.argv.slice(2);
+process.exit(spawnSync(program, args, { stdio: "inherit" }).status ?? 1);
+JS
+chmod 700 "$work/provider.cjs"
+ln -s "$work/provider.cjs" "$work/codex"
+cp "$work/provider.cjs" "$work/other.cjs"
+start
+wrapped() {
+    /usr/bin/node "$1" "${@:2}" env CODEX_THREAD_ID="$three" homebased --json desktop status
+}
+wrapped "$work/codex" | jq -e '.state=="absent"'
+wrapped "$work/codex" "$work/versions/codex" -c '"$@"; exit $?' fixture | jq -e '.state=="absent"'
+refuse session wrapped "$work/other.cjs"
+refuse session wrapped "$work/other.cjs" "$work/versions/codex" -c '"$@"; exit $?' fixture
+count 0
+stop
+echo "Node launcher and mismatched entry point checks passed"
 [[ $self_test = passed ]]
 echo "sessions proof complete"

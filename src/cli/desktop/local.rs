@@ -172,11 +172,13 @@ impl Local {
             } => target.input(Input::Scroll { x, y, direction }),
             Self::Key { target, chord } => target.input(Input::Key { chord }),
             Self::Type { target } => {
-                let mut text = String::new();
-                io::stdin().lock().take(1025).read_to_string(&mut text)?;
-                if text.is_empty() || text.len() > 1024 || text.contains('\0') {
-                    return Err(usage("expected 1 to 1024 UTF-8 bytes without NUL"));
+                let invalid = || usage("expected 1 to 1024 UTF-8 bytes without NUL");
+                let mut bytes = Vec::new();
+                io::stdin().lock().take(1025).read_to_end(&mut bytes)?;
+                if bytes.is_empty() || bytes.len() > 1024 || bytes.contains(&0) {
+                    return Err(invalid());
                 }
+                let text = String::from_utf8(bytes).map_err(|_| invalid())?;
                 target.input(Input::Type { text })
             }
             Self::SelfTest => unreachable!("separate operator test"),

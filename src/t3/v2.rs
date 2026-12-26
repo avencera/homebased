@@ -1302,9 +1302,11 @@ pub(crate) fn desktop_standalone(env: &super::T3Env, provider: ProviderThread) -
     let known = matching_sessions(
         &db,
         provider,
-        "SELECT json_extract(payload_json,'$.nativeThreadRef.nativeId')
-         FROM orchestration_v2_projection_provider_threads
-         WHERE COALESCE(driver,provider) = ?1",
+        "SELECT CASE WHEN json_valid(p.payload_json)
+                     AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
+                THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END
+         FROM orchestration_v2_projection_provider_threads p
+         WHERE COALESCE(p.driver,p.provider) = ?1",
     )? != 0;
     if known || !has_legacy_table(&db).ok()? {
         return Some(!known);
@@ -1355,7 +1357,9 @@ pub(crate) fn desktop_mapping(env: &super::T3Env, thread: &str) -> Option<(Uuid,
     let owners = matching_sessions(
         &db,
         provider,
-        "SELECT json_extract(p.payload_json,'$.nativeThreadRef.nativeId')
+        "SELECT CASE WHEN json_valid(p.payload_json)
+                     AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
+                THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END
          FROM orchestration_v2_projection_threads t
          JOIN orchestration_v2_projection_provider_threads p
            ON p.provider_thread_id = t.active_provider_thread_id

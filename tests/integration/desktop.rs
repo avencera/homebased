@@ -1,6 +1,46 @@
 //! The default daemon must reject live tests and attachment without creating a journal
 
+use std::io::Write;
+use std::process::Stdio;
+
 use super::{Harness, THREAD, Value};
+
+#[test]
+fn type_checks_the_byte_limit_before_decoding() {
+    let h = Harness::new();
+    for (input, expected) in [("é".repeat(512), 1), ("€".repeat(400), 2)] {
+        let mut child = h
+            .cmd()
+            .args([
+                "--json",
+                "desktop",
+                "type",
+                "--frame",
+                THREAD,
+                "--window",
+                &format!("{THREAD}:10"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(expected));
+        if expected == 2 {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("1024 UTF-8 bytes"));
+        } else {
+            let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(response["error"], "disabled");
+        }
+    }
+}
 
 #[test]
 fn disabled_desktops_and_operator_boundary() {

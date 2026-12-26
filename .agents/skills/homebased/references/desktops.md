@@ -8,7 +8,7 @@ Keep T3 preview for normal browser work. Use a private desktop for a headed brow
 4. Check the image and target before sending input. Add `--window "$window" --frame "$frame"` to each `homebased desktop` input command. Examples are `click 800 450`, `scroll 800 450 down`, `key End` and `type`. Pipe up to 1024 UTF-8 bytes to `type` on standard input. Capture a fresh frame before each input and after operator release. Never replay failed input.
 5. Use `homebased desktop keepalive 3600` to request one hour within the lifetime limit. Copy wanted files into the project before `homebased desktop close` or task completion.
 
-The daemon checks the local task attempt first. Otherwise it checks the Codex or Claude launcher and native session. T3 also needs a unique active mapping. A thread ID alone cannot attach. On `session` or `lookup`, stop desktop actions and report the failure. Never set identity or display variables, select another desktop by ID, or reuse a browser profile. Keep text, images, cookies, tokens and arguments out of logs.
+The daemon checks the local task attempt first. Otherwise it checks the native session and the configured Codex or Claude launcher. The daemon must resolve the same executable and, for Node, the same script. T3 also needs a unique active mapping. A thread ID alone cannot attach. On `session` or `lookup`, stop desktop actions and report the failure. On `stopping`, wait for cleanup. Never set identity or display variables, select another desktop by ID, or reuse a browser profile. Keep text, images, cookies, tokens and arguments out of logs.
 
 ## Operator
 
