@@ -1016,6 +1016,45 @@ fn interim_failure_stays_visible_after_terminal_success_and_terminal_failure_is_
 }
 
 #[test]
+fn a_sleeping_progress_callback_blocks_the_exit_but_not_shutdown() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("db")).unwrap();
+    let id = TaskId::new();
+    insert_local(&store, id);
+    store
+        .cas_status(id, ProcessStatus::Queued, ProcessStatus::Running)
+        .unwrap();
+    store
+        .append_report(id, &ReportOutcome::Succeeded, "interim", true)
+        .unwrap();
+    deliver_outbound_events(&mut store, id, |_| {
+        DeliveryOutcome::Deferred("asleep".into())
+    });
+    store
+        .cas_exit(id, ProcessStatus::Running, &ExitReason::Exit { code: 0 })
+        .unwrap();
+
+    // the same exit moves from local outbox to inbox behind the sleeping thread
+    let exit = store
+        .pending_outbound_events(id)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .event;
+    assert_eq!(exit.seq.get(), 4);
+    assert!(!store.has_pending_terminal_callbacks().unwrap());
+    store.accept_inbound_event(&exit).unwrap();
+    assert!(!store.has_pending_terminal_callbacks().unwrap());
+
+    let progress = NonZeroU64::new(3).unwrap();
+    store.reserve_inbox_attempt(id, progress).unwrap().unwrap();
+    store
+        .settle_inbox_attempt(id, progress, DeliveryOutcome::Delivered)
+        .unwrap();
+    assert!(store.has_pending_terminal_callbacks().unwrap());
+}
+
+#[test]
 fn terminal_callback_waiting_projects_to_callback_status() {
     let dir = tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("db")).unwrap();

@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, params_from_iter};
 use super::Store;
 use super::events::is_terminal_callback_event;
 use crate::callback::EventKind;
-use crate::domain::{CallbackStatus, ProcessStatus, TaskId, TaskRow, ThreadId};
+use crate::domain::{CallbackStatus, TaskId, TaskRow, ThreadId};
 use crate::error::AppError;
 use crate::events::{DeliveryState, EventPayload, TaskEvent};
 use crate::machine::MachineId;
@@ -112,27 +112,34 @@ impl Store {
         Ok(presentations)
     }
 
-    /// Whether a terminal callback still waits for its inbox result to settle
+    /// Whether this origin can make progress on a pending terminal callback
     pub fn has_pending_terminal_callbacks(&self) -> Result<bool, AppError> {
-        // waiting threads can sleep for hours; their events remain durable across restarts
-        let rows = self.list_tasks(
-            &[
-                ProcessStatus::Succeeded,
-                ProcessStatus::Failed,
-                ProcessStatus::Cancelled,
-                ProcessStatus::Lost,
-                ProcessStatus::Preempted,
-            ],
-            None,
-        )?;
-        for row in rows {
-            if matches!(
-                self.terminal_callback(&row)?,
-                Some(CallbackStatus::Pending | CallbackStatus::Sending)
-            ) {
+        // the inbox owns accepted events, even before the executor gets its
+        // acknowledgement. Only local exits can still be on their way here
+        let mut statement = self.conn.prepare(&format!(
+            "WITH pending AS (
+                SELECT task_id, seq, event_json FROM origin_inbox
+                WHERE {} AND json_extract(delivery_json, '$.type') = 'pending_delivery'
+                UNION ALL
+                SELECT o.task_id, o.seq, o.event_json FROM executor_outbox o
+                JOIN origin_routes r ON r.task_id = o.task_id
+                WHERE o.state = 'pending'
+                  AND o.seq > json_extract(r.route_json, '$.last_accepted_seq')
+             )
+             SELECT event_json FROM pending p
+             WHERE NOT EXISTS (
+                SELECT 1 FROM origin_inbox earlier
+                WHERE earlier.task_id = p.task_id AND earlier.seq < p.seq
+                  AND json_extract(earlier.delivery_json, '$.type') = 'awaiting_thread'
+             )",
+            super::schema::UNSETTLED_INBOX_EVENT
+        ))?;
+        for event in statement.query_map([], |row| row.get::<_, String>(0))? {
+            if is_terminal_callback_event(&serde_json::from_str(&event?)?) {
                 return Ok(true);
             }
         }
+
         Ok(false)
     }
 

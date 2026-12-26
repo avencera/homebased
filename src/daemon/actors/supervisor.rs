@@ -430,17 +430,22 @@ impl Actor for SupervisorActor {
         message: SupervisionEvent,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        // other actors retain these refs, so replacing a singleton here would
+        // leave dead handles in use; let the host restart serve instead
+        let required = |id| {
+            id == state.store.get_id()
+                || id == state.callback.get_id()
+                || id == state.memory.get_id()
+                || id == state.waiters.actor_id()
+                || state
+                    .queue
+                    .as_ref()
+                    .is_some_and(|queue| queue.get_id() == id)
+        };
         match message {
             SupervisionEvent::ActorFailed(who, err) => {
                 let name = who.get_name();
-                // store and callback are singletons the whole daemon depends on
-                // and every live task actor holds their refs; there is no
-                // correct in-process recovery, so fail and let the host unit
-                // restart `serve` (DEC-20)
-                if matches!(
-                    name.as_deref(),
-                    Some(STORE_NAME | CALLBACK_NAME | QUEUE_NAME | MEMORY_NAME)
-                ) {
+                if required(who.get_id()) {
                     tracing::error!(actor = ?name, "daemon actor failed; stopping serve: {err}");
                     return Err(err);
                 }
@@ -452,6 +457,11 @@ impl Actor for SupervisorActor {
                 }
             }
             SupervisionEvent::ActorTerminated(who, _, _) => {
+                if required(who.get_id()) {
+                    let message = format!("required daemon actor {who:?} stopped");
+                    tracing::error!("{message}");
+                    return Err(message.into());
+                }
                 if let Some(id) = task_id_from_name(who.get_name()) {
                     state.tasks.remove(&id);
                     publish_watched(state);

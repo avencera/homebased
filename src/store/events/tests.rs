@@ -132,6 +132,64 @@ fn preempted_event_and_state_must_agree() {
 }
 
 #[test]
+fn a_remote_exit_behind_a_sleeping_report_does_not_delay_shutdown() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("db")).unwrap();
+    let route = route();
+    store.insert_origin_route(&route).unwrap();
+    let report = callback_event(&route, 1, None);
+    store.accept_inbound_event(&report).unwrap();
+    store
+        .accept_inbound_event(&callback_event(&route, 2, Some(ProcessStatus::Succeeded)))
+        .unwrap();
+    assert!(store.has_pending_terminal_callbacks().unwrap());
+    store
+        .reserve_inbox_attempt(route.task, report.seq)
+        .unwrap()
+        .unwrap();
+    store
+        .settle_inbox_attempt(
+            route.task,
+            report.seq,
+            DeliveryOutcome::Deferred("asleep".into()),
+        )
+        .unwrap();
+    assert!(!store.has_pending_terminal_callbacks().unwrap());
+}
+
+#[test]
+fn a_remote_terminal_event_keeps_the_origin_busy_until_delivery() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("db")).unwrap();
+    let route = route();
+    store.insert_origin_route(&route).unwrap();
+    let callback = callback_event(&route, 1, Some(ProcessStatus::Succeeded));
+    store.accept_inbound_event(&callback).unwrap();
+    assert!(store.has_pending_terminal_callbacks().unwrap());
+    store
+        .reserve_inbox_attempt(route.task, callback.seq)
+        .unwrap()
+        .unwrap();
+    assert!(store.has_pending_terminal_callbacks().unwrap());
+    store
+        .settle_inbox_attempt(
+            route.task,
+            callback.seq,
+            DeliveryOutcome::Deferred("asleep".into()),
+        )
+        .unwrap();
+    assert!(!store.has_pending_terminal_callbacks().unwrap());
+    store
+        .reserve_inbox_attempt(route.task, callback.seq)
+        .unwrap()
+        .unwrap();
+    store
+        .settle_inbox_attempt(route.task, callback.seq, DeliveryOutcome::Delivered)
+        .unwrap();
+    assert!(!store.has_pending_terminal_callbacks().unwrap());
+}
+
+#[test]
 fn first_duplicate_conflict_gap_and_unknown_route() {
     let dir = tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("db")).unwrap();

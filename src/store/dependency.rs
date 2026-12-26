@@ -967,6 +967,57 @@ mod tests {
     }
 
     #[test]
+    fn a_competing_peak_reduction_cannot_be_undone_by_a_stale_read() {
+        use crate::memory::MemPeak;
+        use crate::store::PeakChange;
+        use std::cell::Cell;
+
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("db");
+        let mut store = Store::open(&db).unwrap();
+        let mut route = held_route(MachineId::new());
+        route.origin_machine = route.execution_machine;
+        route.spec.machine = None;
+        let peak = |s| MemPeak::parse(s).unwrap();
+        store
+            .insert_origin_route_with(
+                &route,
+                &ReleaseTerms {
+                    mem_peak: Some(peak("8")),
+                    ..ReleaseTerms::default()
+                },
+            )
+            .unwrap();
+
+        // commit the first reduction exactly when the second writer asks for the lock
+        thread_local! {
+            static WRITER: Cell<Option<rusqlite::Connection>> = const { Cell::new(None) };
+        }
+        let writer = rusqlite::Connection::open(db).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute(
+                "UPDATE origin_routes SET lowered_peak_mib = ?1",
+                [i64::try_from(peak("2").mib()).unwrap()],
+            )
+            .unwrap();
+        WRITER.set(Some(writer));
+        store
+            .conn
+            .busy_handler(Some(|_| {
+                WRITER
+                    .take()
+                    .is_some_and(|writer| writer.execute_batch("COMMIT").is_ok())
+            }))
+            .unwrap();
+        assert_eq!(
+            store.lower_peak(route.task, peak("4")).unwrap(),
+            PeakChange::Raise { current: peak("2") }
+        );
+        assert_eq!(store.held_routes().unwrap()[0].mem_peak, Some(peak("2")));
+    }
+
+    #[test]
     fn a_route_yields_to_a_gpu_job_only_when_it_runs_here_without_a_peak() {
         let dir = tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("db")).unwrap();
@@ -1147,6 +1198,7 @@ mod tests {
         ));
         let event = terminal_callback(&store, route.task);
         assert_eq!(event.event, crate::callback::EventKind::TaskCancelled);
+        assert!(store.has_pending_terminal_callbacks().unwrap());
         assert_eq!(event.cancel_reason, Some(cause));
         assert_eq!(
             store.dependency_states(&[route.task.into()]).unwrap(),

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 
-import { fetchTask, isTaskDetail } from './api.ts';
+import { fetchTask, fetchTaskWithLog, isTaskDetail } from './api.ts';
 
 const originalFetch = globalThis.fetch;
 
@@ -71,4 +71,61 @@ test('a task known only by its route decodes as a route', async () => {
 	assert.ok(!isTaskDetail(record));
 	assert.equal(record.availability, 'detail_unavailable');
 	assert.equal(record.execution_machine, held.execution_machine);
+});
+
+const ended = { ...held, status: 'succeeded', output_log: '/task/output.log' };
+const finalTail = { api_version: 1, id: held.id, log: 'done\n', truncated: false };
+
+test('a held task can finish between polls and still show its log', async () => {
+	let calls = 0;
+	globalThis.fetch = async () => {
+		calls++;
+		return Response.json(held);
+	};
+	assert.equal((await fetchTaskWithLog(held.id, 200)).logTail, null);
+	assert.equal(calls, 1);
+	globalThis.fetch = async (url) =>
+		Response.json(String(url).includes('/log?') ? finalTail : ended);
+	const result = await fetchTaskWithLog(held.id, 200);
+	assert.equal(result.task.status, 'succeeded');
+	assert.deepEqual(result.logTail, finalTail);
+});
+
+for (const early of ['not started', 'partial output']) {
+	test(`a terminal detail includes the final output even if an earlier read would see ${early}`, async () => {
+		let launched = false;
+		globalThis.fetch = async (url) => {
+			if (!String(url).includes('/log?')) {
+				launched = true;
+				return Response.json(ended);
+			}
+			if (launched) return Response.json(finalTail);
+			return early === 'not started'
+				? Response.json(
+						{ error: { code: 'task_not_started', message: 'not started' } },
+						{ status: 404 }
+					)
+				: Response.json({ ...finalTail, log: '' });
+		};
+		const result = await fetchTaskWithLog(held.id, 200);
+		assert.deepEqual(result.logTail, finalTail);
+	});
+}
+
+test('retention between detail and log reads refreshes the pruning date', async () => {
+	let pruned = false;
+	globalThis.fetch = async (url) => {
+		if (String(url).includes('/log?')) {
+			pruned = true;
+			return Response.json(
+				{ error: { code: 'output_pruned', message: 'pruned' } },
+				{ status: 404 }
+			);
+		}
+		return Response.json(pruned ? { ...ended, output_pruned_at: held.updated_at } : ended);
+	};
+	const { task, logTail } = await fetchTaskWithLog(held.id, 200);
+	assert.ok(isTaskDetail(task));
+	assert.equal(task.output_pruned_at, held.updated_at);
+	assert.equal(logTail, null);
 });

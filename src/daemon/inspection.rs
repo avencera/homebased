@@ -236,7 +236,10 @@ async fn show_task(state: &AppState, id: TaskId) -> Result<Value, AppError> {
                 annotate(&mut value, origin, *machine, *machine, "available");
                 if let Some(route) = records.routes.values().next() {
                     value["failed_events"] = json!(route.failed_events);
-                    value["waiting_events"] = json!(local_waiting(state, id).await?);
+                    // a peer's route does not tell us which callbacks are waiting
+                    if route.origin_machine == state.machine.identity.machine {
+                        value["waiting_events"] = json!(local_waiting(state, id).await?);
+                    }
                 }
                 return Ok(value);
             }

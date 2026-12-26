@@ -107,6 +107,14 @@ impl Store {
     /// A peak only goes down: room a lower peak gives back may be granted to
     /// other work at once, so raising it again could overcommit the bar
     pub fn lower_peak(&self, task: TaskId, peak: MemPeak) -> Result<PeakChange, AppError> {
+        self.immediate(|| self.lower_peak_in_transaction(task, peak))
+    }
+
+    fn lower_peak_in_transaction(
+        &self,
+        task: TaskId,
+        peak: MemPeak,
+    ) -> Result<PeakChange, AppError> {
         let id = task.to_string();
         let mib = i64::try_from(peak.mib()).map_err(|_| AppError::Internal {
             message: format!("a memory peak of {peak} is out of range"),
