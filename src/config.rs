@@ -542,14 +542,24 @@ struct RawPools {
 /// secret written where it does not belong; the key names of `unknown field`
 /// and the like, and the `expected` list from the schema, stay
 fn mask_values(message: &str) -> String {
-    let (read, expected) = message
-        .find("expected")
-        .map_or((message, ""), |at| message.split_at(at));
-    let mut masked = String::with_capacity(read.len());
+    // serde prints enum values with unescaped backticks, including any fake
+    // schema separator inside the value
+    if let Some(variant) = message.strip_prefix("unknown variant `") {
+        return match variant.rsplit_once("`, expected ") {
+            Some((_, expected)) => format!("unknown variant `…`, expected {expected}"),
+            None => "unknown variant `…`".into(),
+        };
+    }
+    let mut masked = String::with_capacity(message.len());
     // inside a quote: its closing character, and whether its text stays
     let mut inside: Option<(char, bool)> = None;
-    for ch in read.chars() {
+    let mut chars = message.chars();
+    while let Some(ch) = chars.next() {
         match inside {
+            // serde renders strings with escaped quotes and backslashes
+            Some(('"', false)) if ch == '\\' => {
+                chars.next();
+            }
             Some((close, keep)) if ch == close => {
                 if !keep {
                     masked.push('…');
@@ -560,6 +570,12 @@ fn mask_values(message: &str) -> String {
             Some((_, true)) => masked.push(ch),
             Some((_, false)) => {}
             None => {
+                // only the schema suffix outside a quoted value is trusted
+                if ch == ',' && chars.as_str().starts_with(" expected ") {
+                    masked.push(ch);
+                    masked.push_str(chars.as_str());
+                    break;
+                }
                 let keep = [
                     "unknown field ",
                     "missing field ",
@@ -578,7 +594,7 @@ fn mask_values(message: &str) -> String {
     if matches!(inside, Some((_, false))) {
         masked.push('…');
     }
-    masked + expected
+    masked
 }
 
 #[derive(Debug, Deserialize)]
@@ -2254,6 +2270,22 @@ address = "http://training:7677"
         // a loopback relay may use plain http, as a local test relay does
         let local = "[fleet.iroh.private_relay]\nurl = \"http://127.0.0.1:3340\"\ntoken_file = \"/etc/homebased/relay-token\"";
         parse(local).unwrap();
+    }
+
+    #[test]
+    fn expected_in_a_quoted_value_does_not_expose_the_rest_of_the_secret() {
+        for value in [
+            "unexpected-secret",
+            "prefix, expected secret",
+            r#"token", expected secret"#,
+        ] {
+            let err = Config::parse(&format!("[fleet]\nenabled = '{value}'")).unwrap_err();
+            assert!(err.contains("expected a boolean"), "{err}");
+            assert!(!err.contains("secret"), "{err}");
+        }
+        let err = Config::parse("[power]\nwaiting_tasks = 'token`, expected secret'").unwrap_err();
+        assert!(err.contains("when_in_use"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
     }
 
     #[test]
