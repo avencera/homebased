@@ -64,7 +64,7 @@ async fn protocol_12_fleet() -> (Daemon, Daemon) {
 }
 
 fn waiting_container(origin: &Daemon, executor: &Daemon) -> Value {
-    let mut spec = cli_remote_spec(executor, vec!["true"]);
+    let mut spec = cli_remote_spec(executor, vec!["/bin/sh", "-c", "true"]);
     spec.thread = ThreadId::DETACHED;
     let mut body = json!({
         "spec": spec,
@@ -120,7 +120,7 @@ async fn incompatible_container_cannot_replace_waiting_work() {
     .await;
     assert_eq!(status, 200, "{pending}");
     let mut valid = waiting_container(&origin, &executor);
-    valid["spec"]["workload"] = json!({"type":"task", "command":["true"]});
+    valid["spec"]["workload"] = json!({"type":"task", "command":["/bin/sh", "-c", "true"]});
     valid["after"] = json!([task_id(&pending)]);
     valid["coalesce"] = json!("build");
     let (status, held) = submit(&origin, &valid).await;
@@ -165,7 +165,7 @@ async fn a_recovered_replacement_supersedes_an_incompatible_container_without_fa
     let mut replacement = store.origin_route_by_task(older).unwrap().unwrap();
     replacement.request = RequestId::new();
     replacement.task = TaskId::new();
-    replacement.spec = cli_remote_spec(&executor, vec!["/bin/true"]);
+    replacement.spec = cli_remote_spec(&executor, vec!["/bin/sh", "-c", "true"]);
     replacement.spec.thread = ThreadId::DETACHED;
     store
         .insert_origin_route_with(&replacement, &terms)
