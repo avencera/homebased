@@ -191,8 +191,10 @@ it answers.
 Set `coalesce` with `wait_for_machine` for work where only the newest request
 matters, such as an update. Once a submit with a `coalesce` key is accepted,
 every older task with the same key and machine that still waits on this daemon
-is cancelled with `cancel_reason` `superseded`. A task whose launch already
-began is left alone.
+is cancelled with `cancel_reason` `superseded`. While the replacement awaits
+acceptance, the older task keeps waiting, even if the machine now lacks
+support for its container settings. If the replacement is refused, Homebased
+checks the older task again. A task whose launch already began is left alone.
 
 ```json
 {

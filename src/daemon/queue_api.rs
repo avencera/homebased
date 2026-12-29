@@ -854,6 +854,7 @@ async fn check_held_authority(
     };
     match fleet.connect(authority).await {
         Ok(destination) => require_protocol(authority, destination.protocol, needed),
+        Err(error @ AppError::ClusterProtocolIncompatible { .. }) => Err(error),
         Err(_) => Ok(()),
     }
 }

@@ -188,7 +188,7 @@ Set `after` (or `--after`) to hold a task on its origin until every dependency s
 
 Set `wait_for_machine: true` with `machine` for machines that sleep (e.g., laptops). The daemon probes readiness before sending, returning `queued` if ready or `held` otherwise and retrying whenever the machine answers. A battery-powered Mac answers ready after 2 minutes of unbroken user activity (avoiding dark wakes); desktop Macs and Linux answer ready immediately (`power.waiting_tasks = "always"|"when_in_use"` in executor config overrides).
 
-Add `coalesce` when only the newest request matters: accepting a new task cancels older still-waiting tasks with the same key and machine (`cancel_reason: {"type":"superseded","by":"<newer>"}`). Both `wait_for_machine` and `coalesce` stay on the origin, appear in `task show`, and are part of request identity.
+Add `coalesce` when only the newest request matters. Older tasks with the same key and machine keep waiting until the replacement is accepted or refused. Acceptance cancels them (`cancel_reason: {"type":"superseded","by":"<newer>"}`). Refusal lets them proceed through the usual launch checks. Both `wait_for_machine` and `coalesce` stay on the origin, appear in `task show`, and are part of request identity.
 
 ### Wait for host memory
 

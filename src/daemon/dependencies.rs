@@ -911,11 +911,6 @@ async fn retry_release(
             }
         )
     {
-        // `begin_held_launch` cancelled a superseded route atomically without
-        // sending it; dispatch its unlaunched terminal event promptly
-        let _ = state
-            .supervisor
-            .cast(SupervisorMsg::DispatchInbox { id: task });
         outcome = Release::Cancelled;
     }
     retries.record(task, released, "held task launch deferred");
@@ -942,13 +937,27 @@ pub(super) async fn refuse_held_launch(
     id: TaskId,
     error: AppError,
 ) -> Result<(), AppError> {
-    call(&state.store, |reply| StoreMsg::RefuseHeldLaunch {
+    let route = call(&state.store, |reply| StoreMsg::RefuseHeldLaunch {
         id,
         reason: error.to_string(),
         reply,
     })
     .await?;
-    state.supervisor.cast(SupervisorMsg::DispatchInbox { id })?;
+    dispatch_held_ending(state, &route)
+}
+
+pub(super) fn dispatch_held_ending(state: &AppState, route: &OriginRoute) -> Result<(), AppError> {
+    if matches!(
+        route.submission,
+        SubmissionState::Rejected { .. }
+            | SubmissionState::Held {
+                phase: HeldPhase::Cancelled { .. }
+            }
+    ) {
+        state
+            .supervisor
+            .cast(SupervisorMsg::DispatchInbox { id: route.task })?;
+    }
     Ok(())
 }
 

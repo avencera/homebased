@@ -331,6 +331,22 @@ pub(super) async fn release(
     waits_for_machine: bool,
 ) -> Result<(), AppError> {
     let _request_guard = state.locks.origin_submissions.lock(route.request).await;
+    let Some(route) = call(&state.store, |reply| StoreMsg::OriginRoute {
+        id: route.task,
+        reply,
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        route.submission,
+        SubmissionState::Held {
+            phase: HeldPhase::Waiting | HeldPhase::Launching
+        }
+    ) {
+        return Ok(());
+    }
     let fleet = state
         .fleet
         .handle()
@@ -368,7 +384,7 @@ pub(super) async fn release(
             phase: HeldPhase::Launching
         }
     ) {
-        return Ok(());
+        return super::dependencies::dispatch_held_ending(state, &route);
     }
     let wire = execution_wire(&route, destination.protocol, route.execution_machine)?;
     let response = ClusterClient::default()
@@ -888,6 +904,54 @@ mod tests {
             last_accepted_seq: 0,
             last_settled_seq: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn release_skips_a_route_resolved_while_waiting_for_its_request_lock() {
+        use crate::machine_wait::MachineWait;
+        use crate::store::Store;
+        use crate::submission::{HeldPhase, ReleaseTerms};
+        use futures_util::FutureExt;
+
+        let _supervisor_guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _shutdown, supervisor) =
+            crate::daemon::test_support::test_state(dir.path()).await;
+        let mut store = Store::open(&state.home.db_path()).unwrap();
+        let mut route = direct_route();
+        route.submission = SubmissionState::Held {
+            phase: HeldPhase::Waiting,
+        };
+        super::release(&state, route.clone(), true).await.unwrap();
+        let terms = ReleaseTerms {
+            machine_wait: Some(MachineWait { coalesce: None }),
+            ..ReleaseTerms::default()
+        };
+        store.insert_origin_route_with(&route, &terms).unwrap();
+        let task = route.task;
+        let guard = state.locks.origin_submissions.lock(route.request).await;
+        let mut release = std::pin::pin!(super::release(&state, route, true));
+        assert!(release.as_mut().now_or_never().is_none());
+        store.begin_held_launch(task).unwrap();
+        store
+            .resolve_origin_route(task, SubmissionState::Accepted)
+            .unwrap();
+        drop(guard);
+
+        release.await.unwrap();
+        assert_eq!(
+            store
+                .origin_route_by_task(task)
+                .unwrap()
+                .unwrap()
+                .submission,
+            SubmissionState::Accepted
+        );
+        assert!(store.inbound_events(task).unwrap().is_empty());
+        state.supervisor.stop(None);
+        supervisor.await.unwrap();
     }
 
     fn identity_response(protocol_version: u32) -> ClusterResponse {

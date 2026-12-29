@@ -87,6 +87,11 @@ enum CoalescedSuperseder {
     Confirmed(TaskId),
 }
 
+enum HeldLaunch<'a> {
+    Begin,
+    Refuse(&'a str),
+}
+
 /// Cancel older waiting routes with the same coalesce key and execution machine
 /// inside the transaction that inserts an already-admitted held replacement
 pub(super) fn supersede_coalesced_waiting_on(
@@ -812,60 +817,22 @@ impl Store {
     /// resend keeps its identity; any other route is returned as saved for the
     /// caller to inspect
     pub fn begin_held_launch(&mut self, task: TaskId) -> Result<OriginRoute, AppError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mut route, _) =
-            dependent_route_on(&tx, task)?.ok_or(AppError::TaskNotFound { id: task })?;
-        if matches!(
-            route.submission,
-            SubmissionState::Held {
-                phase: HeldPhase::Waiting
-            }
-        ) {
-            if route.origin_machine == route.execution_machine {
-                return Err(AppError::Internal {
-                    message: format!("local held task {task} has no remote launch"),
-                });
-            }
-            match superseding_coalesced_task_on(&tx, &route)? {
-                CoalescedSuperseder::Confirmed(by) => {
-                    let cause = HeldCancellation::Superseded { by };
-                    route.submission = SubmissionState::Held {
-                        phase: HeldPhase::Cancelled { cause },
-                    };
-                    append_unlaunched_event_on(
-                        &tx,
-                        &self.tasks_dir,
-                        &mut route,
-                        UnlaunchedEnding::Cancelled(cause),
-                    )?;
-                }
-                CoalescedSuperseder::Pending => {
-                    // leave the older route waiting until the newer replacement
-                    // either gets accepted (cancelling this route) or rejected
-                    // (allowing this route to launch)
-                }
-                CoalescedSuperseder::None => {
-                    route.submission = SubmissionState::Held {
-                        phase: HeldPhase::Launching,
-                    };
-                    route.last_updated_at = Utc::now();
-                    save_route_on(&tx, &route)?;
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(route)
+        self.update_held_launch(task, HeldLaunch::Begin)
     }
 
-    /// Close a waiting route whose launch was refused before any task was saved
-    ///
-    /// The route is rejected with `reason`, and its thread gets `TASK_FAILED`
+    /// Reject a waiting launch unless a newer coalesced task takes precedence
     pub fn refuse_held_launch(
         &mut self,
         task: TaskId,
         reason: &str,
+    ) -> Result<OriginRoute, AppError> {
+        self.update_held_launch(task, HeldLaunch::Refuse(reason))
+    }
+
+    fn update_held_launch(
+        &mut self,
+        task: TaskId,
+        launch: HeldLaunch<'_>,
     ) -> Result<OriginRoute, AppError> {
         let tx = self
             .conn
@@ -878,15 +845,46 @@ impl Store {
                 phase: HeldPhase::Waiting
             }
         ) {
-            route.submission = SubmissionState::Rejected {
-                reason: reason.to_owned(),
-            };
-            append_unlaunched_event_on(
-                &tx,
-                &self.tasks_dir,
-                &mut route,
-                UnlaunchedEnding::LaunchRefused(reason.to_owned()),
-            )?;
+            if matches!(launch, HeldLaunch::Begin)
+                && route.origin_machine == route.execution_machine
+            {
+                return Err(AppError::Internal {
+                    message: format!("local held task {task} has no remote launch"),
+                });
+            }
+            match (superseding_coalesced_task_on(&tx, &route)?, launch) {
+                (CoalescedSuperseder::Confirmed(by), _) => {
+                    let cause = HeldCancellation::Superseded { by };
+                    route.submission = SubmissionState::Held {
+                        phase: HeldPhase::Cancelled { cause },
+                    };
+                    append_unlaunched_event_on(
+                        &tx,
+                        &self.tasks_dir,
+                        &mut route,
+                        UnlaunchedEnding::Cancelled(cause),
+                    )?;
+                }
+                (CoalescedSuperseder::Pending, _) => {}
+                (CoalescedSuperseder::None, HeldLaunch::Begin) => {
+                    route.submission = SubmissionState::Held {
+                        phase: HeldPhase::Launching,
+                    };
+                    route.last_updated_at = Utc::now();
+                    save_route_on(&tx, &route)?;
+                }
+                (CoalescedSuperseder::None, HeldLaunch::Refuse(reason)) => {
+                    route.submission = SubmissionState::Rejected {
+                        reason: reason.to_owned(),
+                    };
+                    append_unlaunched_event_on(
+                        &tx,
+                        &self.tasks_dir,
+                        &mut route,
+                        UnlaunchedEnding::LaunchRefused(reason.to_owned()),
+                    )?;
+                }
+            }
         }
         tx.commit()?;
         Ok(route)
@@ -1217,6 +1215,71 @@ mod tests {
                     DependencyState::Ended(TaskOutcome::Failed.into())
                 ))
             )]
+        );
+    }
+
+    #[test]
+    fn launch_refusal_defers_to_a_pending_replacement_then_cancels_once() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        let machine = MachineId::new();
+        let older = held_route(machine);
+        let newer = held_route(machine);
+        let terms = machine_terms(Some("build"));
+        store.insert_origin_route_with(&older, &terms).unwrap();
+        store.insert_origin_route_with(&newer, &terms).unwrap();
+
+        let reason = "incompatible protocol";
+        let deferred = store.refuse_held_launch(older.task, reason).unwrap();
+        assert_eq!(deferred, older);
+        assert!(store.inbound_events(older.task).unwrap().is_empty());
+        store.begin_held_launch(newer.task).unwrap();
+        assert_eq!(store.refuse_held_launch(older.task, reason).unwrap(), older);
+        assert!(store.inbound_events(older.task).unwrap().is_empty());
+
+        store
+            .resolve_origin_route(newer.task, SubmissionState::Accepted)
+            .unwrap();
+        let cancelled = store.refuse_held_launch(older.task, reason).unwrap();
+        let cause = HeldCancellation::Superseded { by: newer.task };
+        assert_eq!(
+            cancelled.submission,
+            SubmissionState::Held {
+                phase: HeldPhase::Cancelled { cause }
+            }
+        );
+        assert_eq!(
+            store.refuse_held_launch(older.task, reason).unwrap(),
+            cancelled
+        );
+        let event = terminal_callback(&store, older.task);
+        assert_eq!(event.event, crate::callback::EventKind::TaskCancelled);
+        assert_eq!(event.cancel_reason, Some(cause));
+    }
+
+    #[test]
+    fn launch_refusal_fails_the_older_task_after_a_replacement_is_rejected() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        let machine = MachineId::new();
+        let older = held_route(machine);
+        let newer = held_route(machine);
+        let terms = machine_terms(Some("build"));
+        store.insert_origin_route_with(&older, &terms).unwrap();
+        store.insert_origin_route_with(&newer, &terms).unwrap();
+        let reason = "incompatible protocol";
+        assert_eq!(store.refuse_held_launch(older.task, reason).unwrap(), older);
+        store.refuse_held_launch(newer.task, reason).unwrap();
+        let rejected = store.refuse_held_launch(older.task, reason).unwrap();
+        assert_eq!(
+            rejected.submission,
+            SubmissionState::Rejected {
+                reason: reason.into()
+            }
+        );
+        assert_eq!(
+            terminal_callback(&store, older.task).event,
+            crate::callback::EventKind::TaskFailed
         );
     }
 

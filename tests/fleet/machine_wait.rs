@@ -28,6 +28,15 @@ async fn protocol_12_fleet() -> (Daemon, Daemon) {
     let address = format!("http://{}", listener.local_addr().unwrap())
         .parse()
         .unwrap();
+    let forward = post(
+        async |axum::extract::State(peer), uri: http::Uri, Json(body): Json<Value>| {
+            let response = ClusterClient::default()
+                .post_json(&peer, uri.path(), &body)
+                .await
+                .unwrap();
+            (response.status, response.body)
+        },
+    );
     let app = Router::new()
         .route(
             MACHINE_PROBE_PATH,
@@ -45,18 +54,9 @@ async fn protocol_12_fleet() -> (Daemon, Daemon) {
                 Ok(Json(advertisement))
             }),
         )
-        .route(
-            "/v1/cluster/executions/abandon",
-            post(
-                async |axum::extract::State(peer), Json(body): Json<Value>| {
-                    let response = ClusterClient::default()
-                        .post_json(&peer, "/v1/cluster/executions/abandon", &body)
-                        .await
-                        .unwrap();
-                    (response.status, response.body)
-                },
-            ),
-        )
+        .route(homebased::daemon::cluster::READINESS_PATH, forward.clone())
+        .route("/v1/cluster/executions", forward.clone())
+        .route("/v1/cluster/executions/abandon", forward)
         .with_state(peer);
     tokio::spawn(axum::serve(listener, app).into_future());
     super::add_peer_address(&origin, &address);
@@ -146,6 +146,56 @@ async fn incompatible_container_cannot_replace_waiting_work() {
         );
     }
     fs::write(gate, "").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovered_replacement_supersedes_an_incompatible_container_without_failure() {
+    let (mut origin, mut executor) = protocol_12_fleet().await;
+    executor.stop();
+    let mut body = waiting_container(&origin, &executor);
+    body["coalesce"] = json!("build");
+    let (status, held) = submit(&origin, &body).await;
+    assert_eq!(status, 200, "{held}");
+    assert_eq!(held["status"], "held");
+    let older = task_id(&held);
+    origin.stop();
+
+    let mut store = Store::open(&origin.home.join(homebased::home::DB_NAME)).unwrap();
+    let terms = store.route_terms(older).unwrap().unwrap();
+    let mut replacement = store.origin_route_by_task(older).unwrap().unwrap();
+    replacement.request = RequestId::new();
+    replacement.task = TaskId::new();
+    replacement.spec = cli_remote_spec(&executor, vec!["/bin/true"]);
+    replacement.spec.thread = ThreadId::DETACHED;
+    store
+        .insert_origin_route_with(&replacement, &terms)
+        .unwrap();
+
+    executor.spawn();
+    origin.spawn();
+    assert!(wait_until(Duration::from_secs(20), || {
+        let route = origin_route(&origin, older);
+        route.last_settled_seq == 1
+            && origin_route(&origin, replacement.task).submission == SubmissionState::Accepted
+    }));
+    let cause = HeldCancellation::Superseded {
+        by: replacement.task,
+    };
+    assert_eq!(
+        origin_route(&origin, older).submission,
+        SubmissionState::Held {
+            phase: HeldPhase::Cancelled { cause }
+        }
+    );
+    let events = store.inbound_events(older).unwrap();
+    assert_eq!(events.len(), 1);
+    let homebased::events::EventPayload::Callback { event, state } = &events[0].event.payload
+    else {
+        panic!("expected a terminal callback");
+    };
+    assert_eq!(*state, Some(ProcessStatus::Cancelled));
+    assert_eq!(event.event, homebased::callback::EventKind::TaskCancelled);
+    assert_eq!(event.cancel_reason, Some(cause));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
