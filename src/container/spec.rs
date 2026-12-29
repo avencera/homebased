@@ -297,9 +297,11 @@ impl<'de> Deserialize<'de> for GpuRequest {
     }
 }
 
+/// Explicit Docker network mode. Omission keeps Docker's default network
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", try_from = "Value")]
 pub enum ContainerNetwork {
+    /// Only the loopback interface
     None,
 }
 
@@ -314,6 +316,7 @@ impl TryFrom<Value> for ContainerNetwork {
     }
 }
 
+/// Positive byte count for a Docker memory or shared memory limit
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct ByteSize(NonZeroU64);
 
@@ -342,6 +345,9 @@ impl ByteSize {
 
     /// Validate an exact byte count
     pub fn from_bytes(bytes: u64) -> Result<Self, String> {
+        if bytes > i64::MAX as u64 {
+            return Err(format!("must not exceed {} bytes", i64::MAX));
+        }
         NonZeroU64::new(bytes)
             .map(Self)
             .ok_or_else(|| "must be greater than zero".to_owned())
@@ -552,6 +558,10 @@ const REFUSED_OPTIONS: &[(&str, &str)] = &[
 ];
 
 impl ContainerWorkload {
+    pub(crate) fn uses_isolation(&self) -> bool {
+        self.network.is_some() || self.read_only || self.shm_size.is_some()
+    }
+
     /// Parse and validate a workload object without its `type` key
     ///
     /// Errors carry a pointer relative to the workload object
@@ -1000,14 +1010,14 @@ pub fn container_workload_schema() -> Value {
             },
             "memory": {
                 "oneOf": [
-                    { "type": "integer", "minimum": MIN_MEMORY_BYTES },
+                    { "type": "integer", "minimum": MIN_MEMORY_BYTES, "maximum": i64::MAX },
                     { "type": "string", "pattern": size_pattern }
                 ],
                 "description": "Memory limit in bytes or with a binary unit such as 16g. Also the swap limit. At least 6 MiB."
             },
             "shm_size": {
                 "oneOf": [
-                    { "type": "integer", "minimum": 1 },
+                    { "type": "integer", "minimum": 1, "maximum": i64::MAX },
                     { "type": "string", "pattern": size_pattern }
                 ],
                 "description": "Size of /dev/shm in bytes or with a binary unit such as 64m. Must be positive and must not exceed memory."
@@ -1320,6 +1330,11 @@ mod tests {
         );
         assert_eq!(ByteSize::parse(" 0001 KiB ").unwrap().bytes(), 1024);
         assert!(ByteSize::parse("0m").is_err());
+        assert_eq!(
+            ByteSize::parse("9223372036854775807").unwrap().bytes(),
+            i64::MAX as u64
+        );
+        assert!(ByteSize::parse("8388608t").is_err());
         assert!(ByteSize::parse("99999999999999t").is_err());
         assert!(ByteSize::parse("-1g").is_err());
     }

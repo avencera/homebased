@@ -600,6 +600,10 @@ fn schema_and_parser_agree_on_container_workloads() {
         (json!({ "read_only": false }), "a writable root filesystem"),
         (json!({ "shm_size": 1 }), "one byte of shared memory"),
         (
+            json!({ "memory": i64::MAX, "shm_size": i64::MAX }),
+            "the largest Docker byte count",
+        ),
+        (
             json!({ "shm_size": " 0001 KiB " }),
             "binary units with spaces",
         ),
@@ -643,6 +647,14 @@ fn schema_and_parser_agree_on_container_workloads() {
         (json!({ "read_only": 1 }), "a number in place of a boolean"),
         (json!({ "shm_size": null }), "a null shared memory size"),
         (json!({ "shm_size": 0 }), "zero bytes of shared memory"),
+        (
+            json!({ "memory": 1_u64 << 63 }),
+            "a memory limit outside Docker's range",
+        ),
+        (
+            json!({ "memory": i64::MAX, "shm_size": 1_u64 << 63 }),
+            "a shared memory limit outside Docker's range",
+        ),
         (json!({ "shm_size": "000m" }), "zero with a unit"),
         (json!({ "shm_size": -1 }), "a negative size"),
         (json!({ "shm_size": 1.5 }), "a fractional byte count"),

@@ -13,22 +13,37 @@ use super::actors::{StoreMsg, SupervisorMsg, call};
 use super::api::{DryRunResponse, SubmitBody};
 use super::cluster::{
     AbandonExecution, IdentityBody, PreviewBody, PreviewExecution, READINESS_PATH, ReadinessBody,
-    ReadinessQuery, SubmitExecution,
+    ReadinessQuery, SubmitExecution, require_protocol,
 };
 use crate::domain::{API_VERSION, AgentKind, ProcessStatus, TaskEnv, TaskId, TaskStatus, ThreadId};
 use crate::error::AppError;
 use crate::fleet::directory::NameTarget;
 use crate::fleet::http::{ClusterClient, ClusterResponse};
 use crate::fleet::probe::VerifiedDestination;
-use crate::fleet::protocol::{ClusterProtocolVersion, SUPPORTED_PROTOCOLS};
+use crate::fleet::protocol::{
+    CONTAINER_ISOLATION_PROTOCOL, ClusterProtocolVersion, SUPPORTED_PROTOCOLS,
+};
 use crate::invocation::resolve_agent_binary;
 use crate::machine::{MachineId, MachineName};
 use crate::queue::Priority;
-use crate::spec::{self, NormalizedSpec};
+use crate::spec::{self, NormalizedSpec, NormalizedWorkload};
 use crate::submission::{
     CallbackContext, CallbackExecutable, ExecutorIdentity, GateHold, HeldPhase, OriginRoute,
     ReleaseTerms, SubmissionState,
 };
+
+fn check_task_protocol(
+    machine: MachineId,
+    protocol: ClusterProtocolVersion,
+    spec: &NormalizedSpec,
+) -> Result<(), AppError> {
+    if let NormalizedWorkload::Container(container) = &spec.workload
+        && container.uses_isolation()
+    {
+        require_protocol(machine, protocol, CONTAINER_ISOLATION_PROTOCOL)?;
+    }
+    Ok(())
+}
 
 /// Submit a remote request once or resolve its saved outcome without resending
 pub(super) async fn submit(
@@ -62,6 +77,7 @@ pub(super) async fn submit(
             machine: machine_name.to_string(),
         })?;
     let destination = fleet.connect(machine).await?;
+    check_task_protocol(machine, destination.protocol, &body.spec)?;
     let terms = body.terms();
     let callback = callback_context(body.env, body.callback_cwd, body.spec.thread)?;
     let task = TaskId::new();
@@ -297,6 +313,7 @@ pub(super) async fn release(
         .handle()
         .ok_or_else(|| unknown(&route, "fleet is disabled"))?;
     let destination = fleet.connect(route.execution_machine).await?;
+    check_task_protocol(route.execution_machine, destination.protocol, &route.spec)?;
     // a launching route asks too: if its first send never arrived, the resend
     // starts the task, and a task that did arrive only reports a little later
     if waits_for_machine {
@@ -699,6 +716,7 @@ pub(super) async fn dry_run(
         NameTarget::Peer(machine) => machine,
     };
     let destination = fleet.connect(machine).await?;
+    check_task_protocol(machine, destination.protocol, &spec)?;
     let body = PreviewExecution {
         api_version: API_VERSION,
         protocol_version: destination.protocol.0,
@@ -831,6 +849,30 @@ mod tests {
                 .unwrap(),
             ),
         }
+    }
+
+    #[test]
+    fn remote_container_isolation_requires_protocol_thirteen() {
+        use crate::fleet::protocol::{CONTAINER_ISOLATION_PROTOCOL, ClusterProtocolVersion};
+
+        let route = direct_route();
+        let machine = route.execution_machine;
+        let old = ClusterProtocolVersion(12);
+        let mut value = serde_json::to_value(&route.spec).unwrap();
+        value["workload"] = serde_json::json!({
+            "type": "container", "image": format!("sha256:{}", "a".repeat(64)),
+            "memory": "1g", "read_only": false
+        });
+        let plain = serde_json::from_value(value.clone()).unwrap();
+        super::check_task_protocol(machine, old, &plain).unwrap();
+        value["workload"]["network"] = serde_json::json!("none");
+        let isolated = serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            super::check_task_protocol(machine, old, &isolated),
+            Err(AppError::ClusterProtocolIncompatible { local, remote, .. })
+                if local.min() == CONTAINER_ISOLATION_PROTOCOL && remote.max() == old
+        ));
+        super::check_task_protocol(machine, CONTAINER_ISOLATION_PROTOCOL, &isolated).unwrap();
     }
 
     #[test]

@@ -93,6 +93,30 @@ fn confirmed_container(show: &Value, exit_code: i64) -> String {
 
 #[test]
 #[ignore = "requires Docker Engine; run with just test-docker"]
+fn docker_container_isolates_network_and_root_but_keeps_output_writable() {
+    let (_, image) = docker_image();
+    let h = Harness::new();
+    let output = h.home.join("output");
+    fs::create_dir(&output).unwrap();
+    let mut spec = container_spec(
+        &image,
+        r#"set -eu
+test "$(ls /sys/class/net)" = lo
+grep -Eq '^[^ ]+ / [^ ]+ ro(,| )' /proc/mounts
+test "$(df -k /dev/shm | awk 'END {print $2}')" = 16384
+printf 'done' > /out/result"#,
+    );
+    spec["workload"]["network"] = json!("none");
+    spec["workload"]["read_only"] = json!(true);
+    spec["workload"]["shm_size"] = json!("16m");
+    spec["workload"]["mounts"] = json!([{ "source": output, "target": "/out" }]);
+    let id = h.submit(&spec);
+    confirmed_container(&h.wait_status(&id, "succeeded"), 0);
+    assert_eq!(fs::read_to_string(output.join("result")).unwrap(), "done");
+}
+
+#[test]
+#[ignore = "requires Docker Engine; run with just test-docker"]
 fn docker_container_task_reports_its_exit_code_and_removes_its_container() {
     let (docker, image) = docker_image();
     let h = Harness::new();

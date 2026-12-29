@@ -21,7 +21,7 @@ impl fmt::Display for ClusterProtocolVersion {
 }
 
 /// Version this build speaks by default
-pub const CLUSTER_PROTOCOL_VERSION: ClusterProtocolVersion = ClusterProtocolVersion(12);
+pub const CLUSTER_PROTOCOL_VERSION: ClusterProtocolVersion = ClusterProtocolVersion(13);
 
 /// First version whose origins parse `JOB_GPU_IDLE`; a queue sends the event
 /// only to origins that submitted at this version or later
@@ -59,6 +59,9 @@ pub const HOST_MEMORY_PROTOCOL: ClusterProtocolVersion = ClusterProtocolVersion(
 /// First version that exchanges the permanent iroh peer roster
 pub const ROSTER_SYNC_PROTOCOL: ClusterProtocolVersion = ClusterProtocolVersion(12);
 
+/// First version that accepts container `network`, `read_only`, and `shm_size`
+pub const CONTAINER_ISOLATION_PROTOCOL: ClusterProtocolVersion = ClusterProtocolVersion(13);
+
 /// Range this build accepts
 ///
 /// Version 3 differs only in lacking `JOB_GPU_IDLE` and the `gpu_idle` queue
@@ -67,7 +70,8 @@ pub const ROSTER_SYNC_PROTOCOL: ClusterProtocolVersion = ClusterProtocolVersion(
 /// command and `preempt.hold`, version 7 only in lacking `mem_peak` and
 /// submit `placement`, version 8 only in lacking message `active_turn`,
 /// version 9 only in lacking `hold_room`, version 10 only in lacking
-/// `host_memory` on GPU summaries, and version 11 only in lacking roster sync
+/// `host_memory` on GPU summaries, version 11 only in lacking roster sync,
+/// and version 12 only in lacking container isolation options
 pub const SUPPORTED_PROTOCOLS: ProtocolRange = ProtocolRange {
     min: ClusterProtocolVersion(3),
     max: CLUSTER_PROTOCOL_VERSION,

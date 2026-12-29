@@ -153,6 +153,8 @@ Container workload fields (`type: "container"`, Linux Docker Engine; `docker` mu
 | `mounts` | no | `[{source, target, read_only}]` (`read_only` default `false`). `source` must exist on execution machine; Docker/containerd sockets and parent dirs refused |
 | `env` | no | Explicit key/value map; nothing passes from host |
 
+Both sizes must fit in a signed 64-bit byte count. For remote tasks and jobs, `"network": "none"`, `"read_only": true`, or an explicit `shm_size` requires cluster protocol 13 or later. Older peers can inspect jobs but do not see these fields.
+
 Unmodeled Docker options (privileged, host PID/IPC, extra devices, capabilities, restart policies) are unsupported; containers always run with `--init` and no restart policy. If the watching worker stops, the daemon adopts the container (`homebased-<task-uuid>`) and resumes watching; unreadable exit codes end `lost`. `task show` adds a `container` object.
 
 **Origin vs executor environment:** Local tasks inherit the submitter's `PATH` and `HOME`. Remote tasks use the executor daemon's environment, `HOME`, agents, and toolchain (expanding `~/` on the executor). The origin retains the submitter's `PATH`, `HOME`, `cwd`, and resolved `codex` path solely for callback delivery. Children receive `HOMEBASED_TASK_ID` and `HOMEBASED_HOME` (and for OpenCode, child-only `OPENCODE_PERMISSION={"*":"allow"}`, `OPENCODE_CONFIG_CONTENT`, and `PWD`).
