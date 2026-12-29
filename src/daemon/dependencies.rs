@@ -607,7 +607,7 @@ async fn launch(state: &AppState, body: SubmitBody) -> Result<(TaskId, TaskStatu
 /// Save a held route after checking what a launch would check now
 ///
 /// The execution machine may be offline while the task waits, so a remote
-/// spec is checked by its executor only at launch
+/// task can wait for a protocol check at launch
 async fn hold(
     state: &AppState,
     body: SubmitBody,
@@ -626,10 +626,14 @@ async fn hold(
         priority,
     } = body;
     let (execution_machine, callback) = match &spec.machine {
-        Some(name) => (
-            origin_submit::execution_machine(state, name).await?,
-            origin_submit::callback_context(env, callback_cwd, spec.thread)?,
-        ),
+        Some(name) => {
+            let machine = origin_submit::execution_machine(state, name).await?;
+            origin_submit::check_held_executor(state, machine, &spec).await?;
+            (
+                machine,
+                origin_submit::callback_context(env, callback_cwd, spec.thread)?,
+            )
+        }
         None => (
             state.machine.identity.machine,
             local_callback(state, &spec, env).await?,
@@ -931,6 +935,21 @@ async fn retry_resume(state: &AppState, retries: &mut Backoffs<TaskId>, task: Ta
     })
     .await;
     retries.record(task, resumed.map(|_| ()), "released task launch deferred");
+}
+
+pub(super) async fn refuse_held_launch(
+    state: &AppState,
+    id: TaskId,
+    error: AppError,
+) -> Result<(), AppError> {
+    call(&state.store, |reply| StoreMsg::RefuseHeldLaunch {
+        id,
+        reason: error.to_string(),
+        reply,
+    })
+    .await?;
+    state.supervisor.cast(SupervisorMsg::DispatchInbox { id })?;
+    Ok(())
 }
 
 /// Cancel a waiting held route and deliver its terminal event

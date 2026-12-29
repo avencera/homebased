@@ -43,7 +43,7 @@ These optional fields apply to both container tasks and resource job steps.
 - Set `"read_only": true` to make the root filesystem read-only. The default is `false`. Each bind mount has its own `read_only` setting, so an output directory can stay writable.
 - Set `shm_size` to limit the size of `/dev/shm`. Use a positive byte count or a binary size such as `"64m"` or `"4g"`. The size can equal `memory` but cannot exceed it. The 6 MiB minimum applies only to `memory`. Omit `shm_size` to use Docker's default.
 
-Homebased limits each size to 9,223,372,036,854,775,807 bytes. For remote execution, `"network": "none"`, `"read_only": true`, and any explicit `shm_size` require cluster protocol 13 or later. Homebased never drops these settings to run a task on an older machine.
+Homebased limits each size to 8 PiB (9,007,199,254,740,992 bytes). Above this limit the Docker CLI can round byte counts. For remote execution, `"network": "none"`, `"read_only": true`, and any explicit `shm_size` require cluster protocol 13 or later. Homebased never drops these settings to run a task on an older machine.
 
 Claude agent workloads use streaming JSON output by default, so `output.log` records progress during a turn. Haiku workloads (`haiku` or a `claude-haiku-*` model ID) also use `--autocompact 100k` by default; an explicit `--autocompact` in `extra_args` replaces that default. A caller can select a different Claude output format with `extra_args`; exact spellings of Homebased-managed standalone switches are reserved tokens there, so Homebased treats every exact match as that switch, not as another option's value, and emits each at most once. Homebased also drops, with their values, options that the agent would reject because Homebased already sets them: Codex `-C`/`--cd` and `-s`/`--sandbox` (Codex always runs with full access), Grok `--cwd`, and Codex or Grok `-m`/`--model` when the workload sets `model`. Other extra arguments keep their order and spelling.
 
@@ -164,6 +164,11 @@ instead, for a laptop that sleeps. Before each send, the daemon asks the
 machine whether it takes the task now. The submit returns `queued` when the
 machine takes it at once, and `held` otherwise; the daemon then asks again
 each time the machine answers, and sends the task once it says yes.
+
+If a reachable machine cannot support the requested container settings,
+Homebased refuses the submission before it can replace older waiting work.
+If the machine is offline, Homebased checks again at launch. An incompatible
+machine causes the waiting task to fail. `task show` gives the reason.
 
 A Mac with a battery says yes only after someone has used it for two minutes
 without a break. A laptop also answers during a dark wake, a few seconds of

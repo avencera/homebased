@@ -32,17 +32,40 @@ use crate::submission::{
     ReleaseTerms, SubmissionState,
 };
 
+fn task_protocol(spec: &NormalizedSpec) -> ClusterProtocolVersion {
+    match &spec.workload {
+        NormalizedWorkload::Container(container) if container.uses_isolation() => {
+            CONTAINER_ISOLATION_PROTOCOL
+        }
+        _ => SUPPORTED_PROTOCOLS.min(),
+    }
+}
+
 fn check_task_protocol(
     machine: MachineId,
     protocol: ClusterProtocolVersion,
     spec: &NormalizedSpec,
 ) -> Result<(), AppError> {
-    if let NormalizedWorkload::Container(container) = &spec.workload
-        && container.uses_isolation()
-    {
-        require_protocol(machine, protocol, CONTAINER_ISOLATION_PROTOCOL)?;
+    require_protocol(machine, protocol, task_protocol(spec))
+}
+
+pub(super) async fn check_held_executor(
+    state: &AppState,
+    machine: MachineId,
+    spec: &NormalizedSpec,
+) -> Result<(), AppError> {
+    let needed = task_protocol(spec);
+    if needed <= SUPPORTED_PROTOCOLS.min() {
+        return Ok(());
     }
-    Ok(())
+    let Some(fleet) = state.fleet.handle() else {
+        return Ok(());
+    };
+    match fleet.connect(machine).await {
+        Ok(destination) => require_protocol(machine, destination.protocol, needed),
+        Err(error @ AppError::ClusterProtocolIncompatible { .. }) => Err(error),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Submit a remote request once or resolve its saved outcome without resending
@@ -313,7 +336,22 @@ pub(super) async fn release(
         .handle()
         .ok_or_else(|| unknown(&route, "fleet is disabled"))?;
     let destination = fleet.connect(route.execution_machine).await?;
-    check_task_protocol(route.execution_machine, destination.protocol, &route.spec)?;
+    match check_task_protocol(route.execution_machine, destination.protocol, &route.spec) {
+        Err(error @ AppError::ClusterProtocolIncompatible { .. }) => {
+            if matches!(
+                route.submission,
+                SubmissionState::Held {
+                    phase: HeldPhase::Launching
+                }
+            ) {
+                let reply = abandon_unaccepted(&route, &destination).await?;
+                return resolve_release(state, route, reply).await;
+            }
+            return super::dependencies::refuse_held_launch(state, route.task, error).await;
+        }
+        Err(error) => return Err(error),
+        Ok(()) => {}
+    }
     // a launching route asks too: if its first send never arrived, the resend
     // starts the task, and a task that did arrive only reports a little later
     if waits_for_machine {
@@ -338,6 +376,14 @@ pub(super) async fn release(
         .await
         .map_err(|error| unknown(&route, error.to_string()))?;
     let identity = decode_identity(&route, response, destination.protocol)?;
+    resolve_release(state, route, identity).await
+}
+
+async fn resolve_release(
+    state: &AppState,
+    route: OriginRoute,
+    identity: IdentityBody,
+) -> Result<(), AppError> {
     let task = route.task;
     let resolved = resolve_identity(state, route, identity.identity).await;
     // a refused launch queued the held task's terminal event
@@ -472,6 +518,14 @@ async fn reconcile(state: &AppState, route: OriginRoute) -> Result<(TaskId, Task
         .connect(route.execution_machine)
         .await
         .map_err(|error| unknown(&route, error.to_string()))?;
+    let found = abandon_unaccepted(&route, &destination).await?;
+    resolve_identity(state, route, found.identity).await
+}
+
+async fn abandon_unaccepted(
+    route: &OriginRoute,
+    destination: &VerifiedDestination,
+) -> Result<IdentityBody, AppError> {
     let abandon = AbandonExecution {
         api_version: API_VERSION,
         protocol_version: destination.protocol.0,
@@ -486,9 +540,8 @@ async fn reconcile(state: &AppState, route: OriginRoute) -> Result<(TaskId, Task
             &abandon,
         )
         .await
-        .map_err(|error| unknown(&route, error.to_string()))?;
-    let found = decode_identity(&route, response, destination.protocol)?;
-    resolve_identity(state, route, found.identity).await
+        .map_err(|error| unknown(route, error.to_string()))?;
+    decode_identity(route, response, destination.protocol)
 }
 
 /// How often unresolved remote submissions are checked again, and how old a

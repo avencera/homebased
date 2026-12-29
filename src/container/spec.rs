@@ -22,6 +22,9 @@ use crate::error::AppError;
 /// Smallest memory limit that Docker Engine accepts
 pub const MIN_MEMORY_BYTES: u64 = 6 * 1024 * 1024;
 
+/// Largest byte count through which Docker's float64 conversion preserves every integer
+pub const MAX_BYTE_SIZE: u64 = 1 << 53;
+
 /// Known Docker, containerd, and Podman API sockets
 ///
 /// A mount source that is one of these paths, or a directory above one, is refused
@@ -345,8 +348,8 @@ impl ByteSize {
 
     /// Validate an exact byte count
     pub fn from_bytes(bytes: u64) -> Result<Self, String> {
-        if bytes > i64::MAX as u64 {
-            return Err(format!("must not exceed {} bytes", i64::MAX));
+        if bytes > MAX_BYTE_SIZE {
+            return Err(format!("must not exceed {MAX_BYTE_SIZE} bytes (8 PiB)"));
         }
         NonZeroU64::new(bytes)
             .map(Self)
@@ -1010,17 +1013,17 @@ pub fn container_workload_schema() -> Value {
             },
             "memory": {
                 "oneOf": [
-                    { "type": "integer", "minimum": MIN_MEMORY_BYTES, "maximum": i64::MAX },
+                    { "type": "integer", "minimum": MIN_MEMORY_BYTES, "maximum": MAX_BYTE_SIZE },
                     { "type": "string", "pattern": size_pattern }
                 ],
-                "description": "Memory limit in bytes or with a binary unit such as 16g. Also the swap limit. At least 6 MiB."
+                "description": "Memory limit in bytes or with a binary unit such as 16g. Also the swap limit. From 6 MiB through 8 PiB."
             },
             "shm_size": {
                 "oneOf": [
-                    { "type": "integer", "minimum": 1, "maximum": i64::MAX },
+                    { "type": "integer", "minimum": 1, "maximum": MAX_BYTE_SIZE },
                     { "type": "string", "pattern": size_pattern }
                 ],
-                "description": "Size of /dev/shm in bytes or with a binary unit such as 64m. Must be positive and must not exceed memory."
+                "description": "Size of /dev/shm in bytes or with a binary unit such as 64m. Must be positive and must not exceed memory or 8 PiB."
             },
             "network": {
                 "const": "none",
@@ -1331,10 +1334,11 @@ mod tests {
         assert_eq!(ByteSize::parse(" 0001 KiB ").unwrap().bytes(), 1024);
         assert!(ByteSize::parse("0m").is_err());
         assert_eq!(
-            ByteSize::parse("9223372036854775807").unwrap().bytes(),
-            i64::MAX as u64
+            ByteSize::parse("8192t").unwrap().bytes(),
+            super::MAX_BYTE_SIZE
         );
-        assert!(ByteSize::parse("8388608t").is_err());
+        assert!(ByteSize::parse("9007199254740993").is_err());
+        assert!(ByteSize::parse("8193t").is_err());
         assert!(ByteSize::parse("99999999999999t").is_err());
         assert!(ByteSize::parse("-1g").is_err());
     }

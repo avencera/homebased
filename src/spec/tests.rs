@@ -2,6 +2,7 @@ use super::{
     NormalizedWorkload, PromptSource, SubmitAgent, SubmitSpec, SubmitWorkloadValidated,
     default_timeout, normalize, parse_normalized_value, parse_spec_value, schema_json,
 };
+use crate::container::spec::MAX_BYTE_SIZE;
 use crate::domain::{AgentKind, TaskName, ThreadId};
 use crate::error::AppError;
 use serde_json::{Value, json};
@@ -600,8 +601,8 @@ fn schema_and_parser_agree_on_container_workloads() {
         (json!({ "read_only": false }), "a writable root filesystem"),
         (json!({ "shm_size": 1 }), "one byte of shared memory"),
         (
-            json!({ "memory": i64::MAX, "shm_size": i64::MAX }),
-            "the largest Docker byte count",
+            json!({ "memory": MAX_BYTE_SIZE, "shm_size": MAX_BYTE_SIZE }),
+            "the largest exact byte count",
         ),
         (
             json!({ "shm_size": " 0001 KiB " }),
@@ -648,12 +649,12 @@ fn schema_and_parser_agree_on_container_workloads() {
         (json!({ "shm_size": null }), "a null shared memory size"),
         (json!({ "shm_size": 0 }), "zero bytes of shared memory"),
         (
-            json!({ "memory": 1_u64 << 63 }),
-            "a memory limit outside Docker's range",
+            json!({ "memory": MAX_BYTE_SIZE + 1 }),
+            "a memory limit that Docker rounds down",
         ),
         (
-            json!({ "memory": i64::MAX, "shm_size": 1_u64 << 63 }),
-            "a shared memory limit outside Docker's range",
+            json!({ "memory": MAX_BYTE_SIZE, "shm_size": MAX_BYTE_SIZE + 1 }),
+            "a shared memory limit that Docker rounds down",
         ),
         (json!({ "shm_size": "000m" }), "zero with a unit"),
         (json!({ "shm_size": -1 }), "a negative size"),

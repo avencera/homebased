@@ -153,7 +153,9 @@ Container workload fields (`type: "container"`, Linux Docker Engine; `docker` mu
 | `mounts` | no | `[{source, target, read_only}]` (`read_only` default `false`). `source` must exist on execution machine; Docker/containerd sockets and parent dirs refused |
 | `env` | no | Explicit key/value map; nothing passes from host |
 
-Both sizes must fit in a signed 64-bit byte count. For remote tasks and jobs, `"network": "none"`, `"read_only": true`, or an explicit `shm_size` requires cluster protocol 13 or later. Older peers can inspect jobs but do not see these fields.
+Both sizes have a maximum of 8 PiB (9,007,199,254,740,992 bytes). For remote tasks and jobs, `"network": "none"`, `"read_only": true`, or an explicit `shm_size` requires cluster protocol 13 or later. Older peers can inspect jobs but do not see these fields.
+
+If a reachable executor lacks protocol support, Homebased refuses the task before it can replace older waiting work. If the executor is offline, Homebased checks at launch. A waiting task that fails this check gets a `TASK_FAILED` event. Use `task show` to see the reason.
 
 Unmodeled Docker options (privileged, host PID/IPC, extra devices, capabilities, restart policies) are unsupported; containers always run with `--init` and no restart policy. If the watching worker stops, the daemon adopts the container (`homebased-<task-uuid>`) and resumes watching; unreadable exit codes end `lost`. `task show` adds a `container` object.
 

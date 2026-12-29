@@ -101,7 +101,7 @@ Omit `machine` for local, or set a Fleet name/UUID; paths and executables must e
 | `mem_peak` | Optional: peak host memory in GiB (Linux queue machines only; same as `--mem-peak`; refused if over bar or for CI jobs). Size it from the last run's observed host memory peak (`resource job show`) + ~10%, and keep it well under the bar: a peak equal to the whole bar starts only when nothing else holds memory. While the job waits for memory on a free GPU, peak-less tasks and CI jobs at its level or lower wait too |
 | `hold_room` | Optional (default `false`, requires `mem_peak`, same as `--hold-room`): while next in line for a busy GPU, reserves the delta above the running job's `mem_peak` from CPU tasks (full peak once that run ends). Shown as `memory_holds` in `resource jobs` |
 
-Task steps are argv arrays (no shell; use `sh -c` explicitly). Container fields match [submit.md](submit.md). Specs using newer fields (`hold`, `gpu_idle`, `mem_peak`, `hold_room`) fail with `cluster_protocol_incompatible` on outdated queue machines.
+Task steps are argv arrays (no shell; use `sh -c` explicitly). Container fields match [submit.md](submit.md). Specs using newer options (`hold`, `gpu_idle`, `mem_peak`, `hold_room`, `"network": "none"`, `"read_only": true`, `shm_size`) fail with `cluster_protocol_incompatible` on outdated queue machines.
 
 ## GPU jobs contain only GPU work
 

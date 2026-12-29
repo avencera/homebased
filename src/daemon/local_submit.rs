@@ -104,18 +104,7 @@ pub(super) async fn release(state: &AppState, route: OriginRoute) -> Result<(), 
     match launched {
         Ok(()) => Ok(()),
         Err(error) if is_transient(&error) => Err(error),
-        Err(error) => {
-            call(&state.store, |reply| StoreMsg::RefuseHeldLaunch {
-                id: route.task,
-                reason: error.to_string(),
-                reply,
-            })
-            .await?;
-            state
-                .supervisor
-                .cast(SupervisorMsg::DispatchInbox { id: route.task })?;
-            Ok(())
-        }
+        Err(error) => super::dependencies::refuse_held_launch(state, route.task, error).await,
     }
 }
 
