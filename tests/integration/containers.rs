@@ -1,4 +1,4 @@
-//! Container tasks against a real Docker Engine
+//! Container previews and opt-in tests against Docker Engine
 
 use super::{Harness, THREAD, process_is_live, wait_until};
 use serde_json::{Value, json};
@@ -38,6 +38,39 @@ fn container_spec(image: &str, script: &str) -> Value {
             "memory": "64m"
         }
     })
+}
+
+#[test]
+fn container_dry_run_passes_isolation_options_to_docker() {
+    let h = Harness::new();
+    std::os::unix::fs::symlink("/bin/false", h.home.join("docker")).unwrap();
+    let mut spec = container_spec(&format!("sha256:{}", "a".repeat(64)), "true");
+    spec["workload"]["network"] = json!("none");
+    spec["workload"]["read_only"] = json!(true);
+    spec["workload"]["shm_size"] = json!("16m");
+    let path = h.home.join("container.json");
+    fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let output = h
+        .cmd()
+        .env("PATH", &h.home)
+        .args(["--json", "task", "submit", "--dry-run", "--spec"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preview["spec"]["workload"]["shm_size"], 16 << 20);
+    let argv = preview["argv"].as_array().unwrap();
+    assert!(argv.windows(2).any(|pair| pair == ["--network", "none"]));
+    assert!(argv.iter().any(|arg| arg == "--read-only"));
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--shm-size", "16777216"])
+    );
 }
 
 fn container_status(docker: &Path, id: &str) -> Option<String> {

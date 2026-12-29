@@ -37,7 +37,7 @@ Each attempt gets a new task UUID and run dir; `HOMEBASED_JOB_DIR` persists acro
 | `CUDA_VISIBLE_DEVICES` | Assigned GPU index on host; `0` in containers (unset if resource has no index) |
 | `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` whenever `CUDA_VISIBLE_DEVICES` is set |
 
-Do not set `gpus`, mount under `/homebased`, or set `HOMEBASED_*` in container specs (`/homebased/job` is writable, `/homebased/run` is read-only).
+Container steps support the [container fields](submit.md), including `network`, `read_only`, and `shm_size`. Do not set `gpus`, mount under `/homebased`, or set `HOMEBASED_*` in container specs. Even with a read-only root filesystem, `/homebased/job` stays writable and `/homebased/run` stays read-only.
 
 When `HOMEBASED_YIELD_FILE` appears, finish the current unit, save atomically, clean up child work, and exit 75. Exit 0 finishes the step. Exit 75 without a yield request fails the job. Scheduler yield requests have no kill deadline; lease-guard yield requests cancel the job after 10 minutes.
 

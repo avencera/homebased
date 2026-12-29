@@ -79,7 +79,7 @@ Examples:
 {
   "api_version": 1,
   "name": "evaluate checkpoint 12",
-  "cwd": "/home/praveen/code/project",
+  "cwd": "/shared/project",
   "timeout": "2h",
   "workload": {
     "type": "container",
@@ -88,11 +88,14 @@ Examples:
     "args": ["--checkpoint", "/data/checkpoints/12"],
     "gpus": "all",
     "memory": "24g",
+    "network": "none",
+    "read_only": true,
+    "shm_size": "4g",
     "mounts": [
       { "source": "/shared/checkpoints", "target": "/data/checkpoints", "read_only": true },
       { "source": "/shared/eval-output", "target": "/out" }
     ],
-    "env": { "HF_HOME": "/data/hf" }
+    "env": { "HF_HOME": "/out/cache" }
   }
 }
 ```
@@ -140,6 +143,9 @@ Container workload fields (`type: "container"`, Linux Docker Engine; `docker` mu
 | --- | --- | --- |
 | `image` | yes | Digest-pinned (`sha256:<64 hex>` or `name@sha256:<64 hex>`); tags refused; must already exist locally (no pull) |
 | `memory` | yes | Bytes or binary unit (`512m`, `24g`), min 6 MiB; also sets swap limit. Docker runs outside the daemon's cgroup, so this is the container's only memory limit |
+| `shm_size` | no | Size of `/dev/shm` in bytes or binary units (`64m`, `4g`). Must be positive and cannot exceed `memory`. Omit for Docker's default. |
+| `network` | no | Only `"none"` is accepted. This leaves only loopback. Omit for Docker's default network. |
+| `read_only` | no | Set to `true` for a read-only root filesystem. Defaults to `false`. Each bind mount keeps its own setting. |
 | `entrypoint`, `args` | no | Argv arrays (not shell strings) |
 | `gpus` | no | `"all"` or array of device indices |
 | `user` | no | Numeric `uid:gid` (default: daemon user) |
