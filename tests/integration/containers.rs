@@ -42,8 +42,12 @@ fn container_spec(image: &str, script: &str) -> Value {
 
 #[test]
 fn container_dry_run_passes_isolation_options_to_docker() {
+    use std::os::unix::fs::PermissionsExt;
+
     let h = Harness::new();
-    std::os::unix::fs::symlink("/bin/false", h.home.join("docker")).unwrap();
+    let docker = h.home.join("docker");
+    fs::write(&docker, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
     let mut spec = container_spec(&format!("sha256:{}", "a".repeat(64)), "true");
     spec["workload"]["network"] = json!("none");
     spec["workload"]["read_only"] = json!(true);
