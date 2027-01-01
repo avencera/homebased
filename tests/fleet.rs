@@ -262,9 +262,13 @@ fn seed_event(executor: &Daemon, origin: &Daemon, task: TaskId, route: bool, cou
 }
 
 fn add_peer(executor: &Daemon, origin: &Daemon) {
+    add_peer_address(executor, &origin.address());
+}
+
+fn add_peer_address(executor: &Daemon, address: &MachineAddress) {
     let result = executor
         .cmd()
-        .args(["--json", "fleet", "add", &origin.address().to_string()])
+        .args(["--json", "fleet", "add", &address.to_string()])
         .output()
         .unwrap();
     assert!(

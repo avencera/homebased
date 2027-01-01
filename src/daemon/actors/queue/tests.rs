@@ -1052,9 +1052,10 @@ fn container_contract_uses_resource_and_fixed_mounts() {
         assert_eq!(mode & 0o777, 0o777, "a container user may have another UID");
     }
     checkpoint.request_yield(&h.home).unwrap();
-    let workload = ContainerWorkload::from_value(
-        &json!({"image":format!("sha256:{}", "0".repeat(64)), "memory":"1g"}),
-    )
+    let workload = ContainerWorkload::from_value(&json!({
+        "image": format!("sha256:{}", "0".repeat(64)), "memory": "1g",
+        "network": "none", "read_only": true, "shm_size": "64m"
+    }))
     .unwrap();
     let workload = checkpoint.container_workload(&h.home, &workload).unwrap();
     assert_eq!(workload.mounts[0].target, Path::new("/homebased/job"));
@@ -1086,6 +1087,12 @@ fn container_contract_uses_resource_and_fixed_mounts() {
     assert!(
         args.windows(2)
             .any(|pair| pair == ["--gpus", "\"device=3\""])
+    );
+    assert!(args.windows(2).any(|pair| pair == ["--network", "none"]));
+    assert!(args.iter().any(|arg| arg == "--read-only"));
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--shm-size", "67108864"])
     );
     checkpoint.resource.device = None;
     let workload = checkpoint

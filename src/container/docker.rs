@@ -18,7 +18,7 @@ use super::lifecycle::{
     ContainerEngine, ContainerObservation, ContainerProbe, ContainerStatus, EngineError,
     LogFollower,
 };
-use super::spec::{ContainerUser, ContainerWorkload};
+use super::spec::{ContainerNetwork, ContainerUser, ContainerWorkload};
 use crate::domain::{ContainerId, TaskEnv, TaskId};
 
 /// Label that names the Homebased task of a container
@@ -79,6 +79,15 @@ pub fn create_args(workload: &ContainerWorkload, context: &CreateContext<'_>) ->
         "--user".into(),
         workload.user.unwrap_or(context.default_user).to_string(),
     ]);
+    if let Some(ContainerNetwork::None) = workload.network {
+        args.extend(["--network".into(), "none".into()]);
+    }
+    if workload.read_only {
+        args.push("--read-only".into());
+    }
+    if let Some(size) = workload.shm_size {
+        args.extend(["--shm-size".into(), size.bytes().to_string()]);
+    }
     if let Some(gpus) = &workload.gpus {
         args.push("--gpus".into());
         args.push(gpus.docker_value());
@@ -472,6 +481,9 @@ mod tests {
             "args": ["--ckpt", "/data/ckpt", "--note", "a b; rm -rf /"],
             "gpus": [0, 1],
             "memory": "2g",
+            "network": "none",
+            "read_only": true,
+            "shm_size": "512m",
             "workdir": "/work",
             "mounts": [
                 { "source": "/shared/ckpt", "target": "/data/ckpt", "read_only": true },
@@ -508,6 +520,11 @@ mod tests {
             "2147483648",
             "--user",
             "501:20",
+            "--network",
+            "none",
+            "--read-only",
+            "--shm-size",
+            "536870912",
             "--gpus",
             "\"device=0,1\"",
             "--workdir",
@@ -549,11 +566,15 @@ mod tests {
                 default_user: ContainerUser { uid: 501, gid: 20 },
             },
         );
-        assert!(
-            !args
-                .iter()
-                .any(|arg| arg == "--gpus" || arg == "--entrypoint")
-        );
+        for flag in [
+            "--gpus",
+            "--entrypoint",
+            "--network",
+            "--read-only",
+            "--shm-size",
+        ] {
+            assert!(!args.iter().any(|arg| arg == flag), "{flag}");
+        }
         assert_eq!(args.last().map(String::as_str), Some(DIGEST));
         let user = args.iter().position(|arg| arg == "--user").unwrap();
         assert_eq!(args[user + 1], "1000:1000");

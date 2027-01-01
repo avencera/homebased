@@ -39,6 +39,8 @@ mod standing;
 pub mod t3_launch;
 mod t3_watch;
 mod temporary;
+#[cfg(test)]
+mod test_support;
 pub mod thread_api;
 mod thread_control;
 mod thread_detach;

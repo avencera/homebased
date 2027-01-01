@@ -13,22 +13,60 @@ use super::actors::{StoreMsg, SupervisorMsg, call};
 use super::api::{DryRunResponse, SubmitBody};
 use super::cluster::{
     AbandonExecution, IdentityBody, PreviewBody, PreviewExecution, READINESS_PATH, ReadinessBody,
-    ReadinessQuery, SubmitExecution,
+    ReadinessQuery, SubmitExecution, require_protocol,
 };
 use crate::domain::{API_VERSION, AgentKind, ProcessStatus, TaskEnv, TaskId, TaskStatus, ThreadId};
 use crate::error::AppError;
 use crate::fleet::directory::NameTarget;
 use crate::fleet::http::{ClusterClient, ClusterResponse};
 use crate::fleet::probe::VerifiedDestination;
-use crate::fleet::protocol::{ClusterProtocolVersion, SUPPORTED_PROTOCOLS};
+use crate::fleet::protocol::{
+    CONTAINER_ISOLATION_PROTOCOL, ClusterProtocolVersion, SUPPORTED_PROTOCOLS,
+};
 use crate::invocation::resolve_agent_binary;
 use crate::machine::{MachineId, MachineName};
 use crate::queue::Priority;
-use crate::spec::{self, NormalizedSpec};
+use crate::spec::{self, NormalizedSpec, NormalizedWorkload};
 use crate::submission::{
     CallbackContext, CallbackExecutable, ExecutorIdentity, GateHold, HeldPhase, OriginRoute,
     ReleaseTerms, SubmissionState,
 };
+
+fn task_protocol(spec: &NormalizedSpec) -> ClusterProtocolVersion {
+    match &spec.workload {
+        NormalizedWorkload::Container(container) if container.uses_isolation() => {
+            CONTAINER_ISOLATION_PROTOCOL
+        }
+        _ => SUPPORTED_PROTOCOLS.min(),
+    }
+}
+
+fn check_task_protocol(
+    machine: MachineId,
+    protocol: ClusterProtocolVersion,
+    spec: &NormalizedSpec,
+) -> Result<(), AppError> {
+    require_protocol(machine, protocol, task_protocol(spec))
+}
+
+pub(super) async fn check_held_executor(
+    state: &AppState,
+    machine: MachineId,
+    spec: &NormalizedSpec,
+) -> Result<(), AppError> {
+    let needed = task_protocol(spec);
+    if needed <= SUPPORTED_PROTOCOLS.min() {
+        return Ok(());
+    }
+    let Some(fleet) = state.fleet.handle() else {
+        return Ok(());
+    };
+    match fleet.connect(machine).await {
+        Ok(destination) => require_protocol(machine, destination.protocol, needed),
+        Err(error @ AppError::ClusterProtocolIncompatible { .. }) => Err(error),
+        Err(_) => Ok(()),
+    }
+}
 
 /// Submit a remote request once or resolve its saved outcome without resending
 pub(super) async fn submit(
@@ -62,6 +100,7 @@ pub(super) async fn submit(
             machine: machine_name.to_string(),
         })?;
     let destination = fleet.connect(machine).await?;
+    check_task_protocol(machine, destination.protocol, &body.spec)?;
     let terms = body.terms();
     let callback = callback_context(body.env, body.callback_cwd, body.spec.thread)?;
     let task = TaskId::new();
@@ -292,11 +331,43 @@ pub(super) async fn release(
     waits_for_machine: bool,
 ) -> Result<(), AppError> {
     let _request_guard = state.locks.origin_submissions.lock(route.request).await;
+    let Some(route) = call(&state.store, |reply| StoreMsg::OriginRoute {
+        id: route.task,
+        reply,
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        route.submission,
+        SubmissionState::Held {
+            phase: HeldPhase::Waiting | HeldPhase::Launching
+        }
+    ) {
+        return Ok(());
+    }
     let fleet = state
         .fleet
         .handle()
         .ok_or_else(|| unknown(&route, "fleet is disabled"))?;
     let destination = fleet.connect(route.execution_machine).await?;
+    match check_task_protocol(route.execution_machine, destination.protocol, &route.spec) {
+        Err(error @ AppError::ClusterProtocolIncompatible { .. }) => {
+            if matches!(
+                route.submission,
+                SubmissionState::Held {
+                    phase: HeldPhase::Launching
+                }
+            ) {
+                let reply = abandon_unaccepted(&route, &destination).await?;
+                return resolve_release(state, route, reply).await;
+            }
+            return super::dependencies::refuse_held_launch(state, route.task, error).await;
+        }
+        Err(error) => return Err(error),
+        Ok(()) => {}
+    }
     // a launching route asks too: if its first send never arrived, the resend
     // starts the task, and a task that did arrive only reports a little later
     if waits_for_machine {
@@ -313,7 +384,7 @@ pub(super) async fn release(
             phase: HeldPhase::Launching
         }
     ) {
-        return Ok(());
+        return super::dependencies::dispatch_held_ending(state, &route);
     }
     let wire = execution_wire(&route, destination.protocol, route.execution_machine)?;
     let response = ClusterClient::default()
@@ -321,6 +392,14 @@ pub(super) async fn release(
         .await
         .map_err(|error| unknown(&route, error.to_string()))?;
     let identity = decode_identity(&route, response, destination.protocol)?;
+    resolve_release(state, route, identity).await
+}
+
+async fn resolve_release(
+    state: &AppState,
+    route: OriginRoute,
+    identity: IdentityBody,
+) -> Result<(), AppError> {
     let task = route.task;
     let resolved = resolve_identity(state, route, identity.identity).await;
     // a refused launch queued the held task's terminal event
@@ -455,6 +534,14 @@ async fn reconcile(state: &AppState, route: OriginRoute) -> Result<(TaskId, Task
         .connect(route.execution_machine)
         .await
         .map_err(|error| unknown(&route, error.to_string()))?;
+    let found = abandon_unaccepted(&route, &destination).await?;
+    resolve_identity(state, route, found.identity).await
+}
+
+async fn abandon_unaccepted(
+    route: &OriginRoute,
+    destination: &VerifiedDestination,
+) -> Result<IdentityBody, AppError> {
     let abandon = AbandonExecution {
         api_version: API_VERSION,
         protocol_version: destination.protocol.0,
@@ -469,9 +556,8 @@ async fn reconcile(state: &AppState, route: OriginRoute) -> Result<(TaskId, Task
             &abandon,
         )
         .await
-        .map_err(|error| unknown(&route, error.to_string()))?;
-    let found = decode_identity(&route, response, destination.protocol)?;
-    resolve_identity(state, route, found.identity).await
+        .map_err(|error| unknown(route, error.to_string()))?;
+    decode_identity(route, response, destination.protocol)
 }
 
 /// How often unresolved remote submissions are checked again, and how old a
@@ -699,6 +785,7 @@ pub(super) async fn dry_run(
         NameTarget::Peer(machine) => machine,
     };
     let destination = fleet.connect(machine).await?;
+    check_task_protocol(machine, destination.protocol, &spec)?;
     let body = PreviewExecution {
         api_version: API_VERSION,
         protocol_version: destination.protocol.0,
@@ -819,6 +906,54 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn release_skips_a_route_resolved_while_waiting_for_its_request_lock() {
+        use crate::machine_wait::MachineWait;
+        use crate::store::Store;
+        use crate::submission::{HeldPhase, ReleaseTerms};
+        use futures_util::FutureExt;
+
+        let _supervisor_guard = crate::daemon::actors::supervisor::SUPERVISOR_TEST_LOCK
+            .lock()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _shutdown, supervisor) =
+            crate::daemon::test_support::test_state(dir.path()).await;
+        let mut store = Store::open(&state.home.db_path()).unwrap();
+        let mut route = direct_route();
+        route.submission = SubmissionState::Held {
+            phase: HeldPhase::Waiting,
+        };
+        super::release(&state, route.clone(), true).await.unwrap();
+        let terms = ReleaseTerms {
+            machine_wait: Some(MachineWait { coalesce: None }),
+            ..ReleaseTerms::default()
+        };
+        store.insert_origin_route_with(&route, &terms).unwrap();
+        let task = route.task;
+        let guard = state.locks.origin_submissions.lock(route.request).await;
+        let mut release = std::pin::pin!(super::release(&state, route, true));
+        assert!(release.as_mut().now_or_never().is_none());
+        store.begin_held_launch(task).unwrap();
+        store
+            .resolve_origin_route(task, SubmissionState::Accepted)
+            .unwrap();
+        drop(guard);
+
+        release.await.unwrap();
+        assert_eq!(
+            store
+                .origin_route_by_task(task)
+                .unwrap()
+                .unwrap()
+                .submission,
+            SubmissionState::Accepted
+        );
+        assert!(store.inbound_events(task).unwrap().is_empty());
+        state.supervisor.stop(None);
+        supervisor.await.unwrap();
+    }
+
     fn identity_response(protocol_version: u32) -> ClusterResponse {
         ClusterResponse {
             status: StatusCode::OK,
@@ -831,6 +966,30 @@ mod tests {
                 .unwrap(),
             ),
         }
+    }
+
+    #[test]
+    fn remote_container_isolation_requires_protocol_thirteen() {
+        use crate::fleet::protocol::{CONTAINER_ISOLATION_PROTOCOL, ClusterProtocolVersion};
+
+        let route = direct_route();
+        let machine = route.execution_machine;
+        let old = ClusterProtocolVersion(12);
+        let mut value = serde_json::to_value(&route.spec).unwrap();
+        value["workload"] = serde_json::json!({
+            "type": "container", "image": format!("sha256:{}", "a".repeat(64)),
+            "memory": "1g", "read_only": false
+        });
+        let plain = serde_json::from_value(value.clone()).unwrap();
+        super::check_task_protocol(machine, old, &plain).unwrap();
+        value["workload"]["network"] = serde_json::json!("none");
+        let isolated = serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            super::check_task_protocol(machine, old, &isolated),
+            Err(AppError::ClusterProtocolIncompatible { local, remote, .. })
+                if local.min() == CONTAINER_ISOLATION_PROTOCOL && remote.max() == old
+        ));
+        super::check_task_protocol(machine, CONTAINER_ISOLATION_PROTOCOL, &isolated).unwrap();
     }
 
     #[test]

@@ -9,8 +9,9 @@ use crate::dependency::TaskOutcome;
 use crate::domain::{API_VERSION, ProcessStatus, TaskEnv, TaskId};
 use crate::error::AppError;
 use crate::fleet::protocol::{
-    ADMISSION_PROTOCOL, CI_PROTOCOL, CLUSTER_PROTOCOL_VERSION, ClusterProtocolVersion,
-    GPU_IDLE_PROTOCOL, HOLD_ROOM_PROTOCOL, PREEMPT_PROTOCOL, SUPPORTED_PROTOCOLS,
+    ADMISSION_PROTOCOL, CI_PROTOCOL, CLUSTER_PROTOCOL_VERSION, CONTAINER_ISOLATION_PROTOCOL,
+    ClusterProtocolVersion, GPU_IDLE_PROTOCOL, HOLD_ROOM_PROTOCOL, PREEMPT_PROTOCOL,
+    SUPPORTED_PROTOCOLS,
 };
 use crate::machine::MachineId;
 use crate::memory::{MemoryHold, MemoryWait, Room};
@@ -22,7 +23,7 @@ use crate::queue::spec::JobSpec;
 use crate::queue::{
     ActiveRun, AttentionId, CleanupFailure, EntryPlacement, JobEvent, JobId, OperationId,
     Placement, QueueError, Resource, ResourceId, ResourceLabel, ResourceName, ResourceSelector,
-    StopCause, Target,
+    StepWorkload, StopCause, Target,
 };
 use crate::store::Store;
 
@@ -168,12 +169,13 @@ impl QueueRequest {
 }
 
 /// Lowest cluster protocol whose authorities accept `spec`
-///
-/// An older authority refuses a spec with `hold_room`, `mem_peak`, `hold`,
-/// `gpu_idle`, or `ci` as an unknown field
 #[must_use]
 pub fn submit_protocol(spec: &JobSpec) -> ClusterProtocolVersion {
-    if spec.hold_room {
+    if spec.steps.as_slice().iter().any(
+        |step| matches!(step, StepWorkload::Container(container) if container.uses_isolation()),
+    ) {
+        CONTAINER_ISOLATION_PROTOCOL
+    } else if spec.hold_room {
         HOLD_ROOM_PROTOCOL
     } else if spec.mem_peak.is_some() {
         ADMISSION_PROTOCOL
@@ -195,22 +197,30 @@ pub fn submit_protocol(spec: &JobSpec) -> ClusterProtocolVersion {
 /// listing. Only the response changes; the stored spec and its digest stay as
 /// accepted, and reads never check the digest
 fn downgrade_specs(result: &mut Value, protocol: ClusterProtocolVersion) {
-    if protocol >= HOLD_ROOM_PROTOCOL {
+    if protocol >= CONTAINER_ISOLATION_PROTOCOL {
         return;
     }
     let downgrade = |job: &mut Value| {
-        if let Some(spec) = job.pointer_mut("/spec").and_then(Value::as_object_mut) {
-            spec.remove("hold_room");
-            if protocol < ADMISSION_PROTOCOL {
-                spec.remove("mem_peak");
+        let Some(spec) = job.get_mut("spec").and_then(Value::as_object_mut) else {
+            return;
+        };
+        if let Some(steps) = spec.get_mut("steps").and_then(Value::as_array_mut) {
+            for step in steps.iter_mut().filter_map(Value::as_object_mut) {
+                if step.get("type").and_then(Value::as_str) == Some("container") {
+                    step.remove("network");
+                    step.remove("read_only");
+                    step.remove("shm_size");
+                }
             }
         }
-        if protocol >= PREEMPT_PROTOCOL {
-            return;
+        if protocol < HOLD_ROOM_PROTOCOL {
+            spec.remove("hold_room");
         }
-        if let Some(preempt) = job
-            .pointer_mut("/spec/preempt")
-            .and_then(Value::as_object_mut)
+        if protocol < ADMISSION_PROTOCOL {
+            spec.remove("mem_peak");
+        }
+        if protocol < PREEMPT_PROTOCOL
+            && let Some(preempt) = spec.get_mut("preempt").and_then(Value::as_object_mut)
         {
             preempt.remove("hold");
         }

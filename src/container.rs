@@ -13,6 +13,6 @@ pub mod lifecycle;
 pub mod spec;
 
 pub use spec::{
-    ByteSize, ContainerEntrypoint, ContainerMount, ContainerUser, ContainerWorkload, EnvName,
-    GpuRequest, ImageReference, check_container_host,
+    ByteSize, ContainerEntrypoint, ContainerMount, ContainerNetwork, ContainerUser,
+    ContainerWorkload, EnvName, GpuRequest, ImageReference, check_container_host,
 };

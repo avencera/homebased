@@ -1062,6 +1062,96 @@ fn job_reads_drop_hold_for_peers_on_an_older_protocol() {
 }
 
 #[test]
+fn container_options_raise_the_submit_protocol_for_any_step() {
+    use super::interface::submit_protocol;
+    use crate::fleet::protocol::{
+        CONTAINER_ISOLATION_PROTOCOL, HOLD_ROOM_PROTOCOL, SUPPORTED_PROTOCOLS,
+    };
+
+    let mut value = spec(Priority::Low, 2);
+    value["steps"][1] = json!({
+        "type": "container", "image": format!("sha256:{}", "a".repeat(64)),
+        "memory": "1g", "read_only": false
+    });
+    let required = |value: &Value| submit_protocol(&JobSpec::parse_value(value).unwrap());
+    assert_eq!(required(&value), SUPPORTED_PROTOCOLS.min());
+    value["mem_peak"] = json!(2);
+    value["hold_room"] = json!(true);
+    assert_eq!(required(&value), HOLD_ROOM_PROTOCOL);
+    for (key, setting) in [
+        ("network", json!("none")),
+        ("read_only", json!(true)),
+        ("shm_size", json!("64m")),
+    ] {
+        let mut isolated = value.clone();
+        isolated["steps"][1][key] = setting;
+        assert_eq!(required(&isolated), CONTAINER_ISOLATION_PROTOCOL, "{key}");
+    }
+}
+
+#[test]
+fn older_peers_read_container_jobs_without_isolation_options() {
+    use super::interface::QueueRequest;
+    use crate::fleet::protocol::ClusterProtocolVersion;
+
+    let fixture = Fixture::new();
+    let mut value = spec(Priority::Low, 3);
+    value["preempt"] = json!({ "mode": "restart", "hold": true });
+    value["mem_peak"] = json!(2);
+    value["hold_room"] = json!(true);
+    let plain = json!({
+        "type": "container", "image": format!("sha256:{}", "a".repeat(64)),
+        "memory": 1 << 30,
+        "mounts": [{ "source": "/data", "target": "/input", "read_only": true }]
+    });
+    let mut isolated = plain.clone();
+    isolated["network"] = json!("none");
+    isolated["read_only"] = json!(true);
+    isolated["shm_size"] = json!(64 << 20);
+    value["steps"][0] = isolated.clone();
+    value["steps"][2] = isolated.clone();
+    let job = fixture.submit_spec(value.clone());
+    let stored = fixture.job(job);
+    let env = TaskEnv {
+        path: "/bin".into(),
+        home: "/tmp".into(),
+    };
+    for version in 6..=13 {
+        let read = |request| {
+            fixture
+                .store
+                .queue_request_at(
+                    fixture.machine,
+                    &request,
+                    &env,
+                    ClusterProtocolVersion(version),
+                    None,
+                )
+                .unwrap()
+        };
+        let expected = if version < 13 { &plain } else { &isolated };
+        for record in [
+            &read(QueueRequest::Jobs)["jobs"][0],
+            &read(QueueRequest::Overview)["jobs"][0],
+            &read(QueueRequest::Show { job })["job"],
+        ] {
+            let spec = &record["spec"];
+            assert_eq!(
+                spec["steps"],
+                json!([expected, value["steps"][1], expected])
+            );
+            assert_eq!(spec["preempt"].get("hold").is_some(), version >= 7);
+            assert_eq!(spec.get("mem_peak").is_some(), version >= 8);
+            assert_eq!(spec.get("hold_room").is_some(), version >= 10);
+            let parsed = JobSpec::parse_value(spec).unwrap();
+            assert_eq!(parsed.steps.count(), 3);
+        }
+    }
+    assert_eq!(fixture.job(job), stored);
+    assert_eq!(stored.digest, stored.spec.digest().unwrap());
+}
+
+#[test]
 fn a_manual_preempt_joins_an_automatic_yield_and_moves_the_job_first() {
     let fixture = Fixture::new();
     let mut yield_spec = spec(Priority::Low, 1);

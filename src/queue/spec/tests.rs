@@ -375,6 +375,17 @@ fn schema_accepts_a_two_step_spec_and_rejects_refused_shapes() {
     assert!(validator.is_valid(&two_step_example()));
     assert!(validator.is_valid(&single(task.clone())));
     assert!(validator.is_valid(&single(container(json!({})))));
+    let isolated = single(container(json!({
+        "network": "none", "read_only": true, "shm_size": "512m"
+    })));
+    assert!(validator.is_valid(&isolated));
+    let job = JobSpec::parse_value(&isolated).unwrap();
+    let [StepWorkload::Container(step)] = job.steps.as_slice() else {
+        panic!("expected one container step");
+    };
+    assert_eq!(step.network, Some(crate::container::ContainerNetwork::None));
+    assert!(step.read_only);
+    assert_eq!(step.shm_size.unwrap().bytes(), 512 << 20);
     let held = with(
         single(task.clone()),
         "after",
@@ -398,6 +409,9 @@ fn schema_accepts_a_two_step_spec_and_rejects_refused_shapes() {
         ),
         single(json!({ "type": "agent", "agent": "codex", "prompt": "x" })),
         single(container(json!({ "gpus": "all" }))),
+        single(container(json!({ "network": "host" }))),
+        single(container(json!({ "read_only": null }))),
+        single(container(json!({ "shm_size": 0 }))),
         with(
             without(single(task.clone()), "workload"),
             "steps",

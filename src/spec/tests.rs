@@ -2,6 +2,7 @@ use super::{
     NormalizedWorkload, PromptSource, SubmitAgent, SubmitSpec, SubmitWorkloadValidated,
     default_timeout, normalize, parse_normalized_value, parse_spec_value, schema_json,
 };
+use crate::container::spec::MAX_BYTE_SIZE;
 use crate::domain::{AgentKind, TaskName, ThreadId};
 use crate::error::AppError;
 use serde_json::{Value, json};
@@ -586,6 +587,9 @@ fn schema_and_parser_agree_on_container_workloads() {
                 "args": ["--ckpt", "/data/ckpt", ""],
                 "gpus": [0, 1],
                 "memory": 25_769_803_776_u64,
+                "network": "none",
+                "read_only": true,
+                "shm_size": "4g",
                 "user": "1000:1000",
                 "workdir": "/work",
                 "mounts": [{ "source": "/shared/ckpt", "target": "/data", "read_only": true }],
@@ -594,6 +598,24 @@ fn schema_and_parser_agree_on_container_workloads() {
             "every field",
         ),
         (json!({ "gpus": "all" }), "all GPUs"),
+        (json!({ "read_only": false }), "a writable root filesystem"),
+        (json!({ "shm_size": 1 }), "one byte of shared memory"),
+        (
+            json!({ "memory": MAX_BYTE_SIZE, "shm_size": MAX_BYTE_SIZE }),
+            "the largest exact byte count",
+        ),
+        (
+            json!({ "shm_size": " 0001 KiB " }),
+            "binary units with spaces",
+        ),
+        (
+            json!({ "shm_size": 1_073_741_824 }),
+            "shared memory equal to the limit",
+        ),
+        (
+            json!({ "memory": "4g", "shm_size": "4096m" }),
+            "equal sizes in different units",
+        ),
     ] {
         assert_verdict(&container(extra), true, why);
     }
@@ -604,6 +626,40 @@ fn schema_and_parser_agree_on_container_workloads() {
             "a tag beside a digest",
         ),
         (json!({ "memory": null }), "a null memory limit"),
+        (json!({ "network": "host" }), "host networking"),
+        (json!({ "network": "bridge" }), "bridge networking"),
+        (
+            json!({ "network": "container:other" }),
+            "another container's network",
+        ),
+        (json!({ "network": "custom" }), "a named network"),
+        (json!({ "network": "None" }), "a different case"),
+        (json!({ "network": "" }), "an empty network"),
+        (json!({ "network": null }), "a null network"),
+        (json!({ "network": { "none": null } }), "a network object"),
+        (
+            json!({ "read_only": null }),
+            "a null root filesystem setting",
+        ),
+        (
+            json!({ "read_only": "true" }),
+            "a string in place of a boolean",
+        ),
+        (json!({ "read_only": 1 }), "a number in place of a boolean"),
+        (json!({ "shm_size": null }), "a null shared memory size"),
+        (json!({ "shm_size": 0 }), "zero bytes of shared memory"),
+        (
+            json!({ "memory": MAX_BYTE_SIZE + 1 }),
+            "a memory limit that Docker rounds down",
+        ),
+        (
+            json!({ "memory": MAX_BYTE_SIZE, "shm_size": MAX_BYTE_SIZE + 1 }),
+            "a shared memory limit that Docker rounds down",
+        ),
+        (json!({ "shm_size": "000m" }), "zero with a unit"),
+        (json!({ "shm_size": -1 }), "a negative size"),
+        (json!({ "shm_size": 1.5 }), "a fractional byte count"),
+        (json!({ "shm_size": "64q" }), "an unknown size unit"),
         (json!({ "privileged": true }), "privileged mode"),
         (json!({ "pid": "host" }), "a host PID namespace"),
         (json!({ "restart": "always" }), "a restart policy"),
@@ -636,6 +692,13 @@ fn schema_and_parser_agree_on_container_workloads() {
         .unwrap()
         .remove("memory");
     assert_verdict(&missing_memory, false, "a missing memory limit");
+
+    let over_limit = container(json!({ "shm_size": "1025m" }));
+    assert!(validator().is_valid(&over_limit));
+    assert!(matches!(
+        parse_spec_value(&over_limit),
+        Err(AppError::InvalidSpec { pointer, .. }) if pointer == "/workload/shm_size"
+    ));
 }
 
 #[test]
@@ -645,6 +708,9 @@ fn container_workloads_normalize_and_survive_the_socket() {
         "type": "container",
         "image": digest,
         "memory": "2g",
+        "network": "none",
+        "read_only": true,
+        "shm_size": "64m",
         "gpus": [1],
         "env": { "B": "2", "A": "1" }
     })))
@@ -653,7 +719,15 @@ fn container_workloads_normalize_and_survive_the_socket() {
     let mut body = serde_json::to_value(&normalized).unwrap();
     assert_eq!(body["workload"]["type"], "container");
     assert_eq!(body["workload"]["memory"], json!(2_u64 << 30));
+    assert_eq!(body["workload"]["network"], "none");
+    assert_eq!(body["workload"]["read_only"], true);
+    assert_eq!(body["workload"]["shm_size"], json!(64 << 20));
     assert_eq!(parse_normalized_value(&body).unwrap(), normalized);
+    for field in ["network", "read_only", "shm_size"] {
+        body["workload"].as_object_mut().unwrap().remove(field);
+    }
+    let legacy = parse_normalized_value(&body).unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap(), body);
     body["workload"]["privileged"] = json!(true);
     let err = parse_normalized_value(&body).unwrap_err();
     assert!(

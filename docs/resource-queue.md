@@ -86,6 +86,12 @@ A job submitted with `--after <task-or-job>`, or with `after` in its spec, waits
 
 Cancellation stops queued work directly. For an active job, it requests a stop and cleanup. The response does not prove that cleanup has finished. Check job show and resource list.
 
+### Container steps on different releases
+
+The [container isolation options](tasks.md) require cluster protocol 13 or later on the queue machine. An older queue machine causes `cluster_protocol_incompatible`. For a job with dependencies, Homebased checks the queue machine at submission if it is reachable. Otherwise, it checks when it sends the job.
+
+Machines on earlier protocols can still list and inspect jobs. Their replies omit the container fields `network`, `read_only`, and `shm_size`. The queue keeps the original settings for execution.
+
 ### Entry placement
 
 `resource job submit` takes `--place-front`, `--place-before <job>`, or `--place-after <job>`, or `placement` in the submit body, to choose where the job enters its queue instead of the back of its level. The placement applies once, when the queue machine stores the job: at submit, or, for a job held by `--after`, when its dependencies succeed. So a held evaluation can enter just after a job that is still queued when its prep ends, without a coordinator that polls and moves it. `--place-before` and `--place-after` take the anchor's level, as `move` does. When the job enters, an anchor that is queued or running places it beside the anchor. An anchor that already ended places it at the front of the anchor's level, the slot the anchor left when it started. An anchor that this queue never held, such as one still held on its own origin or on another machine's queue, leaves the job at the back of its own level. The submit result's `entered` says which one applied for an immediate submit; for a held job the submitting daemon logs it when it sends the job. A CI job takes no placement, and a queue machine on an older release refuses a placement with `cluster_protocol_incompatible`.

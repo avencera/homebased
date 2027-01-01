@@ -16,6 +16,7 @@ use super::AppState;
 use super::actors::memory::MemoryMsg;
 use super::actors::{StoreMsg, SupervisorMsg, call};
 use super::api::views::DependencyView;
+use super::cluster::require_protocol;
 use super::web::{ClusterCaller, ControlCaller, PoolMemberCaller, SocketCaller};
 use crate::dependency::Dependencies;
 use crate::domain::{API_VERSION, TaskEnv};
@@ -23,8 +24,7 @@ use crate::error::AppError;
 use crate::fleet::directory::NameTarget;
 use crate::fleet::http::ClusterClient;
 use crate::fleet::protocol::{
-    ADMISSION_PROTOCOL, CLUSTER_PROTOCOL_VERSION, ClusterProtocolVersion, ProtocolRange,
-    SUPPORTED_PROTOCOLS,
+    ADMISSION_PROTOCOL, CLUSTER_PROTOCOL_VERSION, ClusterProtocolVersion, SUPPORTED_PROTOCOLS,
 };
 use crate::machine::MachineId;
 use crate::queue::ci::MachineChoice;
@@ -824,32 +824,6 @@ pub(super) async fn forward(
     Ok(value)
 }
 
-/// Refuse a request that `machine`'s negotiated protocol is too old for
-///
-/// An older authority would refuse it as unknown, so this names the cause
-fn require_protocol(
-    machine: MachineId,
-    negotiated: ClusterProtocolVersion,
-    needed: ClusterProtocolVersion,
-) -> Result<(), AppError> {
-    if negotiated >= needed {
-        return Ok(());
-    }
-    let local = ProtocolRange::new(needed, SUPPORTED_PROTOCOLS.max()).ok_or_else(|| {
-        AppError::Internal {
-            message: "request needs a newer protocol than this daemon".into(),
-        }
-    })?;
-    let remote = ProtocolRange::new(negotiated, negotiated).ok_or_else(|| AppError::Internal {
-        message: "negotiated protocol is not a range".into(),
-    })?;
-    Err(AppError::ClusterProtocolIncompatible {
-        machine,
-        local,
-        remote,
-    })
-}
-
 /// Refuse a job held for its `after` entries now, rather than once they
 /// succeeded, when this machine is its queue and cannot admit its peak, or its
 /// queue machine is reachable and too old for its spec or placement
@@ -880,6 +854,7 @@ async fn check_held_authority(
     };
     match fleet.connect(authority).await {
         Ok(destination) => require_protocol(authority, destination.protocol, needed),
+        Err(error @ AppError::ClusterProtocolIncompatible { .. }) => Err(error),
         Err(_) => Ok(()),
     }
 }

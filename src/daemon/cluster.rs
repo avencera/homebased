@@ -631,6 +631,32 @@ pub(super) fn check_api_version(version: u32) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Refuse a request that `machine`'s negotiated protocol is too old for
+///
+/// An older authority would refuse it as unknown, so this names the cause
+pub(super) fn require_protocol(
+    machine: MachineId,
+    negotiated: ClusterProtocolVersion,
+    needed: ClusterProtocolVersion,
+) -> Result<(), AppError> {
+    if negotiated >= needed {
+        return Ok(());
+    }
+    let local = ProtocolRange::new(needed, SUPPORTED_PROTOCOLS.max()).ok_or_else(|| {
+        AppError::Internal {
+            message: "request needs a newer protocol than this daemon".into(),
+        }
+    })?;
+    let remote = ProtocolRange::new(negotiated, negotiated).ok_or_else(|| AppError::Internal {
+        message: "negotiated protocol is not a range".into(),
+    })?;
+    Err(AppError::ClusterProtocolIncompatible {
+        machine,
+        local,
+        remote,
+    })
+}
+
 pub(super) fn check_protocol(version: u32, machine: MachineId) -> Result<(), AppError> {
     let version = ClusterProtocolVersion(version);
     if SUPPORTED_PROTOCOLS.min() <= version && version <= SUPPORTED_PROTOCOLS.max() {

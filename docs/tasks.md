@@ -35,7 +35,15 @@ A `task` runs an argv array with no shell. A caller that needs shell syntax must
 
 A `task` also gets the direnv environment of its `cwd`, the same variables a terminal opened there would have, such as key paths that a repository's `.envrc` exports for a release. Before the command starts, the executor runs the `direnv` found on the absolute entries of the task's `PATH` and loads only an `.envrc` (never a `.env`, even with direnv's `load_dotenv`) that direnv already allows for that directory; Homebased never runs `direnv allow`. The first line of `output.log` names the file and the variables it set, never their values. When an `.envrc` exists but does not load, because direnv has not allowed or has denied it, is not installed, or fails, the command runs without it and that line says why. Cancelling the task while the `.envrc` loads stops it and never starts the command. The `.envrc` runs with the task's GPU selection, so it sees only the devices the command may use. Variables Homebased sets, such as `HOMEBASED_TASK_ID`, take precedence. Set `"envrc": "ignore"` on the workload, or pass `task run --no-envrc`, to run without it. GPU queue job steps of type `task` load it too, except in a CI job with a `git` checkout, which runs without one: the clone holds the previous commit until the checkout wrapper runs. Agent and container workloads never load an `.envrc`: an agent keeps the environment it was configured with, since an `.envrc` could switch its account or API key, and a container gets only the variables its spec names. The program itself is resolved on the submit-time `PATH`, so a tool that only the `.envrc` adds to `PATH` needs an absolute path or `["sh", "-c", "..."]`.
 
-A `container` runs an image pinned by digest, with typed fields for the entrypoint, arguments, GPUs, memory limit, user, working directory, mounts, and environment. Homebased builds the Docker calls itself: it creates the container, saves its ID, starts it, streams its logs to `output.log`, waits for it, and removes it. The task exit code is the container exit code. If the watching worker stops, the container keeps running and the daemon adopts it. Docker options that the fields do not model, such as privileged mode, are refused. See [submit.md](../.agents/skills/homebased/references/submit.md) for the fields.
+A `container` runs an image pinned by digest. Homebased creates the container, saves its ID, starts it, streams its logs to `output.log`, waits for it, and removes it. The task exit code is the container exit code. If the watching worker stops, the container keeps running and the daemon adopts it. Homebased refuses Docker options outside the [supported fields](../.agents/skills/homebased/references/submit.md), including privileged mode.
+
+These optional fields apply to both container tasks and resource job steps.
+
+- Set `"network": "none"` to use only the loopback interface. Omit `network` to use Docker's default network. Homebased refuses all other values.
+- Set `"read_only": true` to make the root filesystem read-only. The default is `false`. Each bind mount has its own `read_only` setting, so an output directory can stay writable.
+- Set `shm_size` to limit the size of `/dev/shm`. Use a positive byte count or a binary size such as `"64m"` or `"4g"`. The size can equal `memory` but cannot exceed it. The 6 MiB minimum applies only to `memory`. Omit `shm_size` to use Docker's default.
+
+Homebased limits each size to 8 PiB (9,007,199,254,740,992 bytes). Above this limit the Docker CLI can round byte counts. For remote execution, `"network": "none"`, `"read_only": true`, and any explicit `shm_size` require cluster protocol 13 or later. Homebased never drops these settings to run a task on an older machine.
 
 Claude agent workloads use streaming JSON output by default, so `output.log` records progress during a turn. Haiku workloads (`haiku` or a `claude-haiku-*` model ID) also use `--autocompact 100k` by default; an explicit `--autocompact` in `extra_args` replaces that default. A caller can select a different Claude output format with `extra_args`; exact spellings of Homebased-managed standalone switches are reserved tokens there, so Homebased treats every exact match as that switch, not as another option's value, and emits each at most once. Homebased also drops, with their values, options that the agent would reject because Homebased already sets them: Codex `-C`/`--cd` and `-s`/`--sandbox` (Codex always runs with full access), Grok `--cwd`, and Codex or Grok `-m`/`--model` when the workload sets `model`. Other extra arguments keep their order and spelling.
 
@@ -157,6 +165,11 @@ machine whether it takes the task now. The submit returns `queued` when the
 machine takes it at once, and `held` otherwise; the daemon then asks again
 each time the machine answers, and sends the task once it says yes.
 
+If a reachable machine cannot support the requested container settings,
+Homebased refuses the submission before it can replace older waiting work.
+If the machine is offline, Homebased checks again at launch. An incompatible
+machine causes the waiting task to fail. `task show` gives the reason.
+
 A Mac with a battery says yes only after someone has used it for two minutes
 without a break. A laptop also answers during a dark wake, a few seconds of
 network with the lid closed, and would sleep again while the task ran; in a
@@ -178,8 +191,10 @@ it answers.
 Set `coalesce` with `wait_for_machine` for work where only the newest request
 matters, such as an update. Once a submit with a `coalesce` key is accepted,
 every older task with the same key and machine that still waits on this daemon
-is cancelled with `cancel_reason` `superseded`. A task whose launch already
-began is left alone.
+is cancelled with `cancel_reason` `superseded`. While the replacement awaits
+acceptance, the older task keeps waiting, even if the machine now lacks
+support for its container settings. If the replacement is refused, Homebased
+checks the older task again. A task whose launch already began is left alone.
 
 ```json
 {

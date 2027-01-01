@@ -79,7 +79,7 @@ Examples:
 {
   "api_version": 1,
   "name": "evaluate checkpoint 12",
-  "cwd": "/home/praveen/code/project",
+  "cwd": "/shared/project",
   "timeout": "2h",
   "workload": {
     "type": "container",
@@ -88,11 +88,14 @@ Examples:
     "args": ["--checkpoint", "/data/checkpoints/12"],
     "gpus": "all",
     "memory": "24g",
+    "network": "none",
+    "read_only": true,
+    "shm_size": "4g",
     "mounts": [
       { "source": "/shared/checkpoints", "target": "/data/checkpoints", "read_only": true },
       { "source": "/shared/eval-output", "target": "/out" }
     ],
-    "env": { "HF_HOME": "/data/hf" }
+    "env": { "HF_HOME": "/out/cache" }
   }
 }
 ```
@@ -140,12 +143,19 @@ Container workload fields (`type: "container"`, Linux Docker Engine; `docker` mu
 | --- | --- | --- |
 | `image` | yes | Digest-pinned (`sha256:<64 hex>` or `name@sha256:<64 hex>`); tags refused; must already exist locally (no pull) |
 | `memory` | yes | Bytes or binary unit (`512m`, `24g`), min 6 MiB; also sets swap limit. Docker runs outside the daemon's cgroup, so this is the container's only memory limit |
+| `shm_size` | no | Size of `/dev/shm` in bytes or binary units (`64m`, `4g`). Must be positive and cannot exceed `memory`. Omit for Docker's default. |
+| `network` | no | Only `"none"` is accepted. This leaves only loopback. Omit for Docker's default network. |
+| `read_only` | no | Set to `true` for a read-only root filesystem. Defaults to `false`. Each bind mount keeps its own setting. |
 | `entrypoint`, `args` | no | Argv arrays (not shell strings) |
 | `gpus` | no | `"all"` or array of device indices |
 | `user` | no | Numeric `uid:gid` (default: daemon user) |
 | `workdir` | no | Absolute working dir inside the container |
 | `mounts` | no | `[{source, target, read_only}]` (`read_only` default `false`). `source` must exist on execution machine; Docker/containerd sockets and parent dirs refused |
 | `env` | no | Explicit key/value map; nothing passes from host |
+
+Both sizes have a maximum of 8 PiB (9,007,199,254,740,992 bytes). For remote tasks and jobs, `"network": "none"`, `"read_only": true`, or an explicit `shm_size` requires cluster protocol 13 or later. Older peers can inspect jobs but do not see these fields.
+
+If a reachable executor lacks protocol support, Homebased refuses the task before it can replace older waiting work. If the executor is offline, Homebased checks at launch. A waiting task that fails this check gets a `TASK_FAILED` event. Use `task show` to see the reason.
 
 Unmodeled Docker options (privileged, host PID/IPC, extra devices, capabilities, restart policies) are unsupported; containers always run with `--init` and no restart policy. If the watching worker stops, the daemon adopts the container (`homebased-<task-uuid>`) and resumes watching; unreadable exit codes end `lost`. `task show` adds a `container` object.
 
@@ -178,7 +188,7 @@ Set `after` (or `--after`) to hold a task on its origin until every dependency s
 
 Set `wait_for_machine: true` with `machine` for machines that sleep (e.g., laptops). The daemon probes readiness before sending, returning `queued` if ready or `held` otherwise and retrying whenever the machine answers. A battery-powered Mac answers ready after 2 minutes of unbroken user activity (avoiding dark wakes); desktop Macs and Linux answer ready immediately (`power.waiting_tasks = "always"|"when_in_use"` in executor config overrides).
 
-Add `coalesce` when only the newest request matters: accepting a new task cancels older still-waiting tasks with the same key and machine (`cancel_reason: {"type":"superseded","by":"<newer>"}`). Both `wait_for_machine` and `coalesce` stay on the origin, appear in `task show`, and are part of request identity.
+Add `coalesce` when only the newest request matters. Older tasks with the same key and machine keep waiting until the replacement is accepted or refused. Acceptance cancels them (`cancel_reason: {"type":"superseded","by":"<newer>"}`). Refusal lets them proceed through the usual launch checks. Both `wait_for_machine` and `coalesce` stay on the origin, appear in `task show`, and are part of request identity.
 
 ### Wait for host memory
 

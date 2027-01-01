@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,6 +21,9 @@ use crate::error::AppError;
 
 /// Smallest memory limit that Docker Engine accepts
 pub const MIN_MEMORY_BYTES: u64 = 6 * 1024 * 1024;
+
+/// Largest byte count through which Docker's float64 conversion preserves every integer
+pub const MAX_BYTE_SIZE: u64 = 1 << 53;
 
 /// Known Docker, containerd, and Podman API sockets
 ///
@@ -296,15 +300,34 @@ impl<'de> Deserialize<'de> for GpuRequest {
     }
 }
 
-/// Memory limit in bytes, also used as the memory-plus-swap limit
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ByteSize(u64);
+/// Explicit Docker network mode. Omission keeps Docker's default network
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "Value")]
+pub enum ContainerNetwork {
+    /// Only the loopback interface
+    None,
+}
+
+impl TryFrom<Value> for ContainerNetwork {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            Some("none") => Ok(Self::None),
+            _ => Err("container workloads only support network \"none\""),
+        }
+    }
+}
+
+/// Positive byte count for a Docker memory or shared memory limit
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct ByteSize(NonZeroU64);
 
 impl ByteSize {
     /// Parse a byte count or a size with a binary unit such as `512m` or `24GiB`
     pub fn parse(raw: &str) -> Result<Self, String> {
         let invalid =
-            || format!("memory {raw:?} must be a byte count or a size such as 512m, 16g, or 24GiB");
+            || format!("{raw:?} must be a byte count or a size such as 512m, 16g, or 24GiB");
         let trimmed = raw.trim();
         let digits_end = trimmed
             .find(|ch: char| !ch.is_ascii_digit())
@@ -325,24 +348,18 @@ impl ByteSize {
 
     /// Validate an exact byte count
     pub fn from_bytes(bytes: u64) -> Result<Self, String> {
-        if bytes < MIN_MEMORY_BYTES {
-            return Err(format!(
-                "memory must be at least {MIN_MEMORY_BYTES} bytes (6 MiB)"
-            ));
+        if bytes > MAX_BYTE_SIZE {
+            return Err(format!("must not exceed {MAX_BYTE_SIZE} bytes (8 PiB)"));
         }
-        Ok(Self(bytes))
+        NonZeroU64::new(bytes)
+            .map(Self)
+            .ok_or_else(|| "must be greater than zero".to_owned())
     }
 
     /// Size in bytes
     #[must_use]
     pub const fn bytes(self) -> u64 {
-        self.0
-    }
-}
-
-impl Serialize for ByteSize {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u64(self.0)
+        self.0.get()
     }
 }
 
@@ -456,6 +473,15 @@ pub struct ContainerWorkload {
     pub gpus: Option<GpuRequest>,
     /// Memory limit, also used as the memory-plus-swap limit
     pub memory: ByteSize,
+    /// Size of /dev/shm, up to the memory limit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size: Option<ByteSize>,
+    /// Omit to use Docker's default network
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<ContainerNetwork>,
+    /// Read-only root filesystem, independent of bind mount permissions
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// Numeric user; defaults to the daemon's user
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<ContainerUser>,
@@ -491,6 +517,12 @@ struct ContainerWorkloadWire {
     gpus: Option<Value>,
     memory: Value,
     #[serde(default)]
+    shm_size: Option<Value>,
+    #[serde(default)]
+    network: Option<ContainerNetwork>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
     user: Option<String>,
     #[serde(default)]
     workdir: Option<String>,
@@ -514,7 +546,6 @@ const REFUSED_OPTIONS: &[(&str, &str)] = &[
     ("privileged", "privileged mode"),
     ("pid", "a host PID namespace"),
     ("ipc", "a host IPC namespace"),
-    ("network", "a network mode"),
     ("cap_add", "added capabilities"),
     ("capabilities", "added capabilities"),
     ("devices", "devices beyond the GPU request"),
@@ -530,6 +561,10 @@ const REFUSED_OPTIONS: &[(&str, &str)] = &[
 ];
 
 impl ContainerWorkload {
+    pub(crate) fn uses_isolation(&self) -> bool {
+        self.network.is_some() || self.read_only || self.shm_size.is_some()
+    }
+
     /// Parse and validate a workload object without its `type` key
     ///
     /// Errors carry a pointer relative to the workload object
@@ -544,7 +579,14 @@ impl ContainerWorkload {
                     ));
                 }
             }
-            for key in ["entrypoint", "gpus", "user", "workdir"] {
+            for key in [
+                "entrypoint",
+                "gpus",
+                "network",
+                "shm_size",
+                "user",
+                "workdir",
+            ] {
                 if map.get(key).is_some_and(Value::is_null) {
                     return Err(ContainerSpecError::new(
                         format!("/{key}"),
@@ -593,7 +635,28 @@ impl ContainerWorkloadWire {
             }
         }
         let gpus = self.gpus.map(|value| validate_gpus(&value)).transpose()?;
-        let memory = validate_memory(&self.memory)?;
+        let memory = parse_byte_size("memory", &self.memory)?;
+        if memory.bytes() < MIN_MEMORY_BYTES {
+            return Err(ContainerSpecError::new(
+                "/memory",
+                self.memory,
+                format!("memory must be at least {MIN_MEMORY_BYTES} bytes (6 MiB)"),
+            ));
+        }
+        let shm_size = self
+            .shm_size
+            .map(|value| {
+                let size = parse_byte_size("shm_size", &value)?;
+                if size > memory {
+                    return Err(ContainerSpecError::new(
+                        "/shm_size",
+                        value,
+                        "shm_size must not exceed memory",
+                    ));
+                }
+                Ok(size)
+            })
+            .transpose()?;
         let user = self
             .user
             .map(|raw| {
@@ -629,6 +692,9 @@ impl ContainerWorkloadWire {
             args: self.args,
             gpus,
             memory,
+            shm_size,
+            network: self.network,
+            read_only: self.read_only,
             user,
             workdir,
             mounts,
@@ -683,16 +749,22 @@ fn validate_gpus(value: &Value) -> Result<GpuRequest, ContainerSpecError> {
     }
 }
 
-fn validate_memory(value: &Value) -> Result<ByteSize, ContainerSpecError> {
+fn parse_byte_size(field: &str, value: &Value) -> Result<ByteSize, ContainerSpecError> {
     let parsed = match value {
         Value::Number(number) => number
             .as_u64()
-            .ok_or_else(|| "memory must be a non-negative whole byte count".to_owned())
+            .ok_or_else(|| "must be a positive whole byte count".to_owned())
             .and_then(ByteSize::from_bytes),
         Value::String(text) => ByteSize::parse(text),
-        _ => Err("memory must be a byte count or a size string such as 16g".to_owned()),
+        _ => Err("must be a byte count or a size string such as 16g".to_owned()),
     };
-    parsed.map_err(|message| ContainerSpecError::new("/memory", value.clone(), message))
+    parsed.map_err(|message| {
+        ContainerSpecError::new(
+            format!("/{field}"),
+            value.clone(),
+            format!("{field} {message}"),
+        )
+    })
 }
 
 fn validate_mounts(
@@ -903,6 +975,7 @@ pub fn container_workload_schema() -> Value {
     let component = "[a-z0-9]+((\\.|__?|-+)[a-z0-9]+)*";
     let label = "[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?";
     let registry = format!("(({label}\\.)+{label}(:[0-9]+)?|{label}:[0-9]+|localhost)");
+    let size_pattern = r"^\s*0*[1-9][0-9]*\s*([bB]|[kKmMgGtT]([iI]?[bB])?)?\s*$";
     json!({
         "title": "container",
         "description": "Docker container that Homebased starts, watches, stops, and removes. No shell and no Docker options beyond these fields.",
@@ -940,10 +1013,26 @@ pub fn container_workload_schema() -> Value {
             },
             "memory": {
                 "oneOf": [
-                    { "type": "integer", "minimum": MIN_MEMORY_BYTES },
-                    { "type": "string", "pattern": "^\\s*[0-9]+\\s*([bB]|[kKmMgGtT]([bB]|i[bB]|I[bB])?)?\\s*$" }
+                    { "type": "integer", "minimum": MIN_MEMORY_BYTES, "maximum": MAX_BYTE_SIZE },
+                    { "type": "string", "pattern": size_pattern }
                 ],
-                "description": "Memory limit in bytes or with a binary unit such as 16g. Also the swap limit. At least 6 MiB."
+                "description": "Memory limit in bytes or with a binary unit such as 16g. Also the swap limit. From 6 MiB through 8 PiB."
+            },
+            "shm_size": {
+                "oneOf": [
+                    { "type": "integer", "minimum": 1, "maximum": MAX_BYTE_SIZE },
+                    { "type": "string", "pattern": size_pattern }
+                ],
+                "description": "Size of /dev/shm in bytes or with a binary unit such as 64m. Must be positive and must not exceed memory or 8 PiB."
+            },
+            "network": {
+                "const": "none",
+                "description": "Use only the loopback interface. Omit to use Docker's default network."
+            },
+            "read_only": {
+                "type": "boolean",
+                "default": false,
+                "description": "Make the root filesystem read-only. Bind mounts keep their own permissions."
             },
             "user": {
                 "type": "string",
@@ -1010,8 +1099,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ByteSize, ContainerUser, ContainerWorkload, GpuRequest, ImageReference, MIN_MEMORY_BYTES,
-        check_container_host, daemon_socket_exposure,
+        ByteSize, ContainerNetwork, ContainerUser, ContainerWorkload, GpuRequest, ImageReference,
+        MIN_MEMORY_BYTES, check_container_host, daemon_socket_exposure,
     };
     use std::path::Path;
 
@@ -1066,6 +1155,9 @@ mod tests {
             "args": ["--checkpoint", "/data/ckpt", ""],
             "gpus": [0, 1],
             "memory": "24GiB",
+            "shm_size": "4g",
+            "network": "none",
+            "read_only": true,
             "user": "1000:1000",
             "workdir": "/work",
             "mounts": [
@@ -1076,6 +1168,9 @@ mod tests {
         })))
         .unwrap();
         assert_eq!(parsed.memory.bytes(), 24 << 30);
+        assert_eq!(parsed.shm_size.map(ByteSize::bytes), Some(4 << 30));
+        assert_eq!(parsed.network, Some(ContainerNetwork::None));
+        assert!(parsed.read_only);
         assert_eq!(parsed.gpus, Some(GpuRequest::Devices(vec![0, 1])));
         assert_eq!(
             parsed.user,
@@ -1090,6 +1185,9 @@ mod tests {
         );
         let encoded = serde_json::to_value(&parsed).unwrap();
         assert_eq!(encoded["memory"], json!(24_u64 << 30));
+        assert_eq!(encoded["shm_size"], json!(4_u64 << 30));
+        assert_eq!(encoded["network"], "none");
+        assert_eq!(encoded["read_only"], true);
         assert_eq!(encoded["gpus"], json!([0, 1]));
         assert_eq!(encoded["user"], json!("1000:1000"));
         assert_eq!(
@@ -1100,10 +1198,15 @@ mod tests {
         assert_eq!(decoded, parsed);
         assert_eq!(serde_json::to_value(&decoded).unwrap(), encoded);
 
-        let minimal = ContainerWorkload::from_value(&workload(json!({}))).unwrap();
+        let legacy = json!({ "image": DIGEST, "memory": 1_u64 << 30 });
+        let minimal: ContainerWorkload = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(minimal.shm_size, None);
+        assert_eq!(minimal.network, None);
+        assert!(!minimal.read_only);
+        assert_eq!(serde_json::to_value(&minimal).unwrap(), legacy);
         assert_eq!(
-            serde_json::to_value(&minimal).unwrap(),
-            json!({ "image": DIGEST, "memory": 1_u64 << 30 })
+            ContainerWorkload::from_value(&workload(json!({ "read_only": false }))).unwrap(),
+            minimal
         );
     }
 
@@ -1113,7 +1216,6 @@ mod tests {
             "privileged",
             "pid",
             "ipc",
-            "network",
             "cap_add",
             "devices",
             "restart",
@@ -1126,6 +1228,40 @@ mod tests {
         ] {
             let pointer = refused_at(workload(json!({ key: true })));
             assert_eq!(pointer, format!("/{key}"), "{key}");
+        }
+    }
+
+    #[test]
+    fn isolation_errors_identify_the_rejected_field_and_value() {
+        for (field, value, reason) in [
+            ("network", json!("host"), "only support network \"none\""),
+            (
+                "network",
+                json!({"none": null}),
+                "only support network \"none\"",
+            ),
+            (
+                "network",
+                Value::Null,
+                "network must not be null; omit it instead",
+            ),
+            ("read_only", Value::Null, "boolean"),
+            ("read_only", json!("true"), "boolean"),
+            (
+                "shm_size",
+                Value::Null,
+                "shm_size must not be null; omit it instead",
+            ),
+            ("shm_size", json!(0), "greater than zero"),
+            ("shm_size", json!("1q"), "byte count"),
+            ("shm_size", json!("99999999999999t"), "byte count"),
+            ("shm_size", json!(1_073_741_825), "must not exceed memory"),
+        ] {
+            let error =
+                ContainerWorkload::from_value(&workload(json!({field: value}))).unwrap_err();
+            assert_eq!(error.pointer, format!("/{field}"));
+            assert_eq!(error.value, value);
+            assert!(error.message.contains(reason), "{error}");
         }
     }
 
@@ -1144,6 +1280,7 @@ mod tests {
             (json!({ "gpus": "0" }), "/gpus"),
             (json!({ "gpus": [-1] }), "/gpus"),
             (json!({ "memory": 1024 }), "/memory"),
+            (json!({ "memory": "5m" }), "/memory"),
             (json!({ "memory": "lots" }), "/memory"),
             (json!({ "memory": "16q" }), "/memory"),
             (json!({ "user": "root" }), "/user"),
@@ -1194,7 +1331,14 @@ mod tests {
             ByteSize::parse("6291456").unwrap().bytes(),
             MIN_MEMORY_BYTES
         );
-        assert!(ByteSize::parse("5m").is_err());
+        assert_eq!(ByteSize::parse(" 0001 KiB ").unwrap().bytes(), 1024);
+        assert!(ByteSize::parse("0m").is_err());
+        assert_eq!(
+            ByteSize::parse("8192t").unwrap().bytes(),
+            super::MAX_BYTE_SIZE
+        );
+        assert!(ByteSize::parse("9007199254740993").is_err());
+        assert!(ByteSize::parse("8193t").is_err());
         assert!(ByteSize::parse("99999999999999t").is_err());
         assert!(ByteSize::parse("-1g").is_err());
     }

@@ -1,4 +1,4 @@
-//! Container tasks against a real Docker Engine
+//! Container previews and opt-in tests against Docker Engine
 
 use super::{Harness, THREAD, process_is_live, wait_until};
 use serde_json::{Value, json};
@@ -40,6 +40,43 @@ fn container_spec(image: &str, script: &str) -> Value {
     })
 }
 
+#[test]
+fn container_dry_run_passes_isolation_options_to_docker() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Harness::new();
+    let docker = h.home.join("docker");
+    fs::write(&docker, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut spec = container_spec(&format!("sha256:{}", "a".repeat(64)), "true");
+    spec["workload"]["network"] = json!("none");
+    spec["workload"]["read_only"] = json!(true);
+    spec["workload"]["shm_size"] = json!("16m");
+    let path = h.home.join("container.json");
+    fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let output = h
+        .cmd()
+        .env("PATH", &h.home)
+        .args(["--json", "task", "submit", "--dry-run", "--spec"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preview["spec"]["workload"]["shm_size"], 16 << 20);
+    let argv = preview["argv"].as_array().unwrap();
+    assert!(argv.windows(2).any(|pair| pair == ["--network", "none"]));
+    assert!(argv.iter().any(|arg| arg == "--read-only"));
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--shm-size", "16777216"])
+    );
+}
+
 fn container_status(docker: &Path, id: &str) -> Option<String> {
     let output = Command::new(docker)
         .args(["container", "inspect", "--format", "{{.State.Status}}", id])
@@ -56,6 +93,30 @@ fn confirmed_container(show: &Value, exit_code: i64) -> String {
     assert_eq!(evidence["type"], "confirmed", "{show}");
     assert_eq!(evidence["exit_code"], exit_code, "{show}");
     evidence["container_id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+#[ignore = "requires Docker Engine; run with just test-docker"]
+fn docker_container_isolates_network_and_root_but_keeps_output_writable() {
+    let (_, image) = docker_image();
+    let h = Harness::new();
+    let output = h.home.join("output");
+    fs::create_dir(&output).unwrap();
+    let mut spec = container_spec(
+        &image,
+        r#"set -eu
+test "$(ls /sys/class/net)" = lo
+grep -Eq '^[^ ]+ / [^ ]+ ro(,| )' /proc/mounts
+test "$(df -k /dev/shm | awk 'END {print $2}')" = 16384
+printf 'done' > /out/result"#,
+    );
+    spec["workload"]["network"] = json!("none");
+    spec["workload"]["read_only"] = json!(true);
+    spec["workload"]["shm_size"] = json!("16m");
+    spec["workload"]["mounts"] = json!([{ "source": output, "target": "/out" }]);
+    let id = h.submit(&spec);
+    confirmed_container(&h.wait_status(&id, "succeeded"), 0);
+    assert_eq!(fs::read_to_string(output.join("result")).unwrap(), "done");
 }
 
 #[test]
