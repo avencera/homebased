@@ -50,6 +50,8 @@ mod rpc;
 mod snapshot;
 mod state;
 mod v2;
+#[cfg(target_os = "linux")]
+pub(crate) use v2::{DesktopMapping, desktop_mapping, desktop_standalone};
 
 pub(crate) use client::{
     ServerDescriptor, SessionMode, T3Client, install_daemon_client, open_scoped_client,

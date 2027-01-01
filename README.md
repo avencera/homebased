@@ -88,6 +88,8 @@ Keep a dev server running for the agent:
 homebased service start --name api --port 8787 -- pnpm dev
 ```
 
+On a Linux host with [private desktops](docs/desktops.md) enabled, check that the daemon can identify your provider launcher or local task. Use `homebased desktop status` to check your session. Managed browsers require `/usr/local/sbin/hostctl`. Run `homebased desktop run -- chromium https://example.org` to open a browser. Give the operator the returned watch command. Copy your output before `homebased desktop close`.
+
 ## Docs
 
 | Topic | What's there |
@@ -95,6 +97,7 @@ homebased service start --name api --port 8787 -- pnpm dev
 | [Install and configure](docs/install.md) | Install options, the daemon, config file, dashboard over HTTPS, push notifications, keeping a Mac awake, updates |
 | [Tasks](docs/tasks.md) | Task specs, agent and container workloads, chaining, events, inspecting and cancelling |
 | [Services](docs/services.md) | Dev servers and other long-lived processes |
+| [Private Linux desktops](docs/desktops.md) | Agent and task sessions, CLI actions, live self-test, manual sessions and SSH control |
 | [Host memory](docs/memory.md) | Holding tasks until there's enough RAM |
 | [GPU queue](docs/resource-queue.md) | Priorities, preemption, idle alerts |
 | [CI queue](docs/ci-queue.md) | Build and test slots across machines ([design](docs/ci-queue-design.md)) |

@@ -23,7 +23,7 @@ pub mod fleet_view;
 mod gpu_idle;
 pub(crate) mod idle_compaction;
 mod inspection;
-mod keyed_locks;
+pub(crate) mod keyed_locks;
 mod lease_guard;
 mod local_submit;
 pub(crate) mod message_receiver;
@@ -363,6 +363,18 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     let notifier = Notifier::from_config(&config).map(Arc::new);
     let (retention, retention_requests) = retention::Retention::new(config.retention);
     let memory_limits = actors::memory::MemoryLimits::new(&config.memory);
+    #[cfg(target_os = "linux")]
+    let (memory_limits, desktops) = {
+        let mut limits = memory_limits;
+        let owner = crate::desktop::Owner::recover(
+            &home,
+            machine.identity.machine,
+            config.desktop.clone(),
+            &mut limits,
+        )
+        .await?;
+        (limits, owner)
+    };
     let supervisor_args = SupervisorArgs::new(
         home.clone(),
         std::env::var(crate::domain::AgentKind::Codex.binary_env()).ok(),
@@ -415,6 +427,10 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
     // listeners and open `homebased wait` streams share one shutdown
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_tx = Arc::new(shutdown_tx);
+    #[cfg(target_os = "linux")]
+    let (desktops, desktop_loop) = desktops
+        .map(|owner| owner.start(memory.clone(), store.clone(), machine.name.clone()))
+        .unzip();
     let state = AppState {
         home: home.clone(),
         store,
@@ -443,6 +459,10 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
         _t3_state: crate::t3::T3State::install(&crate::t3::T3Env::from_env().userdata()),
     };
     let mut loops = BackgroundLoops::default();
+    #[cfg(target_os = "linux")]
+    if let Some(run) = desktop_loop {
+        loops.spawn_required("desktops", run);
+    }
     loops.spawn_required(
         "event_sender",
         event_sender::run(
@@ -536,7 +556,12 @@ pub async fn serve(home: Home, web_listen: WebListen, config: Config) -> Result<
         let _ = signal_shutdown.send(true);
     });
     let loop_shutdown = shutdown_rx.clone();
-    let socket_serve = axum::serve(listener, api::socket_router(state.clone()))
+    let router = api::socket_router(state.clone());
+    #[cfg(target_os = "linux")]
+    let router = router
+        .layer(axum::Extension(desktops))
+        .into_make_service_with_connect_info::<crate::desktop::Peer>();
+    let socket_serve = axum::serve(listener, router)
         .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
     let web_serve = serve_web(web_listener, state.clone(), shutdown_rx.clone());
     let content_serve = serve_content(content_listener, content_addr, state, shutdown_rx);

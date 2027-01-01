@@ -82,6 +82,8 @@ const PEAK_STEP: u64 = 64 << 20;
 /// sampled, fixed for the daemon's life
 #[derive(Debug, Clone)]
 pub(crate) struct MemoryLimits {
+    #[cfg(target_os = "linux")]
+    pub(crate) desktops: HashMap<uuid::Uuid, DesktopClaim>,
     bar: u64,
     gauge: Gauge,
     review_after: Duration,
@@ -98,6 +100,8 @@ impl MemoryLimits {
                 .map_or(default, Duration::from_secs)
         };
         Self {
+            #[cfg(target_os = "linux")]
+            desktops: HashMap::new(),
             bar: config.bar,
             gauge: Gauge::new(config.cgroup.clone()),
             review_after: seconds(REVIEW_SECS_ENV, REVIEW_AFTER),
@@ -164,8 +168,33 @@ pub(crate) struct TaskCandidate {
     pub backing_off: bool,
 }
 
+/// A sibling service holds its entire hard limit until cleanup finishes
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(crate) struct DesktopClaim {
+    pub peak: MemPeak,
+    pub group: Option<std::path::PathBuf>,
+}
+
 /// Requests to the memory actor
 pub(crate) enum MemoryMsg {
+    #[cfg(target_os = "linux")]
+    DesktopClaims {
+        reply: RpcReplyPort<Result<BTreeMap<uuid::Uuid, u64>, AppError>>,
+    },
+    #[cfg(target_os = "linux")]
+    StartDesktop {
+        id: uuid::Uuid,
+        peak: MemPeak,
+        reply: RpcReplyPort<Result<bool, AppError>>,
+    },
+    #[cfg(target_os = "linux")]
+    DesktopGroup {
+        id: uuid::Uuid,
+        group: std::path::PathBuf,
+    },
+    #[cfg(target_os = "linux")]
+    ReleaseDesktop { id: uuid::Uuid },
     /// Room for GPU queue jobs: the bar less memory in use, the room started
     /// work has not allocated yet, and live grants
     JobRoom {
@@ -410,6 +439,31 @@ impl Actor for MemoryActor {
         state: &mut MemoryState,
     ) -> Result<(), ActorProcessingErr> {
         match message {
+            #[cfg(target_os = "linux")]
+            MemoryMsg::DesktopClaims { reply } => {
+                let claims = state
+                    .args
+                    .limits
+                    .desktops
+                    .iter()
+                    .map(|(&id, d)| (id, d.peak.mib()))
+                    .collect();
+                send_reply(reply, Ok(claims));
+            }
+            #[cfg(target_os = "linux")]
+            MemoryMsg::StartDesktop { id, peak, reply } => {
+                send_reply(reply, state.start_desktop(id, peak).await);
+            }
+            #[cfg(target_os = "linux")]
+            MemoryMsg::DesktopGroup { id, group } => {
+                if let Some(claim) = state.args.limits.desktops.get_mut(&id) {
+                    claim.group = Some(group);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            MemoryMsg::ReleaseDesktop { id } => {
+                state.args.limits.desktops.remove(&id);
+            }
             MemoryMsg::JobRoom { reply } => {
                 send_reply(reply, state.room().await.map(|measured| measured.room));
             }
@@ -446,6 +500,32 @@ impl Actor for MemoryActor {
 }
 
 impl MemoryState {
+    #[cfg(target_os = "linux")]
+    async fn start_desktop(&mut self, id: uuid::Uuid, peak: MemPeak) -> Result<bool, AppError> {
+        if let Some(claim) = self.args.limits.desktops.get(&id) {
+            return Ok(claim.peak == peak);
+        }
+        let Measured {
+            mut room, claiming, ..
+        } = self.room().await?;
+        for (_, bytes) in self.jobs.reservations(&claiming) {
+            room.reserve(bytes);
+        }
+        for wait in self.task_waits.values() {
+            if let TaskMemoryWait::Gate(MemoryWait::Room { peak, .. }) = wait {
+                room.reserve(peak.bytes());
+            }
+        }
+        if room.admit(peak).is_err() {
+            return Ok(false);
+        }
+        self.args
+            .limits
+            .desktops
+            .insert(id, DesktopClaim { peak, group: None });
+        Ok(true)
+    }
+
     /// The room under the bar, after started work and live grants, what
     /// each running task held, and the jobs whose runs claim memory
     ///
@@ -462,8 +542,23 @@ impl MemoryState {
         // the actor handles one message at a time, so moving the cache into the
         // blocking task and returning it preserves reuse without a lock
         let mut residence = std::mem::take(&mut self.residence);
+        #[cfg(target_os = "linux")]
+        let desktops = self.args.limits.desktops.clone();
         let (claims, residence, measured) = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            let before = desktops
+                .values()
+                .map(|d| gauge.included(d.group.as_deref()))
+                .collect::<Vec<_>>();
             let measured = gauge.measure(&claims, &mut residence);
+            #[cfg(target_os = "linux")]
+            let measured = measured.map(|mut usage| {
+                for (desktop, first) in desktops.values().zip(before) {
+                    let held = first.min(gauge.included(desktop.group.as_deref()));
+                    usage.outstanding += desktop.peak.bytes().saturating_sub(held);
+                }
+                usage
+            });
             (claims, residence, measured)
         })
         .await
@@ -763,6 +858,54 @@ mod tests {
     use crate::domain::TaskId;
     use crate::machine::MachineId;
     use crate::memory::{Gauge, GpuJobWait, MemPeak, MemoryHold, MemoryWait, Room, TaskMemoryWait};
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_claims_are_counted_once_inside_or_outside_the_gauge() {
+        let dir = tempdir().unwrap();
+        let memory = actor(&dir, 2, 7).await;
+        let reserve = |id| {
+            call(&memory, move |reply| MemoryMsg::StartDesktop {
+                id,
+                peak: MemPeak::from_gib(3.0).unwrap(),
+                reply,
+            })
+        };
+        let room = || call(&memory, |reply| MemoryMsg::JobRoom { reply });
+        let id = uuid::Uuid::now_v7();
+        let second = uuid::Uuid::now_v7();
+        assert!(reserve(id).await.unwrap());
+        assert!(reserve(id).await.unwrap());
+        for base in [dir.path().to_owned(), dir.path().join("homebased.service")] {
+            let group = base.join("desktop.service");
+            fs::create_dir(&group).unwrap();
+            fs::write(group.join("memory.current"), (2 * GIB).to_string()).unwrap();
+            fs::write(group.join("memory.stat"), "file 0\n").unwrap();
+            memory.cast(MemoryMsg::DesktopGroup { id, group }).unwrap();
+            let included = base != dir.path();
+            let expected = if included { 4 } else { 2 };
+            assert_eq!(
+                room().await.unwrap(),
+                Room::Known {
+                    free: i128::from(expected * GIB),
+                    bar: 7 * GIB
+                }
+            );
+            assert_eq!(reserve(second).await.unwrap(), included);
+        }
+        memory.cast(MemoryMsg::ReleaseDesktop { id }).unwrap();
+        memory
+            .cast(MemoryMsg::ReleaseDesktop { id: second })
+            .unwrap();
+        assert_eq!(
+            room().await.unwrap(),
+            Room::Known {
+                free: i128::from(5 * GIB),
+                bar: 7 * GIB
+            }
+        );
+        fs::remove_file(dir.path().join("homebased.service/memory.current")).unwrap();
+        assert!(!reserve(id).await.unwrap());
+    }
     use crate::queue::{JobId, Priority};
 
     const GIB: u64 = 1 << 30;
@@ -875,6 +1018,8 @@ mod tests {
             MemoryActor,
             MemoryArgs {
                 limits: MemoryLimits {
+                    #[cfg(target_os = "linux")]
+                    desktops: Default::default(),
                     bar: bar * GIB,
                     gauge: Gauge::new(Some(cgroup)),
                     review_after: REVIEW_AFTER,
@@ -1002,6 +1147,8 @@ mod tests {
             MemoryActor,
             MemoryArgs {
                 limits: MemoryLimits {
+                    #[cfg(target_os = "linux")]
+                    desktops: Default::default(),
                     bar: 10 * GIB,
                     gauge: Gauge::new(Some(cgroup)),
                     review_after: REVIEW_AFTER,
@@ -1086,6 +1233,8 @@ mod tests {
             MemoryActor,
             MemoryArgs {
                 limits: MemoryLimits {
+                    #[cfg(target_os = "linux")]
+                    desktops: Default::default(),
                     bar: 10 * GIB,
                     gauge: Gauge::new(Some(cgroup.clone())),
                     review_after: REVIEW_AFTER,

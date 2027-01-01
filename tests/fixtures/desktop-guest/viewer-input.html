@@ -1,0 +1,15 @@
+<script>
+  let shift = false, pressed = false;
+  function reportInput() {
+    update();
+    document.title += (shift ? '-shift' : '') + (pressed ? '-button' : '');
+  }
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Shift') { shift = true; reportInput(); }
+  });
+  document.addEventListener('keyup', e => {
+    if (e.key === 'Shift') { shift = false; reportInput(); }
+  });
+  document.onmousedown = () => { pressed = true; reportInput(); };
+  document.onmouseup = () => { pressed = false; reportInput(); };
+</script>

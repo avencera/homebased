@@ -126,7 +126,8 @@ const ACTIVE_THREAD_SQL: &str = "
                  AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
                THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END,
            COALESCE(p.provider_instance_id, p.provider)
-               IS COALESCE(t.provider_instance_id, t.default_provider)
+               IS COALESCE(t.provider_instance_id, t.default_provider),
+           COALESCE(p.provider_instance_id, p.provider), p.thread_id
     FROM orchestration_v2_projection_threads t
     JOIN orchestration_v2_projection_provider_threads p
       ON p.provider_thread_id = t.active_provider_thread_id
@@ -1259,6 +1260,113 @@ fn dispatch_failure(cause: &[Value]) -> ApiFailure {
         Some("Interrupt") => ApiFailure::Unavailable("message dispatch was interrupted".into()),
         _ => ApiFailure::Changed("message dispatch failed with a defect".into()),
     }
+}
+
+/// A fresh, positive answer about one T3 desktop owner
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DesktopMapping {
+    Closed,
+    Current {
+        provider: ProviderThread,
+        instance: String,
+    },
+}
+
+// compare parsed IDs so a different UUID spelling cannot conceal a second owner
+#[cfg(target_os = "linux")]
+fn matching_sessions(db: &Connection, provider: ProviderThread, sql: &str) -> Option<usize> {
+    let driver = provider.mapping().0;
+    let mut query = db.prepare(sql).ok()?;
+    let mut rows = query.query([driver]).ok()?;
+    let mut matches = 0;
+    while let Some(row) = rows.next().ok()? {
+        if let Some(id) = row.get::<_, Option<String>>(0).ok()?
+            && ProviderThread::from_driver_native(driver, &id) == Some(provider)
+        {
+            matches += 1;
+        }
+    }
+    Some(matches)
+}
+
+/// Check a standalone claim without trusting a missing thread variable
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_standalone(env: &super::T3Env, provider: ProviderThread) -> Option<bool> {
+    let data = env.userdata();
+    if !data.try_exists().ok()? {
+        return Some(true);
+    }
+    let db = super::state_connection(&super::state_path(&data)).ok()?;
+    let (driver, cursor, id) = provider.mapping();
+    let known = matching_sessions(
+        &db,
+        provider,
+        "SELECT CASE WHEN json_valid(p.payload_json)
+                     AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
+                THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END
+         FROM orchestration_v2_projection_provider_threads p
+         WHERE COALESCE(p.driver,p.provider) = ?1",
+    )? != 0;
+    if known || !has_legacy_table(&db).ok()? {
+        return Some(!known);
+    }
+    let imported = db
+        .query_row(
+            LEGACY_THREAD_SQL,
+            [driver, cursor?, &id.to_string()],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()?;
+    Some(imported.is_none())
+}
+
+/// Read the lifecycle, current selection and reverse mapping in one snapshot
+///
+/// A missing projection or a switch in progress cannot attest either ownership
+/// or deletion. Never use the cached last good snapshot to grant access
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_mapping(env: &super::T3Env, thread: &str) -> Option<(Uuid, DesktopMapping)> {
+    let environment = super::environment_id(env)?
+        .parse::<Uuid>()
+        .ok()
+        .filter(|v| !v.is_nil())?;
+    let mut db = super::state_connection(&super::state_path(&env.userdata())).ok()?;
+    let db = db.transaction().ok()?;
+    let ended = db
+        .query_row(PUT_AWAY_SQL, [thread], |row| row.get::<_, bool>(0))
+        .ok()?;
+    if ended {
+        return Some((environment, DesktopMapping::Closed));
+    }
+    let (active, instance, owner) = db
+        .query_row(ACTIVE_THREAD_SQL, [thread], |row| {
+            Ok((
+                ActiveThread::from_row(row)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .ok()?;
+    if owner != thread || instance.trim().is_empty() {
+        return None;
+    }
+    let provider = super::resumed(&active).filter(|p| !p.id().is_detached())?;
+    // a fork must get its own native session before either side can attach
+    let owners = matching_sessions(
+        &db,
+        provider,
+        "SELECT CASE WHEN json_valid(p.payload_json)
+                     AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
+                THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END
+         FROM orchestration_v2_projection_threads t
+         JOIN orchestration_v2_projection_provider_threads p
+           ON p.provider_thread_id = t.active_provider_thread_id
+         WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+           AND COALESCE(p.driver,p.provider) = ?1",
+    )?;
+    (owners == 1).then_some((environment, DesktopMapping::Current { provider, instance }))
 }
 
 #[cfg(test)]

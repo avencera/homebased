@@ -1,0 +1,157 @@
+#!/bin/bash
+# sourced by test after two operator-created sessions are ready
+screen() {
+    local id=$a n=91
+    if [[ $1 = blue ]]; then id=$b; n=92; fi
+    export DISPLAY=:$n XAUTHORITY=$XDG_RUNTIME_DIR/hb-$id/auth
+    [[ $(stat -c %a "/build/tmp/hb-$id") = 700 && $(stat -c %a "$XDG_RUNTIME_DIR/hb-$id") = 700 ]]
+    [[ -S $XDG_RUNTIME_DIR/hb-$id/bus && -S $XDG_RUNTIME_DIR/hb-$id/control ]]
+}
+chromium() {
+    local color=$1 token=$2 id=$3
+    screen "$color"
+    echo -n "$color-private" | xclip -selection clipboard
+    launch "$token" "$id" interactive '"chromium"' "[\"--disable-gpu\",\"--no-first-run\",\"--disable-background-networking\",\"--kiosk\",\"file://$project/index.html#$color\"]"
+}
+check() {
+    local color expected
+    for color in red blue; do
+        screen "$color"
+        expected=$1
+        if [[ $color = blue ]]; then
+            expected=blue-0-blue-0
+            [[ $(xdotool getwindowfocus) = "$blue_focus" ]]
+        fi
+        xdotool getwindowfocus getwindowname | grep -F "$expected - Google Chrome"
+        [[ $(timeout 5 xclip -o -selection clipboard) = "$color-private" ]]
+    done
+    if ss -Hltpn | grep -E 'Xvfb|x11vnc|xtigervncviewer|:59[0-9][0-9] |:60[0-9][0-9] '; then return 1; fi
+}
+screenshot() {
+    action "$1" "$2" '{"kind":"screenshot"}' >"$work/frame"
+    jq -e --arg id "$2" '.output | .kind=="frame" and .width==1600 and .height==900 and (.png|startswith("iVBOR")) and .active.desktop==$id' "$work/frame"
+}
+input() {
+    local arg
+    arg=$(jq -c --argjson event "$1" '.output|{kind:"input",frame,window:.active,event:$event}' "$work/frame")
+    action "$red" "$a" "$arg"
+}
+check_group() {
+    local id=$1 pid group
+    group=$(group_path "$id")
+    pid=$(jq -er --arg id "$id" '.sessions[].desktop|select(.id==$id)|.phase.Ready.pid' "$state/desktops.json")
+    [[ $(cat "$group/memory.max") = 3221225472 && $(cat "$group/memory.high") = 2147483648 ]]
+    [[ $(cat "$group/pids.max") = 512 && $(cat "/proc/$pid/oom_score_adj") = 400 ]]
+    awk '$1!=2*$2{exit 1}' "$group/cpu.max"
+    for name in Xvfb dbus-daemon openbox homebased; do
+        grep -x "$name" < <(while read -r p; do cat "/proc/$p/comm" 2>/dev/null || :; done <"$group/cgroup.procs") >/dev/null
+    done
+    echo "verified limits, helper, X, bus and WM in $group"
+}
+for pair in red blue; do
+    screen "$pair"
+    cp "$XAUTHORITY" "$work/wrong"
+    target=$DISPLAY
+    if [[ $pair = red ]]; then screen blue; else screen red; fi
+    tail -c16 "$XAUTHORITY" | dd of="$work/wrong" bs=1 seek="$(($(stat -c %s "$work/wrong")-16))" conv=notrunc status=none
+    if DISPLAY=$target XAUTHORITY="$work/wrong" xdpyinfo >/dev/null 2>"$work/cookie-error"; then exit 1; fi
+    grep -q "Invalid MIT-MAGIC-COOKIE-1 key" "$work/cookie-error"
+    echo "wrong cookie refused by $target"
+done
+check_group "$a"
+check_group "$b"
+cp index.html "$project/"
+if [[ -f viewer-proof ]]; then cat viewer-input.html >>"$project/index.html"; fi
+chromium red "$red" "$a"
+chromium blue "$blue" "$b"
+for color in red blue; do
+    screen "$color"
+    for _ in {1..150}; do
+        if xdotool search --onlyvisible --name "$color-0-$color" >/dev/null 2>&1; then break; fi
+        sleep 1
+    done
+    xdotool search --onlyvisible --name "$color-0-$color"
+done
+sleep 2
+blue_focus=$(xdotool getwindowfocus)
+echo "before viewing"
+if [[ -f viewer-proof ]]; then
+    # shellcheck source=tests/fixtures/desktop-guest/viewer
+    source ./viewer
+    return
+fi
+check red-0-red-0
+screenshot "$blue" "$b"
+screenshot "$red" "$a"
+input '{"kind":"click","x":1600,"y":450,"button":"left"}' | jq -e '.error=="bounds"'
+action "$blue" "$a" '{"kind":"windows"}' | jq -e '.error=="stale"'
+action "$red" "$a" '{"kind":"launch","mode":"interactive","program":"chromium","args":["--user-data-dir=/tmp/other"]}' | jq -e '.error=="invalid"'
+action "$red" "$a" '{"kind":"launch","mode":"interactive","program":{"executable":"/missing"},"args":[]}' | jq -e '.error=="launch"'
+stop
+start
+session status "$red" | jq -e --arg id "$a" '.id==$id'
+session status "$blue" | jq -e --arg id "$b" '.id==$id'
+count 2
+check red-0-red-0
+echo "both desktops survived daemon restart"
+
+# external view-only fixture from the phase 0 guest, no operator API
+screen red
+view=$work/view.sock
+socat "UNIX-LISTEN:$view,mode=0600" "EXEC:x11vnc -norc -inetd -once -nopw -nosel -safer -nocmds -noultraext -rfbport 0 -no6 -viewonly,nofork" 2>"$work/watch-server.log" &
+server=$!
+export DISPLAY=:83 XAUTHORITY=$work/viewer.auth
+touch "$XAUTHORITY"
+xauth add "$DISPLAY" . "$(mcookie)"
+Xvfb "$DISPLAY" -screen 0 1800x1100x24 -nolisten tcp -auth "$XAUTHORITY" -fbdir "$work" >"$work/x.log" 2>&1 &
+viewer_display=$!
+for _ in {1..100}; do if xdpyinfo 2>/dev/null | grep -w XTEST; then break; fi; sleep .2; done
+xtigervncviewer -SecurityTypes None -ViewOnly=0 -AutoSelect=0 -PreferredEncoding=Raw "$view" >"$work/watch-viewer.log" 2>&1 &
+viewer=$!
+pixel() {
+    local file=$work/Xvfb_screen0 header colors stride
+    header=$(od -An --endian=big -tu4 -N4 "$file")
+    colors=$(od -An --endian=big -tu4 -j76 -N4 "$file")
+    stride=$(od -An --endian=big -tu4 -j48 -N4 "$file")
+    od -An -tu1 -j "$((header+colors*12+stride*850+4*160))" -N3 "$file" | xargs
+}
+for _ in {1..60}; do
+    if [[ $(pixel) = "0 0 255" ]]; then break; fi
+    sleep 1
+done
+[[ $(pixel) = "0 0 255" && $(cat "/proc/$server/comm") = x11vnc ]]
+echo "during viewing, red pixel confirmed"
+check red-0-red-0
+screenshot "$red" "$a"
+input '{"kind":"click","x":800,"y":450,"button":"left"}' | jq -e '.output.kind=="done"'
+input '{"kind":"type","text":"replay"}' | jq -e '.error=="stale"'
+screenshot "$red" "$a"
+input '{"kind":"type","text":"test"}' | jq -e '.output.kind=="done"'
+sleep 2
+check red-1-test-4
+kill -0 "$viewer" "$server"
+kill "$viewer" "$server" 2>/dev/null || :
+sleep 3
+for child in "$viewer" "$server"; do
+    if [[ -d /proc/$child ]]; then kill -KILL "$child"; fi
+    wait "$child" || :
+    [[ ! -d /proc/$child ]]
+done
+kill "$viewer_display"
+wait "$viewer_display" || :
+echo "after disconnect"
+check red-1-test-4
+screenshot "$red" "$a"
+screenshot "$blue" "$b"
+for id in "$a" "$b"; do
+    echo "Chromium group peak $(cat "$(group_path "$id")/memory.peak") bytes"
+done
+window=$(action "$red" "$a" '{"kind":"windows"}' | jq -cer '.output.active')
+action "$red" "$a" "{\"kind\":\"focus\",\"window\":$window}" | jq -e '.output.kind=="done"'
+action "$blue" "$b" "{\"kind\":\"focus\",\"window\":$window}" | jq -e '.error=="target"'
+screenshot "$red" "$a"
+input '{"kind":"scroll","x":800,"y":450,"direction":"up"}' | jq -e '.output.kind=="done"'
+screenshot "$red" "$a"
+input '{"kind":"key","chord":"End"}' | jq -e '.output.kind=="done"'
+sleep 1
+check red-1-test-5

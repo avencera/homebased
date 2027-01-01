@@ -1,0 +1,67 @@
+#!/bin/bash
+# use a second, independent RFB client to exercise the server's disabled extensions
+[[ $(systemd-detect-virt --vm) = qemu && $(hostname) = fixture && $PWD = /opt/fixture ]]
+packet() {
+    local size=${#1}
+    (( size < 256 ))
+    printf '\0\0\0%b%s' "\\$(printf '%03o' "$size")" "$1"
+}
+control() {
+    local n response
+    packet "$1" >&8
+    n=$(timeout 10 dd bs=1 count=4 status=none <&9 | od -An --endian=big -tu4)
+    (( n > 0 && n < 1024 ))
+    response=$(timeout 10 dd bs=1 count="$((n))" status=none <&9)
+    [[ ${#response} = "$((n))" ]]
+    echo "$response"
+}
+rfb_check() (
+    set -euo pipefail
+    local mode=$1 n ticket name path size
+    exec 8> >(ssh -T view-test homebased desktop-bridge >"$work/replies")
+    exec 9<"$work/replies"
+    ticket=$(control "{\"Watch\":\"$a\"}" | jq -ce .Stream)
+    if [[ $mode = take ]]; then
+        ticket=$(control '"Take"' | jq -ce .Stream)
+    fi
+    exec 6> >(ssh -T view-test homebased desktop-bridge --stream >"$work/rfb")
+    exec 5<"$work/rfb"
+    packet "$ticket" >&6
+    [[ $(timeout 8 dd bs=1 count=12 status=none <&5) = "RFB 003."??? ]]
+    printf 'RFB 003.003\n' >&6
+    [[ $(timeout 4 dd bs=1 count=4 status=none <&5 | od -An -tx1 | xargs) = "00 00 00 01" ]]
+    printf '\1' >&6
+    timeout 4 dd bs=1 count=24 status=none <&5 >"$work/header"
+    [[ $(od -An -tx1 -N4 "$work/header" | xargs) = '06 40 03 84' ]]
+    n=$(od -An --endian=big -tu4 -j20 "$work/header")
+    (( n > 0 && n < 1024 ))
+    name=$(timeout 4 dd bs=1 count="$((n))" status=none <&5)
+    [[ -n $name ]]
+    if [[ $mode = take ]]; then state_is "$red" human; else state_is "$red" agent; fi
+    # ClientCutText, followed by a request for the fixture's marker file
+    printf '\006\0\0\0\0\0\0\004deny' >&6
+    sleep .5
+    screen red
+    [[ $(timeout 5 xclip -o -selection clipboard) = red-private ]]
+    [[ $(control '"Pulse"') = '"Ok"' ]]
+    path='C:\tmp\viewer-marker'
+    size=${#path}
+    printf '\007\003\0\0\0\0\0\0\0\0\0%b%s' "\\$(printf '%03o' "$size")" "$path" >&6
+    timeout 5 dd bs=1 count=12 status=none <&5 >"$work/file-reply"
+    # disabled LibVNCServer closes without returning a file header
+    [[ ! -s $work/file-reply ]]
+    echo "$mode RFB 3.3 file request closed without data, clipboard unchanged"
+    exec 5<&- 6>&- 8>&- 9<&-
+)
+echo "test document" >/tmp/viewer-marker
+mkfifo "$work/replies" "$work/rfb"
+rfb_check watch
+sleep 1
+rfb_check take
+wait_state "$red" paused
+watch "$short_a"
+ready "$a" watch
+send release
+ready "$a" watch
+quit
+state_is "$red" agent

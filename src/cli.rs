@@ -4,6 +4,7 @@ pub mod cancel;
 pub mod ci;
 pub mod config;
 pub mod daemon;
+pub mod desktop;
 pub mod fleet;
 pub mod gc;
 pub mod guide;
@@ -227,6 +228,24 @@ pub enum Command {
     Ls,
     /// Print the version
     Version,
+    /// Use a private Linux desktop or watch one over SSH
+    Desktop {
+        /// Desktop command
+        #[command(subcommand)]
+        command: desktop::DesktopCommand,
+    },
+    /// SSH transport for a local desktop socket
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    DesktopBridge {
+        /// Carry the VNC stream
+        #[arg(long)]
+        stream: bool,
+    },
+    /// Private desktop service entry point
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    DesktopHelper { id: uuid::Uuid },
     /// Hidden worker parent of one agent
     #[command(name = "task-run", hide = true)]
     TaskRun {
@@ -395,6 +414,10 @@ pub async fn run() -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
+    #[cfg(target_os = "linux")]
+    if let Command::DesktopHelper { id } = cli.command {
+        return crate::desktop::helper(id).await;
+    }
     if let Command::TaskRun { home, id, lock_fd } = &cli.command {
         let home = Home::resolve(Some(home.clone()))?;
         crate::runner::run(home, *id, *lock_fd).await?;
@@ -407,6 +430,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
     }
     let ctx = Ctx::new(&cli)?;
     match cli.command {
+        Command::Desktop { command } => desktop::run(&ctx, command).await,
+        #[cfg(target_os = "linux")]
+        Command::DesktopBridge { stream } => desktop::bridge(&ctx, stream),
         Command::Daemon { command } => daemon::run(&ctx, command).await,
         Command::Config { command } => config::run(&ctx, command),
         Command::Fleet { command } => fleet::run(&ctx, command).await,
@@ -432,6 +458,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
             version(&ctx)?;
             Ok(ExitCode::SUCCESS)
         }
+        #[cfg(target_os = "linux")]
+        Command::DesktopHelper { .. } => unreachable!("handled above"),
         Command::TaskRun { .. } | Command::ServiceRun { .. } => unreachable!("handled above"),
     }
 }

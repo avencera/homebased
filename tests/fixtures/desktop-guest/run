@@ -1,0 +1,33 @@
+#!/bin/bash
+set -Eeuo pipefail
+umask 077
+[[ $(systemd-detect-virt --vm) = qemu && $PWD = /opt/fixture && $(hostname) = fixture ]]
+[[ $(id -u ubuntu) = 1000 && $(uname -m) = x86_64 ]]
+[[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns) = 1 ]]
+[[ $(sysctl -n kernel.apparmor_restrict_unprivileged_unconfined) = 1 ]]
+disk=/dev/disk/by-id/virtio-desktop-scratch
+[[ $(realpath "$disk") = /dev/vdb && $(blockdev --getsize64 "$disk") = 6442450944 ]]
+[[ ! -e $disk-part1 && ! -e /dev/vdb1 && ! -e /build ]]
+[[ -z $(wipefs --noheadings "$disk") ]]
+echo 'label: gpt
+,,L' | sfdisk "$disk" >/dev/null
+udevadm settle
+[[ $(realpath "$disk-part1") = /dev/vdb1 ]]
+mkfs.xfs -q -L test-build "$disk-part1"
+udevadm settle
+mkdir /build
+mount "$disk-part1" /build
+install -d -m1777 /build/tmp
+install -d -o ubuntu -m700 /home/ubuntu/proof
+# the browser seed leaves a copy on the helper's PATH that can mask a bad launch
+rm -f /usr/local/bin/hostctl
+install -m755 hostctl /usr/local/sbin/hostctl
+if PATH=/usr/local/bin:/usr/bin:/bin command -v hostctl; then exit 1; fi
+/usr/local/sbin/hostctl browser check
+systemctl start user@1000
+trap 'echo "guest failed line $LINENO"; journalctl -b --no-pager -n 15 -u user@1000.service' ERR
+if [[ -f viewer-proof || -f sessions-proof ]]; then
+    # shellcheck source=tests/fixtures/desktop-guest/viewer-ssh
+    source ./viewer-ssh
+fi
+runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1000 bash ./test

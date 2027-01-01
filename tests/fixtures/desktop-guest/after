@@ -1,0 +1,10 @@
+#!/bin/bash
+set -Eeuo pipefail
+[[ $(systemd-detect-virt --vm) = qemu && $PWD = /opt/fixture && $(hostname) = fixture ]]
+[[ $(cat /proc/sys/kernel/random/boot_id) != "$(cat /home/ubuntu/proof/boot)" ]]
+disk=/dev/disk/by-id/virtio-desktop-scratch-part1
+[[ $(realpath "$disk") = /dev/vdb1 && $(blkid -s LABEL -o value "$disk") = test-build ]]
+mount "$disk" /build
+[[ -d /build/tmp/hb-$(cat /home/ubuntu/proof/live) ]]
+systemctl start user@1000
+runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1000 bash ./test after

@@ -99,7 +99,10 @@ pub fn control_routes() -> Router<AppState> {
 
 /// Full API for the Unix socket
 pub fn socket_router(state: AppState) -> Router {
-    read_routes()
+    let router = read_routes();
+    #[cfg(target_os = "linux")]
+    let router = router.merge(crate::desktop::routes());
+    router
         .merge(write_routes())
         .route("/v1/tasks/{id}/followup-source", get(followup_source))
         .merge(crate::daemon::fleet_api::socket_routes())

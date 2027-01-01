@@ -1,0 +1,171 @@
+#!/bin/bash
+set -Eeuo pipefail
+umask 077
+ulimit -c 0
+[[ $(systemd-detect-virt --vm) = qemu && $(id -un) = ubuntu && $(hostname) = fixture && $PWD = /opt/fixture ]]
+work=$HOME/proof
+state=$work/state
+sock=$state/homebased.sock
+project=$work/project
+config=$work/config.toml
+mkdir -p "$project"
+trap 'echo "test failed at $LINENO"; journalctl --user --no-pager -n 12 -u proof.service; systemctl --user list-units "homebased-desktop-*"' ERR
+rpc() {
+    curl --max-time 50 -fsS --unix-socket "$sock" -H 'Content-Type: application/json' --data-binary @- http://localhost/v1/desktop
+}
+create() {
+    jq -nc --arg project "$project" '{op:"create",project:$project}' | rpc | jq -er '.token'
+}
+session() {
+    local empty="{}"
+    jq -Rc --arg op "$1" --argjson extra "${3:-$empty}" '{op:$op,token:.}+$extra' <<<"$2" | rpc
+}
+action() {
+    session act "$1" "$(jq -nc --arg id "$2" --argjson action "$3" '{id:$id,action:$action}')"
+}
+launch() {
+    action "$1" "$2" "$(jq -nc --arg mode "$3" --argjson program "$4" --argjson args "$5" '{kind:"launch",mode:$mode,program:$program,args:$args}')" | jq -e '.output.kind=="launched"'
+}
+start() {
+    local options=(--setenv=DISPLAY=:1 --setenv=XAUTHORITY=/missing)
+    if [[ -f sessions-proof ]]; then
+        options=(--setenv=HOMEBASED_WEB_LISTEN=off "--setenv=HOMEBASED_CLAUDE=$work/claude" "--setenv=HOMEBASED_CODEX=$work/codex")
+    fi
+    systemd-run --user -q --unit=proof --collect -p OOMScoreAdjust=100 "${options[@]}" --setenv=NOT_FOR_APPS=secret /opt/fixture/homebased --home "$state" --config "$config" daemon serve "$@"
+    for _ in {1..120}; do
+        if curl -fs --max-time 1 --unix-socket "$sock" http://localhost/v1/status >/dev/null; then return; fi
+        sleep .5
+    done
+    return 1
+}
+stop() {
+    systemctl --user stop proof.service
+}
+count() {
+    local names
+    local active expected
+    expected=$(sed -n "s/^memory_max_mib = //p" "$config")
+    active=$(echo '{"op":"inventory"}' | rpc)
+    jq -e --argjson count "$1" --argjson expected "$expected" '.state=="inventory" and (.entries|length)==$count and (.claims_mib|keys)==([.entries[].id]|sort) and all(.claims_mib[]; .==$expected)' <<<"$active" >/dev/null
+    names=$(systemctl --user list-units --no-legend --plain --state=active 'homebased-desktop-*.service')
+    [[ $(grep -c homebased-desktop <<<"$names" || :) = "$1" ]]
+    [[ $(jq '[.sessions[]|select(.desktop!=null)]|length' "$state/desktops.json") = "$1" ]]
+    [[ $(find /build/tmp -mindepth 1 -maxdepth 1 -name 'hb-*' | wc -l) = "$1" ]]
+    [[ $(find "$XDG_RUNTIME_DIR" -mindepth 1 -maxdepth 1 -name 'hb-*' | wc -l) = "$1" ]]
+    echo "$1 units, memory claims, records, private runtime and scratch directories"
+}
+close() {
+    session close "$1" "{\"id\":\"$2\"}" | jq -e '.state=="absent"'
+}
+normal() {
+    { echo '[memory]'; echo 'bar_gib=7'; sed 's/nvme-test/virtio-desktop-scratch/' homebased-desktop.toml; } >"$config"
+}
+group_path() {
+    jq -er --arg id "$1" '.sessions[].desktop|select(.id==$id)|.phase.Ready.group' "$state/desktops.json"
+}
+if [[ ${1:-} = after ]]; then
+    start
+    for _ in {1..30}; do
+        if [[ ! -d /build/tmp/hb-$(cat "$work/live") ]]; then break; fi
+        sleep .5
+    done
+    count 0
+    grep -x kept "$project/saved"
+    fresh=$(create)
+    result=$(session open "$fresh" | jq -er .id)
+    count 1
+    close "$fresh" "$result"
+    count 0
+    stop
+    echo "new boot, old files removed, project output preserved, reopened and closed"
+    exit 0
+fi
+if [[ -f sessions-proof ]]; then
+    # shellcheck source=tests/fixtures/desktop-guest/sessions
+    source ./sessions
+    exit 0
+fi
+echo "feature off"
+: >"$config"
+start
+echo '{"op":"create","project":"/tmp"}' | rpc | jq -e '.error=="disabled"'
+[[ ! -e $state/desktops.json ]]
+stop
+echo "wrong mount and unreadable memory gauge"
+normal
+sed -i 's|fsroot = "/"|fsroot = "/wrong"|' "$config"
+start --web-listen 127.0.0.1:17881
+[[ $(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"op":"inventory"}' http://localhost:17881/v1/desktop) = 404 ]]
+refused=$(create)
+session open "$refused" | jq -e '.error=="storage"'
+count 0
+stop
+normal
+sed -i '/bar_gib/a cgroup = "/nonexistent-gauge"' "$config"
+start
+session open "$refused" | jq -e '.error=="memory"'
+count 0
+stop
+echo "cleaning an unmatched service from this installation only"
+machine=$(cat "$state/machine-id")
+orphan=homebased-desktop-$machine-$(cat /proc/sys/kernel/random/uuid).service
+foreign=homebased-desktop-$(cat /proc/sys/kernel/random/uuid)-$(cat /proc/sys/kernel/random/uuid).service
+systemd-run --user -q --collect --unit "$orphan" /usr/bin/sleep 300
+systemd-run --user -q --collect --unit "$foreign" /usr/bin/sleep 300
+normal
+start
+if systemctl --user is-active --quiet "$orphan"; then exit 1; fi
+systemctl --user is-active --quiet "$foreign"
+systemctl --user stop "$foreign"
+red=$(create)
+blue=$(create)
+third=$(create)
+session status "$red" | jq -e '.state=="absent"'
+session open invalid | jq -e '.error=="session"'
+count 0
+echo foreign >/tmp/.X90-lock
+session open "$red" >"$work/first" &
+first=$!
+session open "$red" >"$work/second"
+wait "$first"
+cat "$work/first" "$work/second"
+a=$(jq -er '.id' "$work/first")
+[[ $a = "$(jq -er '.id' "$work/second")" ]]
+count 1
+session open "$blue" >"$work/blue"
+cat "$work/blue"
+b=$(jq -er '.id' "$work/blue")
+[[ $a != "$b" ]]
+count 2
+session open "$third" | jq -e '.error=="capacity"'
+helper=$(systemctl --user show "homebased-desktop-$machine-$a.service" -p MainPID --value)
+[[ $helper =~ ^[1-9][0-9]*$ && $helper -gt 1 ]]
+kill -STOP "$helper"
+session status "$red" >"$work/paused" &
+pending=$!
+sleep .5
+session status "$blue" | jq -e --arg id "$b" '.id==$id and .state=="ready"'
+kill -0 "$pending"
+kill -CONT "$helper"
+wait "$pending"
+jq -e --arg id "$a" '.id==$id and .state=="ready"' "$work/paused"
+echo "blue responded while red helper was stopped"
+if [[ ! -e short ]]; then
+    # shellcheck source=tests/fixtures/desktop-guest/visual
+    source ./visual
+fi
+close "$red" "$a"
+close "$blue" "$b"
+count 0
+[[ $(cat /tmp/.X90-lock) = foreign ]]
+if [[ -f viewer-proof ]]; then
+    stop
+    echo "viewer proof complete"
+    exit 0
+fi
+if [[ ! -e short ]]; then
+    # shellcheck source=tests/fixtures/desktop-guest/headed
+    source ./headed
+fi
+# shellcheck source=tests/fixtures/desktop-guest/lifetime
+source ./lifetime

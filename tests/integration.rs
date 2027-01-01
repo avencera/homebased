@@ -687,6 +687,9 @@ mod containers;
 mod dashboard;
 #[path = "integration/dependencies.rs"]
 mod dependencies;
+#[cfg(target_os = "linux")]
+#[path = "integration/desktop.rs"]
+mod desktop;
 #[path = "integration/envrc.rs"]
 mod envrc;
 // the GPU idle watcher only runs on Linux
