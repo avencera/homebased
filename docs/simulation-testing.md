@@ -10,7 +10,7 @@ The [TLA+ checks](formal/README.md) explore every reachable state within small b
 cargo test --lib sim
 ```
 
-This runs every simulation on its fixed seed set. They are part of `cargo test`, so `just ci` runs them on every CI build:
+This runs every simulation on its fixed seed set. They are part of the Rust test suite, so both local `just ci` and the `rust` job in `.github/workflows/ci.yml` run them on every build:
 
 | Simulation | Test | Seeds |
 | --- | --- | --- |
