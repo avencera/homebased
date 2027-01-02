@@ -151,18 +151,34 @@ pub enum TaskCommand {
     /// List tasks.
     List {
         /// Filter by status, including `held`. Repeat or comma-separate.
-        #[arg(long, value_enum, value_delimiter = ',')]
+        #[arg(
+            long,
+            value_enum,
+            value_delimiter = ',',
+            conflicts_with_all = ["active", "running"]
+        )]
         status: Vec<TaskStatus>,
+        /// Filter to non-terminal tasks (`held,queued,running`).
+        #[arg(long, conflicts_with_all = ["status", "running"])]
+        active: bool,
+        /// Filter to currently running tasks (`--status running`).
+        #[arg(long, conflicts_with_all = ["status", "active"])]
+        running: bool,
+        /// Return at most N newest matching tasks (printed oldest first).
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
         /// Filter by Codex thread id.
         #[arg(long)]
         thread: Option<ThreadId>,
     },
     /// Show one task.
+    #[command(alias = "status")]
     Show {
         /// Full task UUID.
         id: TaskId,
     },
     /// Print `output.log`.
+    #[command(alias = "logs")]
     Log {
         /// Full task UUID.
         id: TaskId,
@@ -322,7 +338,29 @@ pub async fn run(ctx: &Ctx, command: TaskCommand) -> Result<ExitCode, AppError> 
             .await
         }
         TaskCommand::Schema => schema(ctx),
-        TaskCommand::List { status, thread } => list(ctx, status, thread).await,
+        TaskCommand::List {
+            mut status,
+            active,
+            running,
+            limit,
+            thread,
+        } => {
+            if active {
+                for s in [
+                    TaskStatus::Held,
+                    TaskStatus::Process(ProcessStatus::Queued),
+                    TaskStatus::Process(ProcessStatus::Running),
+                ] {
+                    if !status.contains(&s) {
+                        status.push(s);
+                    }
+                }
+            }
+            if running && !status.contains(&TaskStatus::Process(ProcessStatus::Running)) {
+                status.push(TaskStatus::Process(ProcessStatus::Running));
+            }
+            list(ctx, status, thread, limit.map(|n| n as usize)).await
+        }
         TaskCommand::Show { id } => show(ctx, id).await,
         TaskCommand::Log {
             id,
@@ -943,6 +981,7 @@ async fn list(
     ctx: &Ctx,
     status: Vec<TaskStatus>,
     thread: Option<ThreadId>,
+    limit: Option<usize>,
 ) -> Result<ExitCode, AppError> {
     let mut path = String::from("/v1/tasks?");
     if !status.is_empty() {
@@ -959,11 +998,39 @@ async fn list(
     if let Some(thread) = thread {
         path.push_str("thread=");
         path.push_str(&thread.to_string());
+        path.push('&');
+    }
+    if let Some(limit) = limit {
+        path.push_str("limit=");
+        path.push_str(&limit.to_string());
     }
     let client = Client::new(ctx.home.sock_path());
-    let value = client
+    let mut value = client
         .get(path.trim_end_matches('?').trim_end_matches('&'))
         .await?;
+    // keep the newest `limit` tasks client-side too when talking to an older daemon
+    if let Some(limit) = limit {
+        let mut client_truncated = false;
+        if let Some(tasks) = value.get_mut("tasks").and_then(Value::as_array_mut)
+            && tasks.len() > limit
+        {
+            let drop_count = tasks.len() - limit;
+            tasks.drain(..drop_count);
+            client_truncated = true;
+        }
+        if let Some(obj) = value.as_object_mut() {
+            if client_truncated {
+                obj.insert("has_more".to_owned(), Value::Bool(true));
+            } else {
+                obj.entry("has_more".to_owned())
+                    .or_insert(Value::Bool(false));
+            }
+        }
+    }
+    let has_more = value
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     match ctx.output {
         super::OutputMode::Quiet => {
             if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
@@ -989,6 +1056,11 @@ async fn list(
                         println!("  {wait}");
                     }
                 }
+            }
+            if has_more && let Some(limit) = limit {
+                eprintln!(
+                    "showing newest {limit} matching tasks; omit --limit or pass a larger --limit to see older tasks"
+                );
             }
         }
     }

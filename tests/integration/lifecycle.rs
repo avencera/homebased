@@ -444,6 +444,210 @@ fn status_responds_while_callback_hangs() {
 }
 
 #[test]
+fn task_list_filters_limit_and_cli_aliases_work() {
+    let h = Harness::new();
+    let id1 = h.submit(&Harness::spec("claude", "fast"));
+    h.wait_status(&id1, "succeeded");
+    let id2 = h.submit(&Harness::spec("claude", "fast"));
+    h.wait_status(&id2, "succeeded");
+    let id3 = h.submit(&Harness::spec("claude", "fast"));
+    h.wait_status(&id3, "succeeded");
+
+    // hit the daemon socket directly to prove `limit` and `has_more` are applied server-side
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client = homebased::client::Client::new(h.home.join("homebased.sock"));
+    let limited = rt.block_on(client.get("/v1/tasks?limit=2")).unwrap();
+    let raw_ids: Vec<&str> = limited["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(raw_ids, vec![id2.as_str(), id3.as_str()]);
+    assert_eq!(limited["has_more"], Value::Bool(true));
+
+    let full = rt.block_on(client.get("/v1/tasks?limit=5")).unwrap();
+    assert_eq!(full["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(full["has_more"], Value::Bool(false));
+
+    // very large HTTP limit caps safely in SQLite rather than returning 500
+    let huge = rt
+        .block_on(client.get("/v1/tasks?limit=18446744073709551615"))
+        .unwrap();
+    assert_eq!(huge["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(huge["has_more"], Value::Bool(false));
+
+    // CLI `--limit` returns newest N tasks with `has_more: true`
+    let out = h
+        .cmd()
+        .args(["--json", "task", "list", "--limit", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<&str> = body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![id2.as_str(), id3.as_str()]);
+    assert_eq!(body["has_more"], Value::Bool(true));
+
+    // --active and --running exclude succeeded tasks when nothing is in flight
+    for flag in ["--active", "--running"] {
+        let out = h
+            .cmd()
+            .args(["--json", "task", "list", flag])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            body["tasks"].as_array().unwrap().is_empty(),
+            "{flag} returned finished tasks: {body}"
+        );
+    }
+
+    // positive test: add one running task and one held task waiting `--after` it
+    let running_out = h
+        .cmd()
+        .args([
+            "--json",
+            "task",
+            "run",
+            "--name",
+            "long sleeper",
+            "--",
+            "sh",
+            "-c",
+            "sleep 30",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        running_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&running_out.stderr)
+    );
+    let running_id = serde_json::from_slice::<Value>(&running_out.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.wait_status(&running_id, "running");
+
+    let held_out = h
+        .cmd()
+        .args([
+            "--json",
+            "task",
+            "run",
+            "--name",
+            "held follower",
+            "--after",
+            &running_id,
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        held_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&held_out.stderr)
+    );
+    let held_id = serde_json::from_slice::<Value>(&held_out.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.wait_status(&held_id, "held");
+
+    // --active returns both running and held tasks (and excludes succeeded tasks)
+    let active_out = h
+        .cmd()
+        .args(["--json", "task", "list", "--active"])
+        .output()
+        .unwrap();
+    assert!(
+        active_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&active_out.stderr)
+    );
+    let active_body: Value = serde_json::from_slice(&active_out.stdout).unwrap();
+    let active_ids: Vec<&str> = active_body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(active_ids, vec![running_id.as_str(), held_id.as_str()]);
+
+    // --running returns only the running task (excluding held and succeeded tasks)
+    let only_running_out = h
+        .cmd()
+        .args(["--json", "task", "list", "--running"])
+        .output()
+        .unwrap();
+    assert!(
+        only_running_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&only_running_out.stderr)
+    );
+    let only_running_body: Value = serde_json::from_slice(&only_running_out.stdout).unwrap();
+    let only_running_ids: Vec<&str> = only_running_body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(only_running_ids, vec![running_id.as_str()]);
+
+    // clean up in-flight test tasks
+    for id in [&held_id, &running_id] {
+        let cancel_out = h.cmd().args(["task", "cancel", id]).output().unwrap();
+        assert!(
+            cancel_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cancel_out.stderr)
+        );
+    }
+
+    // `task status` aliases `task show` and `task logs` aliases `task log`
+    let status_out = h
+        .cmd()
+        .args(["--json", "task", "status", &id3])
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let detail: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(detail["id"], id3);
+    assert_eq!(detail["status"], "succeeded");
+
+    let logs_out = h
+        .cmd()
+        .args(["task", "logs", &id3, "--tail", "10"])
+        .output()
+        .unwrap();
+    assert!(
+        logs_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&logs_out.stderr)
+    );
+}
+
+#[test]
 fn sigterm_without_cancel_is_failed() {
     let h = Harness::new();
     let spec = Harness::spec("claude", "hold");

@@ -177,7 +177,7 @@ Pass `--json` before subcommands; full UUIDs required. Read/release commands def
 | `resource register --name <name> [--device <idx>]` | Register a local resource (one lane per physical GPU) |
 | `resource label <resource> (<label>\|--clear) [--machine <m>]` | Set/clear 1–40 char display nickname (specs keep using name) |
 | `resource list [--machine <m>]` | Resources, active phases, labels, and `gpu_uuid` |
-| `resource jobs [--machine <m>]` | Non-terminal jobs in serving order (alias: `homebased queue`) |
+| `resource jobs [--machine <m>]` | Non-terminal jobs in serving order (aliases: `homebased queue`, `resource queue`, `resource job list`) |
 | `resource schema` | Print JobSpec JSON Schema (offline) |
 | `resource job submit --job-id <uuid> --spec <file\|->` | Optional `--allow-other-thread`, `--allow-build`, `--after <id>` (repeatable), `--mem-peak <GiB>`, `--hold-room`, `--place-front` \| `--place-before <job>` \| `--place-after <job>`. No `--dry-run` |
 | `resource job show <job> [--machine <m>]` | Job state, slot, runs (with `gpu_uuid` and `gpu_summaries`), `resources`, or `held` state/`after`/`reason` |

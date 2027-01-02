@@ -62,6 +62,7 @@ pub enum ResourceCommand {
     /// Show resources and their held run phases
     List(MachineArgs),
     /// Show the machine queue in serving order
+    #[command(alias = "queue")]
     Jobs(MachineArgs),
     /// Print the JSON schema for JobSpec
     Schema,
@@ -152,6 +153,8 @@ pub enum JobCommand {
         #[command(flatten)]
         machine: MachineArgs,
     },
+    /// Show the machine queue in serving order, the same as `resource jobs`
+    List(MachineArgs),
     /// Move a non-terminal job within or between levels
     Move(MoveArgs),
     /// Cancel a queued job or stop and clean up its active run
@@ -361,6 +364,10 @@ async fn run_job(ctx: &Ctx, client: &Client, command: JobCommand) -> Result<(), 
                 .get(&path(&format!("/v1/resource/jobs/{job}"), &machine))
                 .await?;
             print_job(ctx, value)
+        }
+        JobCommand::List(machine) => {
+            let value = client.get(&path("/v1/resource/jobs", &machine)).await?;
+            print_jobs(ctx, value)
         }
         JobCommand::Move(args) => {
             let placement = Placement::from_flags(MoveFlags {

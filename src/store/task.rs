@@ -150,7 +150,9 @@ impl Store {
         thread: Option<ThreadId>,
         limit: usize,
     ) -> Result<Vec<TaskRow>, AppError> {
-        let order = format!(" ORDER BY created_at DESC, id DESC LIMIT {limit}");
+        // SQLite LIMIT takes a signed 64-bit integer; capping avoids datatype mismatch on u64::MAX
+        let sql_limit = limit.min(i64::MAX as usize);
+        let order = format!(" ORDER BY created_at DESC, id DESC LIMIT {sql_limit}");
         self.select_tasks(statuses, thread, &order)
     }
 
