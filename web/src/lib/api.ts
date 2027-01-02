@@ -1178,6 +1178,26 @@ export function fetchLogTail(id: string, tail: number): Promise<LogTail> {
 	return getJson(`/tasks/${encodeURIComponent(id)}/log?tail=${tail}`, LogTailSchema);
 }
 
+/** Read the log after the detail so the last poll includes the end of the output */
+export async function fetchTaskWithLog(
+	id: string,
+	lines: number
+): Promise<{ task: TaskRecord; logTail: LogTail | null }> {
+	const task = await fetchTask(id);
+	if (!isTaskDetail(task) || task.output_log === undefined || task.output_pruned_at !== undefined) {
+		return { task, logTail: null };
+	}
+	try {
+		return { task, logTail: await fetchLogTail(id, lines) };
+	} catch (cause) {
+		// retention may have removed the log since the detail read
+		if (asApiError(cause).code === 'output_pruned') {
+			return { task: await fetchTask(id), logTail: null };
+		}
+		throw cause;
+	}
+}
+
 /** `POST /v1/files/resolve`. */
 export async function resolvePath(path: string): Promise<ResolvedPath> {
 	return postJson('/files/resolve', { path }, ResolvedPathSchema);

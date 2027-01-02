@@ -63,6 +63,8 @@ async fn third_machine_proxies_executor_detail_and_log() {
     assert_eq!(show["origin_machine"], origin.machine_id().to_string());
     assert_eq!(show["found_on"], executor.machine_id().to_string());
     assert_eq!(show["availability"], "available");
+    // neither this viewer nor the executor owns the origin's wait list
+    assert!(show.get("waiting_events").is_none(), "{show}");
     let (ok, log) = inspect_cli(&viewer, "log", task);
     assert!(ok, "{log}");
     assert!(log["log"].as_str().unwrap().contains("third-machine-log"));

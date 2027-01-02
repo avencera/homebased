@@ -260,25 +260,12 @@ pub(crate) async fn restart_daemon(ctx: &Ctx) -> Result<(), AppError> {
             install::host_restart()?;
         }
         LifecycleRoute::Standalone => {
+            let mut cmd = standalone_command(ctx)?;
             let client = Client::new(ctx.home.sock_path());
             if let Ok(body) = client.get("/v1/status").await {
                 signal_daemon(&body);
                 wait_socket_gone(&ctx.home.sock_path(), Duration::from_secs(15))?;
             }
-            let exe = std::env::current_exe().map_err(|err| AppError::Internal {
-                message: err.to_string(),
-            })?;
-            let mut cmd = Command::new(exe);
-            // a daemon started from inside a task must not carry that task's
-            // marker, or every cleanup of that run finds a protected process
-            crate::run_env::scrub(&mut cmd)
-                .arg("daemon")
-                .arg("serve")
-                .arg("--home")
-                .arg(ctx.home.root())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
@@ -297,20 +284,39 @@ pub(crate) async fn restart_daemon(ctx: &Ctx) -> Result<(), AppError> {
     Ok(())
 }
 
+fn standalone_command(ctx: &Ctx) -> Result<Command, AppError> {
+    let config = ctx.config_location()?.validated_host_unit_override()?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    // a daemon started from inside a task must not carry that task's
+    // marker, or every cleanup of that run finds a protected process
+    crate::run_env::scrub(&mut cmd)
+        .arg("daemon")
+        .arg("serve")
+        .arg("--home")
+        .arg(ctx.home.root())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(path) = config {
+        cmd.arg("--config").arg(path);
+    }
+    Ok(cmd)
+}
+
 async fn ensure_idle_or_cancel(ctx: &Ctx, yes: bool, socket_up: bool) -> Result<(), AppError> {
     let store = Store::open(&ctx.home.db_path())?;
     let in_flight = store.in_flight_count()?;
-    if in_flight == 0 {
-        return Ok(());
-    }
-
     if !yes {
-        return Err(AppError::TasksInFlight { count: in_flight });
+        return if in_flight == 0 {
+            Ok(())
+        } else {
+            Err(AppError::TasksInFlight { count: in_flight })
+        };
     }
-
-    cancel_in_flight(ctx, &store, socket_up).await?;
-    wait_terminal_and_callback(&store, Duration::from_secs(60), socket_up)?;
-    Ok(())
+    if in_flight > 0 {
+        cancel_in_flight(ctx, &store, socket_up).await?;
+    }
+    wait_terminal_and_callback(&store, Duration::from_secs(60), socket_up)
 }
 
 async fn cancel_in_flight(ctx: &Ctx, store: &Store, socket_up: bool) -> Result<(), AppError> {
@@ -427,6 +433,30 @@ mod tests {
     use crate::spec::NormalizedSpec;
     use crate::store::{CancelResult, NewTask, Store, new_queued_task};
     use crate::submission::{CallbackExecutable, RequestId};
+
+    #[test]
+    fn standalone_restart_passes_the_selected_config_to_serve() {
+        use crate::cli::{Cli, Ctx};
+        use clap::Parser;
+
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("custom settings.toml");
+        std::fs::write(&config, "").unwrap();
+        let cli = Cli::parse_from([
+            "homebased",
+            "--config",
+            config.to_str().unwrap(),
+            "--home",
+            dir.path().to_str().unwrap(),
+            "daemon",
+            "restart",
+        ]);
+        let cmd = super::standalone_command(&Ctx::new(&cli).unwrap()).unwrap();
+        let serve =
+            Cli::try_parse_from(std::iter::once(cmd.get_program()).chain(cmd.get_args())).unwrap();
+        assert_eq!(serve.config, Some(config));
+        assert_eq!(serve.home.as_deref(), Some(dir.path()));
+    }
 
     #[test]
     fn stop_without_socket_waits_for_process_exit_but_not_callback_delivery() {

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::Metadata;
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures_util::stream::unfold;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::error::AppError;
@@ -27,7 +27,7 @@ pub const MAX_CONCURRENT_STREAMS: usize = 32;
 /// Cap streams from one peer so other devices retain capacity.
 pub const MAX_STREAMS_PER_CLIENT: usize = 8;
 
-/// Idle timeout between successful stream reads.
+/// Maximum wait for the next body poll or file read
 pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 const CHUNK: usize = 64 * 1024;
@@ -364,40 +364,57 @@ pub async fn open_file_stream(
 }
 
 fn byte_stream(
-    file: File,
-    remaining: u64,
+    mut file: File,
+    mut remaining: u64,
     permit: StreamPermit,
-) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
-    unfold(
-        (file, remaining, permit),
-        |(mut file, remaining, permit)| async move {
-            if remaining == 0 {
-                drop(permit);
-                return None;
-            }
-            let to_read = usize::try_from(remaining.min(CHUNK as u64)).unwrap_or(CHUNK);
-            let mut buf = vec![0_u8; to_read];
-            match timeout(STREAM_IDLE_TIMEOUT, file.read(&mut buf)).await {
-                Ok(Ok(0)) => {
-                    drop(permit);
-                    None
-                }
+) -> impl futures_util::Stream<Item = io::Result<Bytes>> + Send {
+    // a stalled HTTP client stops polling the body, so the owner of the file
+    // and slot must be able to time out without a poll
+    enum Chunk {
+        More(Bytes),
+        Last(Bytes),
+    }
+    let (request, mut demand) = mpsc::channel::<oneshot::Sender<io::Result<Chunk>>>(1);
+    tokio::spawn(async move {
+        let _permit = permit;
+        while let Ok(Some(reply)) = timeout(STREAM_IDLE_TIMEOUT, demand.recv()).await {
+            let mut buf = vec![0; remaining.min(CHUNK as u64) as usize];
+            let chunk = match timeout(STREAM_IDLE_TIMEOUT, file.read(&mut buf)).await {
+                Ok(Ok(0)) => Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(Ok(n)) => {
+                    remaining -= n as u64;
                     buf.truncate(n);
-                    let next_remaining = remaining.saturating_sub(n as u64);
-                    Some((Ok(Bytes::from(buf)), (file, next_remaining, permit)))
+                    Ok(if remaining == 0 {
+                        Chunk::Last(Bytes::from(buf))
+                    } else {
+                        Chunk::More(Bytes::from(buf))
+                    })
                 }
-                Ok(Err(err)) => Some((Err(err), (file, 0, permit))),
-                Err(_) => Some((
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "idle read timeout",
-                    )),
-                    (file, 0, permit),
-                )),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(io::ErrorKind::TimedOut.into()),
+            };
+            let more = matches!(chunk, Ok(Chunk::More(_)));
+            if reply.send(chunk).is_err() || !more {
+                break;
             }
-        },
-    )
+        }
+    });
+    unfold(Some(request), |request| async move {
+        let request = request?;
+        let (reply, result) = oneshot::channel();
+        let chunk = match request.send(reply).await {
+            Ok(()) => result
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into())),
+            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        };
+        // the reader may have timed out while this reply sat in the channel
+        Some(match chunk {
+            Ok(Chunk::More(bytes)) => (Ok(bytes), Some(request)),
+            Ok(Chunk::Last(bytes)) => (Ok(bytes), None),
+            Err(err) => (Err(err), None),
+        })
+    })
 }
 
 fn map_io(path: &Path, err: std::io::Error) -> AppError {
@@ -515,6 +532,90 @@ mod tests {
                 .unwrap(),
             "sandbox; default-src 'none'"
         );
+    }
+
+    #[tokio::test]
+    async fn a_range_crossing_chunks_ends_cleanly() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("data");
+        let mut data = vec![7; super::CHUNK];
+        data.extend_from_slice(b"end!");
+        fs::write(&file, &data).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=1-65538"));
+        let response = open_file_stream(
+            file,
+            &headers,
+            &StreamSlots::new(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), data.len())
+            .await
+            .unwrap();
+        assert_eq!(bytes, &data[1..data.len() - 1]);
+    }
+
+    #[tokio::test]
+    async fn timeout_after_a_buffered_chunk_is_not_eof() {
+        use http_body_util::BodyExt;
+        use std::task::{Context, Waker};
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("data");
+        fs::write(&file, vec![7; super::CHUNK + 1]).unwrap();
+        let slots = StreamSlots::new();
+        let mut body = open_file_stream(
+            file,
+            &HeaderMap::new(),
+            &slots,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .await
+        .unwrap()
+        .into_body();
+        // request one chunk, but leave the reply unread until its producer times out
+        tokio::time::pause();
+        assert!(
+            std::pin::pin!(body.frame())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let _all = slots
+            .global
+            .acquire_many(super::MAX_CONCURRENT_STREAMS as u32)
+            .await
+            .unwrap();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.len(), super::CHUNK);
+        assert!(body.frame().await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_body_releases_capacity_without_another_poll() {
+        use http_body_util::BodyExt;
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("data");
+        fs::write(&file, vec![7; super::CHUNK * 4]).unwrap();
+        let slots = StreamSlots::new();
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut body = open_file_stream(file, &HeaderMap::new(), &slots, peer)
+            .await
+            .unwrap()
+            .into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.len(), super::CHUNK);
+        let _other: Vec<_> = (1..MAX_STREAMS_PER_CLIENT)
+            .map(|_| slots.try_acquire(peer).unwrap())
+            .collect();
+        assert!(slots.try_acquire(peer).is_err());
+        tokio::time::pause();
+        tokio::time::advance(super::STREAM_IDLE_TIMEOUT + std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(slots.try_acquire(peer).is_ok());
+        assert!(body.frame().await.unwrap().is_err());
     }
 
     #[tokio::test]

@@ -77,11 +77,17 @@ On Linux, the daemon keeps its unit current with its own release: when it starts
 
 Use `homebased daemon stop` and `homebased daemon restart`. Do not use raw `systemctl` or `launchctl`.
 
+Without a host unit, use `homebased --config <path> daemon restart` or set `HOMEBASED_CONFIG` for the restart. The command checks the file before it stops the old process and passes the path to the new one. Without either setting, it uses the default path.
+
+`daemon stop --yes` waits for pending final callbacks on this machine, including those for remote tasks and tasks cancelled before launch. Events that must wait for a sleeping thread stay on disk for the next start.
+
 ## Listener for Fleet and the dashboard
 
 To let other Fleet machines reach this daemon, set `HOMEBASED_WEB_LISTEN` to a reachable host:port before install. The host unit stores this address, and a later install from a shell without the variable keeps it; set it to `off` to turn the listener off. Use a Tailscale or LAN address on a trusted network, or `0.0.0.0:7677` to listen on all interfaces. You can also set `--web-listen` when you run the daemon directly. A loopback address cannot receive requests from other machines, except over the [iroh link](fleet.md#http-off), which hands its peers' requests to this listener.
 
 The HTTP listener is off by default. Fleet peers use this listener. The dashboard is also served here when its assets are built. There is no application token: any peer that can reach the listener can use Fleet routes and can read every regular file available to the daemon user through the dashboard file browser. Text, raster images, and HTML open on a separate content origin; other files download.
+
+The task page reads the log after it checks task status. This includes the last lines even when a task starts and ends between checks. A file download releases its stream slot if the client stops reading for 60 seconds.
 
 ## Dashboard over HTTPS (Tailscale)
 

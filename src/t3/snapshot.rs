@@ -525,8 +525,7 @@ impl T3Snapshot {
     ///
     /// Provider rows come first, newest first, then imported sessions, newest
     /// first; a thread resumes only its newest session, so an older session of
-    /// a listed thread is left out. V2's settled state is unverified, so every
-    /// one counts as unsettled
+    /// a listed thread is left out
     fn open_sessions(&self) -> Vec<OpenThread> {
         const DRIVERS: [&str; 4] = ["claudeAgent", "codex", "antigravity", "cursor"];
         let open = |thread: &str| self.thread(thread).filter(|thread| !thread.archived);
@@ -569,7 +568,7 @@ impl T3Snapshot {
                 session,
                 t3_thread: thread.id.clone(),
                 title: thread.title.clone(),
-                settled: false,
+                settled: thread.settled,
                 details: thread.details.clone(),
             });
         }
